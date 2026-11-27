@@ -46,6 +46,7 @@ use magnitude_grammar::CacheLimits;
 use magnitude_scheduler::{
     owner::Owner,
     worker::{Driven, SpawnError, Wakes, Worker, WorkerWakeHandle},
+    ServiceLimits,
 };
 use protocol::{EngineBuild, HostMessage, WorkerMessage};
 use session::{Loaded, Outbound, Session, Signal};
@@ -309,6 +310,9 @@ fn serve(
 struct ExecutionReady {
     /// The model policy the load serves: the manifest's.
     model: ResolvedModelPolicy,
+    /// The service limits the load serves: the manifest's, capped to the
+    /// launch rows its domain was planned for.
+    service: ServiceLimits,
     resources: ResourcePlanSummary,
     device: seismic::ExecutorSelector,
     backend: seismic::BackendName,
@@ -356,7 +360,6 @@ fn load(
     let definition = manifest.definition.clone();
     let session_definition = manifest.definition.clone();
     let manifest_identity = manifest.package.identity;
-    let ready_service = manifest.service.clone();
     let ready_path = manifest.path;
     let host_package = package.clone();
     let progress_outbound = outbound.clone();
@@ -395,11 +398,14 @@ fn load(
             );
         }
         let backend = built.domain.execution_backend();
+        let service = manifest
+            .service
+            .capped_to_launch_rows(built.domain.execution_launch_rows());
         let resources = ResourcePlanSummary::from_plan(&built.plan).map_err(internal)?;
         let owner = Owner::with_resource_plan(
             built.domain,
             built.bindings,
-            manifest.service.clone(),
+            service.clone(),
             &built.plan,
             Arc::new(wakes) as Arc<dyn Wakes>,
         )
@@ -407,6 +413,7 @@ fn load(
         let census = AllocationCensus { stores: owner.store_allocations(), serving: owner.serving_census().map_err(internal)? };
         let ready = ExecutionReady {
             model,
+            service,
             resources,
             device: built.device,
             backend,
@@ -474,7 +481,7 @@ fn load(
         template_fingerprint: chat.template_fingerprint,
         modalities: chat.modalities,
         model: execution_ready.model,
-        service: ready_service,
+        service: execution_ready.service,
         resources: execution_ready.resources,
         path: ready_path,
         device: execution_ready.device,
