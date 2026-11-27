@@ -3340,6 +3340,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     pub fn execution_method(&self) -> crate::PlannedMethod {
         self.execution.policy().method()
     }
+    /// The most rows one launch carries in this domain (may be fewer than the
+    /// manifest's service limits after a step-down that keeps the workspace
+    /// arena within the device's largest single allocation).
+    pub fn execution_launch_rows(&self) -> usize {
+        self.execution.policy().limits().max_launch_rows
+    }
     /// The backend of the device this domain executes on.
     pub fn execution_backend(&self) -> seismic::BackendName {
         self.execution.device().backend()

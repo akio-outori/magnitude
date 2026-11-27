@@ -64,7 +64,7 @@ pub use resources::{
     StateCapacityPlan, StateResourcePlan, StateStorePlan, TensorOperations, image_cell_limit,
     max_image_cells, reads_decoded_history,
 };
-pub(crate) use resources::{class_bytes, graph_demand, serial_upload_regions, state_granule, state_pool_granule};
+pub(crate) use resources::{arena_bytes as graph_arena_bytes, class_bytes, graph_demand, serial_upload_regions, state_granule, state_pool_granule};
 pub(crate) use weights::{
     AttentionForm, AttentionWidths, GateSpec, KeyValueSpec, RoundingArguments, RoundingWords,
     SeparateGate, ValueSpec, axis,
