@@ -527,4 +527,4 @@ mod tests;
 
 pub(crate) use limits::diagnostics;
 pub(crate) use memory::sample;
-pub(crate) use topology::{device_node, firmware, pin, place_process, pressure_files, processors};
+pub(crate) use topology::{carve_out, device_node, firmware, pin, place_process, pressure_files, processors};

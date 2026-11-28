@@ -171,6 +171,11 @@ pub struct VulkanMemory {
     /// the device to the dedicated memory the OS reports for its adapter.
     pub luid: Option<[u8; 8]>,
     pub heaps: Vec<VulkanHeap>,
+    /// The memory the firmware reserves for the device that the OS leaves
+    /// out of host RAM, as the kernel driver reports it (amdgpu's
+    /// `mem_info_vram_total` on Linux): on a device whose memory is the
+    /// host's, its own memory where the OS reports no adapter for it.
+    pub carve_out: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -399,6 +404,10 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             (DeviceMemory::Host, PhysicalIdentity::Uuid(uuid)) => {
                 dedicated(&reports.adapters, adapter_luid(reports, *uuid))
                     .map(|bytes| Reported::new(bytes, ReportedBy::DxgiDedicatedMemory))
+                    .or_else(|| {
+                        carve_out(reports, *uuid)
+                            .map(|bytes| Reported::new(bytes, ReportedBy::DriverCarveOut))
+                    })
             }
             (DeviceMemory::Own, identity) => own
                 .iter()
@@ -890,6 +899,16 @@ fn dedicated(adapters: &[AdapterReport], luid: Option<[u8; 8]>) -> Option<u64> {
         .filter(|bytes| *bytes > 0)
 }
 
+/// The firmware-reserved memory the kernel driver reports for the GPU of
+/// `uuid` (`VulkanMemory::carve_out`), from any of its Vulkan views.
+fn carve_out(reports: &Reports, uuid: [u8; 16]) -> Option<u64> {
+    reports
+        .vulkan
+        .iter()
+        .filter(|vulkan| vulkan.uuid == uuid)
+        .find_map(|vulkan| vulkan.memory.carve_out)
+}
+
 /// WDDM's per-process local video memory budget for the adapter of `luid`,
 /// when DXGI reported a positive budget.
 fn local_budget(adapters: &[AdapterReport], luid: Option<[u8; 8]>) -> Option<u64> {
@@ -922,6 +941,7 @@ mod tests {
             least_object: Ok(4096),
             host_node: HostNode::Any,
             memory: VulkanMemory {
+                carve_out: None,
                 luid: None,
                 heaps: vec![VulkanHeap {
                     bytes: WINDOW_BYTES,

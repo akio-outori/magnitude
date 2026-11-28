@@ -310,6 +310,7 @@ pub fn vulkan(
         least_object: Ok(heaps.iter().map(|&(bytes, _)| bytes).sum::<u64>().div_ceil(VULKAN_MEMORY_OBJECTS)),
         host_node: HostNode::Any,
         memory: VulkanMemory {
+            carve_out: None,
             luid,
             heaps: heaps
                 .iter()
@@ -609,6 +610,33 @@ pub fn strix_halo_linux_vulkan() -> VulkanReport {
 pub fn strix_halo_linux() -> Reports {
     let mut reports = linux_host(STRIX_HALO_LINUX_HOST);
     reports.vulkan.push(strix_halo_linux_vulkan());
+    reports
+}
+
+// Strix Halo on Linux with a 64 GiB BIOS carve-out: a Framework Desktop
+// (Radeon 8060S, RADV, Mesa 26.2.6, kernel 7.3), its `MemTotal` (65,610,796
+// kB), RADV's two heaps as `vulkaninfo` reports them, and amdgpu's
+// `mem_info_vram_total`. The heaps together are the carve-out plus GTT, which
+// is sized from `MemTotal`.
+pub const STRIX_HALO_CARVE_OUT_HOST: u64 = 65_610_796 * 1024;
+pub const STRIX_HALO_CARVE_OUT_HEAPS: [u64; 2] = [45_301_641_216, 90_603_290_624];
+pub const STRIX_HALO_CARVE_OUT: u64 = 64 * GB;
+
+pub fn strix_halo_linux_carve_out() -> Reports {
+    let [gtt, device_local] = STRIX_HALO_CARVE_OUT_HEAPS;
+    let mut reports = linux_host(STRIX_HALO_CARVE_OUT_HOST);
+    let mut radeon = vulkan(
+        uuid(STRIX_HALO_LINUX_UUID),
+        "AMD Radeon 8060S Graphics (RADV STRIX_HALO)",
+        "vulkan driver 3 version 26.2.6",
+        true,
+        &[(gtt, false), (device_local, true)],
+        RADV_LAYOUT,
+        RADV_MAX_ALLOCATION,
+        None,
+    );
+    radeon.memory.carve_out = Some(STRIX_HALO_CARVE_OUT);
+    reports.vulkan.push(radeon);
     reports
 }
 

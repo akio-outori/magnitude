@@ -107,6 +107,7 @@ pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gat
                 report.host_node = pci.map_or(HostNode::Any, |location| {
                     host::device_node(&host::LiveSys, location)
                 });
+                report.memory.carve_out = pci.and_then(|location| host::carve_out(&host::LiveSys, location));
                 report
             })
             .collect()

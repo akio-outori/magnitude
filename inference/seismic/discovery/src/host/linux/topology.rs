@@ -252,6 +252,16 @@ pub(crate) fn pin(cpus: &[usize]) -> Result<(), String> {
     }
 }
 
+/// The memory the firmware sets aside for the amdgpu device at `location`
+/// (`mem_info_vram_total`): on an APU, its BIOS carve-out, which the kernel
+/// leaves out of `MemTotal`. `None` where the file is absent (another driver,
+/// or no amdgpu function there), refused, unparsable or zero.
+pub(crate) fn carve_out(sys: &impl Sys, location: PciLocation) -> Option<u64> {
+    let PciLocation { domain, bus, device } = location;
+    let path = format!("/sys/bus/pci/devices/{domain:04x}:{bus:02x}:{device:02x}.0/mem_info_vram_total");
+    sys.text(Path::new(&path))?.trim().parse::<u64>().ok().filter(|bytes| *bytes > 0)
+}
+
 /// The PCI function's `numa_node` (`crate::processors::device_node`): that
 /// node where it is one (0 or more); no preference ([`HostNode::Any`]) where
 /// it is `-1` (firmware giving no proximity, a single-node host), absent

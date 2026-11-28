@@ -6,13 +6,13 @@ use crate::fixtures::{
     a10_8q, assert_consistent, executor, gb10, linux_host, lunar_lake, lunar_lake_windows, m4_pro,
     m4_pro_without_unified_memory, placement, rtx3090, rtx3090_cuda, rtx3090_granting, rtx3090_host,
     rtx3090_most_granted, rtx3090_uuid, rtx3090_volume, rtx3090_vulkan, ryzen_igpu_and_rtx4070,
-    show, strix_halo_linux, strix_halo_windows, topology, uuid, volume, vulkan, windows_host,
+    show, strix_halo_linux, strix_halo_linux_carve_out, strix_halo_windows, topology, uuid, volume, vulkan, windows_host,
     A10_8Q_CUDA_USABLE, A10_8Q_VULKAN_HEAP, GB, GB10_CUDA_TOTAL, GB10_UUID, GB10_VULKAN_HEAP,
     LUNAR_LAKE_HEAP, LUNAR_LAKE_MAX_ALLOCATION, LUNAR_LAKE_UUID, LUNAR_LAKE_WINDOWS_DEDICATED,
     LUNAR_LAKE_WINDOWS_HEAP, LUNAR_LAKE_WINDOWS_LUID, M4_PRO_REGISTRY, M4_PRO_WORKING_SET,
     RTX3090_CUDA_TOTAL, RTX3090_CUDA_USABLE, RTX3090_HOST, RTX3090_VULKAN_DRIVER,
     RTX3090_VULKAN_HEAP, RTX4070_HEAP, RTX4070_UUID, RYZEN_IGPU_HEAPS, RYZEN_IGPU_UUID,
-    STRIX_HALO_LINUX_HEAPS, STRIX_HALO_LINUX_UUID, STRIX_HALO_WINDOWS_DEDICATED,
+    STRIX_HALO_CARVE_OUT, STRIX_HALO_CARVE_OUT_HEAPS, STRIX_HALO_LINUX_HEAPS, STRIX_HALO_LINUX_UUID, STRIX_HALO_WINDOWS_DEDICATED,
     STRIX_HALO_WINDOWS_HEAPS, STRIX_HALO_WINDOWS_LUID, STRIX_HALO_WINDOWS_OS,
     STRIX_HALO_WINDOWS_UUID,
 };
@@ -226,6 +226,40 @@ fn strix_halo_on_linux_is_granted_its_heaps_together() {
                     GrantKind::HostBudget,
                 )
             )]
+        );
+    }
+}
+
+#[test]
+fn strix_halo_on_linux_places_its_carve_out_first() {
+    let topology = topology(&strix_halo_linux_carve_out());
+    show("Strix Halo, Linux, 64 GiB carve-out (amdgpu mem_info_vram_total)", &topology);
+    assert_consistent(&topology);
+    let gpu = uuid(STRIX_HALO_LINUX_UUID);
+    let radeon = device_memory(&topology, gpu);
+    assert_eq!(
+        topology.store(store_of(&topology, &radeon)).unwrap().capacity(),
+        Reported::new(STRIX_HALO_CARVE_OUT, ReportedBy::DriverCarveOut)
+    );
+    let vulkan = executor(&topology, BackendName::Vulkan, &PhysicalIdentity::Uuid(gpu));
+    let total: u64 = STRIX_HALO_CARVE_OUT_HEAPS.iter().sum();
+    for kind in Contract::ALL {
+        assert_eq!(
+            placement(&topology, vulkan, kind),
+            [
+                (
+                    radeon.clone(),
+                    grant(STRIX_HALO_CARVE_OUT, ReportedBy::DriverCarveOut, GrantKind::HostBudget)
+                ),
+                (
+                    StoreKind::HostRam,
+                    grant(
+                        total - STRIX_HALO_CARVE_OUT,
+                        ReportedBy::VulkanHeapsBeyondDedicated,
+                        GrantKind::HostBudget,
+                    )
+                ),
+            ]
         );
     }
 }

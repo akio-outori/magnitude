@@ -257,6 +257,10 @@ pub(crate) fn pin(cpus: &[usize]) -> Result<(), String> {
 }
 
 /// No device's memory node is read here.
+pub(crate) fn carve_out(_sys: &impl Sys, _location: PciLocation) -> Option<u64> {
+    None
+}
+
 pub(crate) fn device_node(_sys: &impl Sys, _location: PciLocation) -> HostNode {
     HostNode::Any
 }
