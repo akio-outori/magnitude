@@ -88,7 +88,7 @@ pub struct FitReading {
 pub fn host_tier(topology: &seismic::DeviceTopology, executor: &Executor) -> Option<HostTier> {
     topology.first_store(executor, Contract::Shared)?;
     Some(match topology.shared_ranges_lie_in_device_memory(executor) {
-        true => HostTier::Unified(crate::planning::Parking::of(executor.backend())),
+        true => HostTier::Unified(crate::planning::Parking::of(executor.backend()), crate::planning::BankMemory::of(topology, executor)),
         false => HostTier::Linked,
     })
 }

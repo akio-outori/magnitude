@@ -33,7 +33,7 @@ use std::num::NonZeroU64;
 use table::stored_rows;
 pub use conveyor::{ConveyorCarrier, Lender, StagingPool};
 pub use counts::BankCounts;
-pub use layout::{BankAllocation, BankLayout, BankPart, BankSubstrate, BankTier, HostTier, Parking, PlacedAllocations, Placer};
+pub use layout::{BankAllocation, BankLayout, BankMemory, BankPart, BankSubstrate, BankTier, HostTier, Parking, PlacedAllocations, Placer};
 pub use records::{PoolSlab, RecordForm, RecordTensor, RecordTensors, RoutedTensor, routed_experts};
 pub(crate) use records::routed_layers;
 pub(crate) use records::{decode_set, layer_homes};
@@ -1000,8 +1000,8 @@ impl ExpertBankPlan {
         // linked host tiers, staging records recycle as each expert converts,
         // so `decode_rows()` suffices without deadlocking.
         let rows = match self.host() {
-            HostTier::Unified(Parking::AtBoundaries) => magnitude_kernels::constants::VERIFY_ROWS,
-            HostTier::Unified(Parking::InKernels) | HostTier::Linked => self.decode_rows(),
+            HostTier::Unified(Parking::AtBoundaries, _) => magnitude_kernels::constants::VERIFY_ROWS,
+            HostTier::Unified(Parking::InKernels, _) | HostTier::Linked => self.decode_rows(),
         };
         decode_set(self.selected(), self.widest().get(), rows)
     }
@@ -1466,6 +1466,7 @@ impl ExpertBankPlan {
         }
         let lent = match self.host().contract(BankTier::Bank) {
             seismic::Contract::DeviceOnly => &mut demand.device,
+            seismic::Contract::Upload => &mut demand.upload,
             _ => &mut demand.shared,
         };
         *lent = lent.checked_sub(records - pooled).ok_or("a bank holds less than its banked records charge")?;

@@ -154,6 +154,10 @@ pub mod recorded {
     }
 
     /// Strix Halo on Windows (#207, heaps of report 52227, 96 GB dedicated).
+    pub fn strix_halo_linux_carve_out() -> DeviceTopology {
+        super::topology(&super::strix_halo_linux_carve_out())
+    }
+
     pub fn strix_halo_windows() -> DeviceTopology {
         super::topology(&super::strix_halo_windows())
     }
@@ -620,7 +624,8 @@ pub fn strix_halo_linux() -> Reports {
 // is sized from `MemTotal`.
 pub const STRIX_HALO_CARVE_OUT_HOST: u64 = 65_610_796 * 1024;
 pub const STRIX_HALO_CARVE_OUT_HEAPS: [u64; 2] = [45_301_641_216, 90_603_290_624];
-pub const STRIX_HALO_CARVE_OUT: u64 = 64 * GB;
+/// amdgpu `mem_info_vram_total`: 64 GiB.
+pub const STRIX_HALO_CARVE_OUT: u64 = 64 << 30;
 
 pub fn strix_halo_linux_carve_out() -> Reports {
     let [gtt, device_local] = STRIX_HALO_CARVE_OUT_HEAPS;

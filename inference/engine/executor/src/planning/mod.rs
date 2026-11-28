@@ -34,7 +34,7 @@ pub use bank::{
     Lender,
     PlacedAllocations, RegionWords,
     ExpertBankPlan, RecordTensor, RecordTensors, RoutedTensor, StagingPool, StoredPart, StoredStack,
-    growth_target, BankSubstrate, BankTier, HostTier, LayerSite, Parking, Placer, PoolSlab,
+    growth_target, BankMemory, BankSubstrate, BankTier, HostTier, LayerSite, Parking, Placer, PoolSlab,
 };
 pub(crate) use bank::{layer_homes, releasing};
 #[cfg(test)]

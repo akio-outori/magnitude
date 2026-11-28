@@ -174,7 +174,7 @@ fn fp8_experts_under_tile_grids_stream_records_of_their_stored_parts() {
         let codes = |kind| matrix(kind)[0] * matrix(kind)[1];
         let scale_bytes = codes_of_grid.stored().block_bytes();
         let grid = |kind| codes(kind) / (tile[0] * tile[1]) * scale_bytes;
-        for (backend, host) in [(BackendName::Metal, HostTier::Unified(super::Parking::of(BackendName::Metal))), (BackendName::Cuda, HostTier::Linked)] {
+        for (backend, host) in [(BackendName::Metal, HostTier::Unified(super::Parking::of(BackendName::Metal), super::BankMemory::Shared)), (BackendName::Cuda, HostTier::Linked)] {
             let case = format!("{codes_of_grid:?} {tile:?} on {backend:?}");
             let layout = crate::resident_layout(crate::ExecutionPath::Native, backend);
             let resident = ModelLoadPlan::derive(&manifest, &definition, selection, layout, crate::PlannedMethod::Plain, LIMITS)

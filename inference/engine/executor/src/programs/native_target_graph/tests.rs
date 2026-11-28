@@ -355,7 +355,7 @@ mod shared_graph_tests {
         let manifest = streamed_experts_manifest(&definition);
         let selection = crate::ComponentSelection { head: false, vision: false };
         let resident = ModelLoadPlan::derive(&manifest, &definition, selection, crate::resident_layout(crate::ExecutionPath::Native, backend), crate::PlannedMethod::Plain, crate::planning::fixtures::LIMITS).unwrap();
-        let host = crate::planning::HostTier::Unified(crate::planning::Parking::InKernels);
+        let host = crate::planning::HostTier::Unified(crate::planning::Parking::InKernels, crate::planning::BankMemory::Shared);
         let substrate = crate::planning::bank_substrate(
             backend,
             seismic::NativeAllocations::EXACT,
@@ -1289,7 +1289,7 @@ mod resource_template_tests {
         assert_eq!(bounded.group_bytes.most().get(), chain, "pass must be bounded by chain_capacity");
 
         // Banked load honors the same settled pass identically.
-        let host = crate::planning::HostTier::Unified(crate::planning::Parking::of(backend));
+        let host = crate::planning::HostTier::Unified(crate::planning::Parking::of(backend), crate::planning::BankMemory::Shared);
         let substrate = crate::planning::bank_substrate(
             backend,
             seismic::NativeAllocations::EXACT,
@@ -1440,8 +1440,8 @@ mod sinkhorn_graph_tests {
         let selection = ComponentSelection { head: false, vision: false };
         let limits = crate::planning::fixtures::LIMITS;
         for (backend, tier) in [
-            (BackendName::Metal, HostTier::Unified(Parking::InKernels)),
-            (BackendName::Cuda, HostTier::Unified(Parking::InKernels)),
+            (BackendName::Metal, HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared)),
+            (BackendName::Cuda, HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared)),
             (BackendName::Cuda, HostTier::Linked),
             (BackendName::Vulkan, HostTier::Linked),
         ] {
@@ -1488,7 +1488,7 @@ mod sinkhorn_graph_tests {
         let substrate = crate::planning::bank_substrate(
             backend,
             seismic::NativeAllocations::EXACT,
-            Some(HostTier::Unified(Parking::InKernels)),
+            Some(HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared)),
             backend.fills_beside_compute(),
             &definition,
         )

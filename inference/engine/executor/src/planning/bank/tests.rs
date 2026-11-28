@@ -34,7 +34,7 @@ pub(crate) fn cuda(host: HostTier) -> BankSubstrate {
 #[test]
 fn a_fixture_of_more_experts_admits_a_partial_bank() {
     use crate::planning::fixtures::{qwen4exp_fixture_definition_of, streamed_experts_manifest};
-    for (backend, host) in [(seismic::BackendName::Metal, HostTier::Unified(Parking::InKernels)), (seismic::BackendName::Cuda, HostTier::Linked)] {
+    for (backend, host) in [(seismic::BackendName::Metal, HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared)), (seismic::BackendName::Cuda, HostTier::Linked)] {
         let definition = qwen4exp_fixture_definition_of(3, 128);
         let manifest = streamed_experts_manifest(&definition);
         let selection = crate::ComponentSelection { head: false, vision: false };
@@ -259,7 +259,7 @@ fn beside(plan: ExpertBankPlan, host: HostTier) -> ExpertBankPlan {
 #[test]
 fn the_minimum_is_what_progress_holds_at_once() {
     let linked = beside(bank(&[37, 3], 0), HostTier::Linked);
-    let unified = beside(bank(&[37, 3], 1), HostTier::Unified(Parking::InKernels));
+    let unified = beside(bank(&[37, 3], 1), HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared));
     let request = (VERIFY_ROWS * 8).min(256);
     // The tier's reserve: its priced path's (a demand reclaims at its park).
     let reserve = PATHS.reserve;
@@ -319,7 +319,7 @@ fn the_minimum_is_what_progress_holds_at_once() {
 #[test]
 fn the_lent_conveyors_share_one_region_in_their_carriers() {
     let plan = restructured(bank(&[37, 3], 64), |host, groups| {
-        *host = HostTier::Unified(Parking::InKernels);
+        *host = HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared);
         // Mixed-quant down tensors across groups: Q5_K and Q6_K beside Q4_K.
         groups[0].record.down = tensor("gguf_q5_k", "q4k");
     });
@@ -397,7 +397,7 @@ fn per_group_granules_charge_each_groups_own_slab_on_vram_and_host() {
     assert_eq!(plan.group_pools(), &[0, 1]);
     assert_eq!(plan.table_granule(), large_granule, "banked stored tables use the largest granule pool");
     assert!(plan.tiered());
-    assert!(!beside(plan.clone(), HostTier::Unified(Parking::InKernels)).tiered());
+    assert!(!beside(plan.clone(), HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared)).tiered());
 
     // VRAM charge at slots = 128 (past group 0's lent scratch records, so BOTH
     // groups hold pooled records): each group is charged its own granule (under
@@ -455,7 +455,7 @@ fn per_group_granules_charge_each_groups_own_slab_on_vram_and_host() {
 /// a tier grows none, nor a whole one or one out of room.
 #[test]
 fn a_host_tier_grows_toward_every_expert_within_its_room() {
-    let without = beside(bank(&[3, 1], 26), HostTier::Unified(Parking::InKernels));
+    let without = beside(bank(&[3, 1], 26), HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared));
     // Two identical-workload target groups of 256 experts advance in lockstep
     // (`max_slots == 256`). At `slots = 26`, each group holds 26 VRAM slots,
     // leaving `256 - 26 = 230` disjoint host slots.
@@ -490,7 +490,7 @@ fn a_host_tier_grows_toward_every_expert_within_its_room() {
 /// lands into, and the floor.
 #[test]
 fn a_banks_counts_are_its_plans_derivations_at_every_count() {
-    let unified = beside(bank(&[37, 3], 1), HostTier::Unified(Parking::InKernels));
+    let unified = beside(bank(&[37, 3], 1), HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared));
     let linked = beside(bank(&[37, 3], 0), HostTier::Linked);
     for mut plan in [unified, linked] {
         // Growth reaches every expert.
@@ -563,7 +563,7 @@ fn a_tiered_records_host_held_misses_are_priced_as_served() {
 /// none.
 #[test]
 fn a_host_tier_holds_each_groups_records_in_their_resident_form() {
-    let without = beside(bank(&[3, 1], 26), HostTier::Unified(Parking::InKernels));
+    let without = beside(bank(&[3, 1], 26), HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared));
     let plan = beside(without.clone(), HostTier::Linked);
     // Partial tiered bank host ceiling beside 26 VRAM slots on E=256 is full cover (256).
     assert_eq!((plan.host_ceiling(), without.host_ceiling()), (Some(256), None));
@@ -661,7 +661,7 @@ fn a_host_tier_holds_each_groups_records_in_their_resident_form() {
 #[test]
 fn the_demand_reserve_holds_the_widest_decode_set() {
     let expected = (VERIFY_ROWS * 8).min(256);
-    let parked = |parking| beside(bank(&[37, 3], 1), HostTier::Unified(parking));
+    let parked = |parking| beside(bank(&[37, 3], 1), HostTier::Unified(parking, crate::planning::BankMemory::Shared));
     let (kernels, boundaries) = (parked(Parking::InKernels), parked(Parking::AtBoundaries));
     assert_eq!((kernels.demand_records(), boundaries.demand_records()), (expected, expected));
     assert_eq!(beside(bank(&[37, 3], 0), HostTier::Linked).demand_records(), expected);
@@ -677,7 +677,7 @@ fn the_demand_reserve_holds_the_widest_decode_set() {
 
 /// `demand_records()` equals `K` when `widest == 1` (so `K == 1`) and
 /// `decode_set(K, widest)` for `widest > 1` on both
-/// `HostTier::Unified(Parking::InKernels)` and `HostTier::Linked`, while
+/// `HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared)` and `HostTier::Linked`, while
 /// `staging_records()` leaves `hint_records()` free beyond the reserve.
 #[test]
 fn demand_records_sizes_for_single_and_multi_row_decode() {
@@ -688,7 +688,7 @@ fn demand_records_sizes_for_single_and_multi_row_decode() {
         plan.structured = conveyor::Structured::new(selected, host, groups, layers, None, decode_rows).unwrap();
         plan
     };
-    for host in [HostTier::Unified(Parking::InKernels), HostTier::Linked] {
+    for host in [HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared), HostTier::Linked] {
         let single = with_shape(1, 1, host);
         assert_eq!(single.demand_records(), 1, "{host:?} widest == 1");
         assert_eq!(single.staging_records() - single.demand_records(), single.ahead_records(), "{host:?} widest == 1");
@@ -709,9 +709,9 @@ fn demand_records_sizes_for_single_and_multi_row_decode() {
 /// own.
 #[test]
 fn a_unified_bank_is_one_store_the_host_places_into() {
-    let without = beside(bank(&[3, 1], 26), HostTier::Unified(Parking::InKernels));
+    let without = beside(bank(&[3, 1], 26), HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared));
     let linked = beside(without.clone(), HostTier::Linked);
-    let unified = beside(without.clone(), HostTier::Unified(Parking::InKernels));
+    let unified = beside(without.clone(), HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared));
     assert_eq!((linked.placer(), unified.placer()), (Placer::Tier, Placer::Bank));
     assert_eq!((linked.tiered(), unified.tiered()), (true, false));
     assert_eq!((unified.host_ceiling(), unified.host_extent(0), unified.host_records(0, 30)), (None, 0, 0));
@@ -741,7 +741,7 @@ fn a_unified_bank_is_one_store_the_host_places_into() {
 fn the_scratch_lender_holds_one_widest_layer_across_forms() {
     for (groups, host) in [&[37, 2, 1][..], &[3, 1]]
         .into_iter()
-        .flat_map(|groups| [HostTier::Unified(Parking::InKernels), HostTier::Linked].map(|host| (groups, host)))
+        .flat_map(|groups| [HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared), HostTier::Linked].map(|host| (groups, host)))
     {
         {
             let plan = beside(bank(groups, 26), host);
@@ -751,7 +751,7 @@ fn the_scratch_lender_holds_one_widest_layer_across_forms() {
             // where the region starts (past the conveyor on the one
             // store), end to end.
             let start = match host {
-                HostTier::Unified(_) => plan.conveyor().conveyor.bytes,
+                HostTier::Unified(..) => plan.conveyor().conveyor.bytes,
                 HostTier::Linked => plan.form().each(|_| Ok::<_, String>(0)).unwrap(),
             };
             let (forms, experts) = plan.structure().scratch_forms();
@@ -788,7 +788,7 @@ fn the_scratch_lender_holds_one_widest_layer_across_forms() {
             }
             // The one-layer group at 145 slots (16 GB) holds its slots and
             // the reserve beside them: no scratch, which the lender lends.
-            if groups.len() == 3 && host == HostTier::Unified(Parking::InKernels) {
+            if groups.len() == 3 && host == HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared) {
                 assert_eq!(plan.records_at(2, 145), 145 + plan.tier_reserve());
             }
         }
@@ -833,7 +833,7 @@ fn a_slot_commits_a_record_of_every_layer() {
 /// device's single allocation bounds (`UnstreamedExperts::Allocation`).
 #[test]
 fn the_largest_lent_allocation_is_the_lenders_largest_record_tensor() {
-    for host in [HostTier::Unified(Parking::InKernels), HostTier::Linked] {
+    for host in [HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared), HostTier::Linked] {
         let plan = beside(bank(&[37, 3], 64), host);
         let lender = plan.scratch().lender.group;
         let record = plan.groups()[lender].record.iter().map(|(_, tensor)| tensor.record_bytes().unwrap()).max().unwrap();
@@ -841,7 +841,7 @@ fn the_largest_lent_allocation_is_the_lenders_largest_record_tensor() {
         assert_eq!(plan.largest_lent().unwrap(), lent * record, "{host:?}");
         let layout = plan.layout().unwrap();
         assert_eq!(layout.lent.len(), match host {
-            HostTier::Unified(_) => 1,
+            HostTier::Unified(..) => 1,
             HostTier::Linked => 2,
         });
     }
@@ -874,7 +874,7 @@ fn a_bank_holds_its_stored_table_in_granule_records() {
         // several granules.
         let substrate = BankSubstrate {
             allocations: seismic::NativeAllocations { least: 0, granularity: 2 << 20 },
-            ..cuda(HostTier::Unified(Parking::InKernels))
+            ..cuda(HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared))
         };
         let banked = resident.clone().with_expert_bank_at_floor(&definition, substrate).unwrap();
         (definition, heads, width, resident, banked)
@@ -968,7 +968,7 @@ fn bank_tables_deduplicate_only_when_backing_subrange_layout_and_holding_match()
         .unwrap();
         let substrate = BankSubstrate {
             allocations: seismic::NativeAllocations { least: 0, granularity: 2 << 20 },
-            ..cuda(HostTier::Unified(Parking::InKernels))
+            ..cuda(HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared))
         };
         let banked = resident.clone().with_expert_bank_at_floor(&definition, substrate).unwrap();
         (resident, banked)
@@ -1117,7 +1117,7 @@ fn a_bank_plans_every_routed_layer_into_its_groups_records() {
     // its layers' homes its records end to end. On unified memory a
     // bank below its floor is refused.
     assert!(resident.clone().with_expert_bank(&definition, 33, None, 1, FlightDepth::PIPELINED, cuda(HostTier::Linked)).is_err());
-    let unified = |slots| resident.clone().with_expert_bank(&definition, slots, None, 1, FlightDepth::PIPELINED, cuda(HostTier::Unified(Parking::InKernels)));
+    let unified = |slots| resident.clone().with_expert_bank(&definition, slots, None, 1, FlightDepth::PIPELINED, cuda(HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared)));
     let floor = unified(32).unwrap().expert_bank().unwrap().floor();
     assert!(floor > 0 && unified(floor).is_ok() && unified(floor - 1).is_err(), "unified floor {floor}");
     let whole = resident.clone().with_expert_bank(&definition, 32, None, 1, FlightDepth::PIPELINED, cuda(HostTier::Linked)).unwrap();
@@ -1161,7 +1161,7 @@ fn banked_target_graphs_build_on_metal() {
         chain_capacity: std::num::NonZeroUsize::MIN,
         conversations: std::num::NonZeroUsize::MIN,
     };
-    for host in [HostTier::Linked, HostTier::Unified(Parking::InKernels)] {
+    for host in [HostTier::Linked, HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared)] {
     let resident = ModelLoadPlan::derive(
         &manifest,
         &definition,
@@ -1304,7 +1304,7 @@ fn vulkan_tier_copy_dma_requires_side_queue_and_tiered_host_and_keeps_decode_dma
             BankSubstrate {
                 backend: seismic::BackendName::Vulkan,
                 allocations: seismic::NativeAllocations::EXACT,
-                host: HostTier::Unified(Parking::AtBoundaries),
+                host: HostTier::Unified(Parking::AtBoundaries, crate::planning::BankMemory::Shared),
                 has_side_queue: true,
             },
         )
@@ -1330,7 +1330,7 @@ fn vulkan_tier_copy_dma_requires_side_queue_and_tiered_host_and_keeps_decode_dma
 #[test]
 fn the_conveyor_lies_in_the_store_the_host_reads_into() {
     let discrete = bank(&[37, 3], 64);
-    let unified = beside(discrete.clone(), HostTier::Unified(Parking::InKernels));
+    let unified = beside(discrete.clone(), HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared));
     // Gate and up have one stored form, down two: Q4_K then Q6_K.
     let q4 = tensor("gguf_q4_k", "q4k").stored_bytes().unwrap();
     let q6 = tensor("gguf_q6_k", "q6k").stored_bytes().unwrap();
@@ -1497,7 +1497,7 @@ fn a_banked_stack_is_its_stored_experts_or_a_row_range_of_each() {
 /// to its demand, with a host tier or without.
 #[test]
 fn every_byte_the_bank_demands_has_its_owner() {
-    let without = beside(bank(&[3, 1], 26), HostTier::Unified(Parking::InKernels));
+    let without = beside(bank(&[3, 1], 26), HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared));
     let with = beside(without.clone(), HostTier::Linked);
     for plan in [without, with] {
         let charges = plan.charges().unwrap();
@@ -1553,7 +1553,7 @@ fn every_placed_parts_stride_is_whole_u64s() {
 #[test]
 fn a_linked_tiers_landing_rows_are_its_loads_claim() {
     let linked = beside(bank(&[37, 3], 0), HostTier::Linked);
-    let unified = beside(bank(&[37, 3], 1), HostTier::Unified(Parking::InKernels));
+    let unified = beside(bank(&[37, 3], 1), HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared));
     let row: u64 = linked
         .groups()
         .iter()
@@ -1621,7 +1621,7 @@ fn windowed_scratch_bounds_lending_and_layout() {
 fn a_banks_staging_and_reserve_are_its_priced_paths() {
     let priced = |plan: ExpertBankPlan, paths| ExpertBankPlan { paths, ..plan };
     let paths = BankPaths::Priced { line: LINE, records: magnitude_cost_model::PathRecords { ahead: 5, reserve: 23 } };
-    for host in [HostTier::Linked, HostTier::Unified(Parking::InKernels)] {
+    for host in [HostTier::Linked, HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared)] {
         let plan = priced(beside(bank(&[4], 64), host), paths);
         assert_eq!(plan.staging_records(), plan.demand_records() + 5, "{host:?}");
         assert_eq!(plan.landing_records(), plan.table_choices() + 5, "{host:?}");
@@ -1629,7 +1629,7 @@ fn a_banks_staging_and_reserve_are_its_priced_paths() {
         let unpriced = priced(plan.clone(), BankPaths::Unpriced);
         assert_eq!((unpriced.staging_records(), unpriced.tier_reserve()), (plan.demand_records(), 0), "{host:?}");
     }
-    let unified = priced(beside(bank(&[4], 64), HostTier::Unified(Parking::InKernels)), paths);
+    let unified = priced(beside(bank(&[4], 64), HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared)), paths);
     assert_eq!(unified.records(0), (4 * 256 + 23).max(unified.least_records(0)), "the one store holds the reserve beside every expert");
 }
 
@@ -1686,7 +1686,7 @@ fn layers_with_different_shared_down_quants_get_distinct_routed_kinds_in_census(
 /// so `full.checked_minus(floor_demand)` never underflows.
 #[test]
 fn unified_mixed_quant_target_weight_demand_never_underflows_floor() {
-    let mut plan = beside(bank(&[3, 1], 64), HostTier::Unified(Parking::InKernels));
+    let mut plan = beside(bank(&[3, 1], 64), HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared));
     let floor = plan.floor();
     let widest = plan.widest().get();
     plan.slots = floor;
@@ -2016,7 +2016,7 @@ fn unified_marginal_residency_matches_optimal_2d_split_on_rtx5090_and_m5_pro() {
     // Scenario 3: M5 Pro 48 GB (Unified memory, symmetric SSD 5.0 GB/s)
     let s_ssd = 1.0 / 5e9;
     let costs_m5 = vec![s_ssd; 43];
-    let plan_m5 = make_ds4_dspark(HostTier::Unified(Parking::InKernels), decode_rows, &costs_m5);
+    let plan_m5 = make_ds4_dspark(HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared), decode_rows, &costs_m5);
     let base_m5 = plan_m5.resident_charge(0).unwrap();
     let budget_m5_total = pool_charge_2d(&plan_m5, 77, 77);
     let budget_m5_room = budget_m5_total.saturating_sub(base_m5);
@@ -2365,7 +2365,7 @@ fn class_wide_hard_capacities_hold_for_short_prompts_and_chained_head_steps() {
             BankLayers::new(layers).unwrap()
         };
 
-        for host in [HostTier::Unified(Parking::InKernels), HostTier::Unified(Parking::AtBoundaries)] {
+        for host in [HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared), HostTier::Unified(Parking::AtBoundaries, crate::planning::BankMemory::Shared)] {
             let mut plan = bank_of(&[2], 1, |_| 256, RecordForm::Gated);
             let layers = with_selected(&plan);
             let (_, _, groups, _) = plan.structured.into_parts();
@@ -2399,8 +2399,8 @@ fn class_wide_hard_capacities_hold_for_short_prompts_and_chained_head_steps() {
             // Staging demand reserve: `AtBoundaries` cannot recycle staging mid-step so
             // it must hold all `max_distinct` misses; `InKernels` recycles via DONE.
             match host {
-                HostTier::Unified(Parking::AtBoundaries) => assert_eq!(plan.demand_records(), max_distinct),
-                HostTier::Unified(Parking::InKernels) => assert_eq!(plan.demand_records(), selected),
+                HostTier::Unified(Parking::AtBoundaries, _) => assert_eq!(plan.demand_records(), max_distinct),
+                HostTier::Unified(Parking::InKernels, _) => assert_eq!(plan.demand_records(), selected),
                 HostTier::Linked => unreachable!(),
             }
 
@@ -2691,7 +2691,7 @@ fn banked_separate_drafter_fronts_target_without_chaining() {
 /// Unified byte-typed staging pools across a 9-group mixed-quant model:
 /// 1. Total staging bytes scale as `1 × max_form` per routed tensor (`Gate`,
 ///    `Up`, `Down`) rather than `9 × sum(forms)` on both `HostTier::Linked`
-///    (`Placer::Tier`) and `HostTier::Unified(Parking::InKernels)` (`Placer::Bank`).
+///    (`Placer::Tier`) and `HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared)` (`Placer::Bank`).
 /// 2. `Tensor::carried_records` views for distinct quant forms over the single
 ///    unified backing buffer share the backing allocation while slots taken
 ///    from the global `StagingPool` never alias across concurrent forms.
@@ -2731,7 +2731,7 @@ fn unified_staging_pool_scales_with_one_max_form_across_nine_quant_groups() {
         ExpertBankPlan { structured, blocks, paths, ..base }
     };
 
-    for host in [HostTier::Linked, HostTier::Unified(Parking::InKernels)] {
+    for host in [HostTier::Linked, HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared)] {
         let plan = make_plan(host);
         let (pools, _) = plan.staging_pools();
         assert_eq!(pools.len(), 27, "9 distinct quant groups × 3 routed tensors");
@@ -2775,7 +2775,7 @@ fn unified_staging_pool_scales_with_one_max_form_across_nine_quant_groups() {
     let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu)
         .expect("cpu device");
     let charges = seismic::Charges::tally(&device);
-    let plan = make_plan(HostTier::Unified(Parking::InKernels));
+    let plan = make_plan(HostTier::Unified(Parking::InKernels, crate::planning::BankMemory::Shared));
     let (pools, _) = plan.staging_pools();
     let count = 4u64;
     let slot_bytes = plan.unified_staging_slot_bytes(RoutedTensor::Gate).unwrap();
@@ -2794,4 +2794,30 @@ fn unified_staging_pool_scales_with_one_max_form_across_nine_quant_groups() {
     let addr0 = slot0.shared_address().unwrap().as_ptr() as usize;
     let addr1 = slot1.shared_address().unwrap().as_ptr() as usize;
     assert_eq!(addr1 - addr0, slot_bytes as usize, "different quant forms in distinct slots must never alias");
+}
+
+/// A unified device's bank lies in host-shared memory (`Shared`), except on
+/// a Linux APU whose kernel driver reports a BIOS carve-out: there the host
+/// writes the bank in place in the carve-out first (`Upload`), the device's
+/// own share of unified memory, before host RAM (`BankMemory::Own`).
+#[test]
+fn a_linux_carve_out_holds_the_unified_bank_before_host_ram() {
+    use seismic::fixtures::recorded;
+    let bank = |topology: &seismic::DeviceTopology| {
+        let executor = topology
+            .executors()
+            .iter()
+            .find(|executor| executor.backend() == seismic::BackendName::Vulkan)
+            .expect("a recorded Strix Halo has a Vulkan executor");
+        let host = crate::platform::host_tier(topology, executor).expect("a unified device places shared storage");
+        (host, BankTier::Bank.contract(topology, executor), host.contract(BankTier::Bank), host.contract(BankTier::Host))
+    };
+    let (host, contract, planned, tier) = bank(&recorded::strix_halo_linux_carve_out());
+    assert!(matches!(host, HostTier::Unified(_, crate::planning::BankMemory::Own)), "{host:?}");
+    assert_eq!((contract, planned, tier), (seismic::Contract::Upload, seismic::Contract::Upload, seismic::Contract::Shared));
+    for topology in [recorded::strix_halo_linux(), recorded::strix_halo_windows()] {
+        let (host, contract, planned, _) = bank(&topology);
+        assert!(matches!(host, HostTier::Unified(_, crate::planning::BankMemory::Shared)), "{host:?}");
+        assert_eq!((contract, planned), (seismic::Contract::Shared, seismic::Contract::Shared));
+    }
 }
