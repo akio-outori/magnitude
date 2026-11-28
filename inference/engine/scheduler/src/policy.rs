@@ -39,6 +39,13 @@ impl ServiceLimits {
         self.steps().launch_rows()
     }
 
+    /// These limits with prefill steps of at most `rows`, the launch rows a
+    /// domain was planned for: what its scheduler and readiness serve when
+    /// the load stepped launch rows down (`ExecutorDomain::execution_launch_rows`).
+    pub fn capped_to_launch_rows(&self, rows: usize) -> Self {
+        Self { prefill_tokens: self.prefill_tokens.min(rows), ..self.clone() }
+    }
+
     /// The decode time owed each unit of time prefill runs while decode
     /// waits: decode's share of the device over prefill's.
     pub fn decode_owed(&self) -> f64 {
