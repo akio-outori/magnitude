@@ -155,6 +155,10 @@ pub enum ReportedBy {
     /// `DedicatedSystemMemory` together: the memory the OS does not manage
     /// that it reports as the adapter's.
     DxgiDedicatedMemory,
+    /// The kernel driver's count of the memory the firmware reserves for an
+    /// integrated GPU, which the OS leaves out of host RAM (amdgpu's
+    /// `mem_info_vram_total` on Linux).
+    DriverCarveOut,
     /// DXGI `IDXGIAdapter3::QueryVideoMemoryInfo(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`:
     /// WDDM's per-process local video memory budget (and remaining headroom
     /// `Budget - CurrentUsage`) on Windows.

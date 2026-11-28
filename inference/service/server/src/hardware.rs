@@ -141,6 +141,10 @@ pub fn reported_by(by: ReportedBy) -> HardwareReportedBy {
         ReportedBy::VulkanMaxAllocation => HardwareReportedBy::VulkanMaxAllocation,
         ReportedBy::CudaTotalBeyondDedicated => HardwareReportedBy::CudaTotalBeyondDedicated,
         ReportedBy::DxgiDedicatedMemory => HardwareReportedBy::DxgiDedicatedMemory,
+        // The wire basis names the OS-reported dedicated memory of an adapter
+        // whatever reports it; released clients decode a closed set, so a
+        // Linux driver's carve-out travels as that basis.
+        ReportedBy::DriverCarveOut => HardwareReportedBy::DxgiDedicatedMemory,
         ReportedBy::FilesystemSize => HardwareReportedBy::FilesystemSize,
         ReportedBy::FilesystemAvailable => HardwareReportedBy::FilesystemAvailable,
     }

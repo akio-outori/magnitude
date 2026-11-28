@@ -352,10 +352,26 @@ impl BankTier {
         }
     }
 
+    /// The contract of the tier beside `host`: [`Self::contract_where`],
+    /// except a unified bank whose device has memory of its own the host
+    /// maps ([`BankMemory::Own`]), which the host writes in place there
+    /// (`Upload`) and the device reads at its own memory's bandwidth.
+    pub const fn contract_in(self, host: HostTier) -> seismic::Contract {
+        match (self, host) {
+            (Self::Bank, HostTier::Unified(_, BankMemory::Own)) => seismic::Contract::Upload,
+            (_, HostTier::Unified(..)) => self.contract_where(true),
+            (_, HostTier::Linked) => self.contract_where(false),
+        }
+    }
+
     /// The contract of the tier on `executor`, from the rule
     /// (`DeviceTopology::shared_ranges_lie_in_device_memory`).
     pub fn contract(self, topology: &seismic::DeviceTopology, executor: &seismic::Executor) -> seismic::Contract {
-        self.contract_where(topology.shared_ranges_lie_in_device_memory(executor))
+        let unified = topology.shared_ranges_lie_in_device_memory(executor);
+        match unified {
+            true => self.contract_in(HostTier::Unified(Parking::of(executor.backend()), BankMemory::of(topology, executor))),
+            false => self.contract_where(false),
+        }
     }
 
     /// [`Self::contract`] on `device`.
@@ -410,8 +426,36 @@ pub enum HostTier {
     /// the host reads it into staging and the device's landing launch
     /// converts it in place (`experts::landing`); there is no tier. Where
     /// the device parks ([`Parking`]) sets how soon the host learns a
-    /// converted record's staging is free.
-    Unified(Parking),
+    /// converted record's staging is free; which memory the bank's records
+    /// lie in, [`BankMemory`].
+    Unified(Parking, BankMemory),
+}
+
+/// Which memory a unified bank's records lie in: the host-shared memory
+/// every unified device has (`Shared`), or, on a device with memory of its
+/// own that the host maps beside host RAM (an APU's BIOS carve-out, as the
+/// kernel driver reports it), that memory first (`Upload`), so the bank
+/// fills the device's own share of unified memory before host RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BankMemory {
+    Shared,
+    Own,
+}
+
+impl BankMemory {
+    /// Which memory `executor`'s bank lies in: its own where the first store
+    /// its host-mapped writes lie in (`Upload`) is a driver-reported
+    /// carve-out.
+    pub fn of(topology: &seismic::DeviceTopology, executor: &seismic::Executor) -> Self {
+        let own = topology
+            .first_store(executor, seismic::Contract::Upload)
+            .and_then(|store| topology.store(store))
+            .is_some_and(|store| {
+                matches!(store.kind(), seismic::StoreKind::DeviceMemory(_))
+                    && store.capacity().by == seismic::ReportedBy::DriverCarveOut
+            });
+        if own { Self::Own } else { Self::Shared }
+    }
 }
 
 /// Where the device waits for the host (`seismic::BackendName::parks_in_kernels`),
@@ -441,13 +485,13 @@ impl HostTier {
     pub const fn placer(self) -> Placer {
         match self {
             Self::Linked => Placer::Tier,
-            Self::Unified(_) => Placer::Bank,
+            Self::Unified(..) => Placer::Bank,
         }
     }
 
     /// The contract of `tier`'s records.
     pub const fn contract(self, tier: BankTier) -> seismic::Contract {
-        tier.contract_where(matches!(self, Self::Unified(_)))
+        tier.contract_in(self)
     }
 }
 
@@ -473,6 +517,7 @@ impl BankAllocation {
                 match (*tier, host.contract(*tier)) {
                     (BankTier::Host, _) => ClaimDemand { host: bytes, ..ClaimDemand::default() },
                     (_, seismic::Contract::DeviceOnly) => ClaimDemand { device: bytes, ..ClaimDemand::default() },
+                    (_, seismic::Contract::Upload) => ClaimDemand { upload: bytes, ..ClaimDemand::default() },
                     _ => ClaimDemand { shared: bytes, ..ClaimDemand::default() },
                 }
             }

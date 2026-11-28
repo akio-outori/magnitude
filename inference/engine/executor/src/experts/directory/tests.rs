@@ -90,7 +90,7 @@ fn the_directory_names_map_words_at_the_plans_homes() {
     let selection = crate::ComponentSelection { head: false, vision: false };
     let backend = seismic::BackendName::Metal;
     let resident = crate::ModelLoadPlan::derive(&manifest, &definition, selection, crate::resident_layout(crate::ExecutionPath::Native, backend), crate::PlannedMethod::Plain, crate::planning::fixtures::LIMITS).unwrap();
-    let host = crate::planning::HostTier::Unified(crate::planning::Parking::InKernels);
+    let host = crate::planning::HostTier::Unified(crate::planning::Parking::InKernels, crate::planning::BankMemory::Shared);
     let substrate = crate::planning::bank_substrate(
         backend,
         seismic::NativeAllocations::EXACT,

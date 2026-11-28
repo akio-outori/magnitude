@@ -3490,7 +3490,7 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
 
     let unified = crate::ExecutionPlanDraft::test_bank_substrate(
         backend,
-        crate::planning::HostTier::Unified(crate::planning::Parking::InKernels),
+        crate::planning::HostTier::Unified(crate::planning::Parking::InKernels, crate::planning::BankMemory::Shared),
     );
     let whole_draft = base_draft
         .with_test_bank(&definition, unified, 16, 16, 0, None)

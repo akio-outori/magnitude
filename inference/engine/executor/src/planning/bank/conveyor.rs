@@ -451,7 +451,7 @@ impl BankStructure<'_> {
         let conveyor = self.conveyor_alone()?;
         let scratch = self.scratch(&conveyor)?;
         let carrier = match self.host {
-            HostTier::Unified(_) => ConveyorCarrier::Bank(scratch.lender),
+            HostTier::Unified(..) => ConveyorCarrier::Bank(scratch.lender),
             HostTier::Linked => {
                 let group = self.lender_group();
                 let records = lent_records(self.groups[group].record, &conveyor.bytes)?;
@@ -483,7 +483,7 @@ impl BankStructure<'_> {
         let group = self.lender_group();
         let (forms, experts) = self.scratch_forms();
         let start = match self.host {
-            HostTier::Unified(_) => conveyor.bytes,
+            HostTier::Unified(..) => conveyor.bytes,
             HostTier::Linked => self.form().each(|_| Ok::<_, String>(0))?,
         };
         let mut offsets = vec![0u64; forms.len()];

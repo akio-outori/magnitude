@@ -190,7 +190,7 @@ impl ModelLoadPlan {
         // (`memory::ledger::DeviceLedgers::open_records_pools_at`).
         let blocks = super::size_pool_blocks(structured.granules(), allocations)
             .map_err(PlanError::ResourcePlanning)?;
-        for weight in self.target.iter_mut().filter(|weight| weight.stored_in_slots() && matches!(host, super::HostTier::Unified(_))) {
+        for weight in self.target.iter_mut().filter(|weight| weight.stored_in_slots() && matches!(host, super::HostTier::Unified(..))) {
             let heads = stored_table_heads(definition, weight.role)?;
             let step_rows = heads
                 .checked_mul(magnitude_batching::MAX_CLASS_ROWS as u64)

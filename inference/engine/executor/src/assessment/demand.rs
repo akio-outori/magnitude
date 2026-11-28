@@ -1177,7 +1177,7 @@ pub(crate) mod tests {
             )
             .unwrap();
             let host_tier = if backend == BackendName::Metal {
-                crate::planning::HostTier::Unified(crate::planning::Parking::of(backend))
+                crate::planning::HostTier::Unified(crate::planning::Parking::of(backend), crate::planning::BankMemory::Shared)
             } else {
                 crate::planning::HostTier::Linked
             };

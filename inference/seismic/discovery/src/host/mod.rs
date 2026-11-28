@@ -94,6 +94,13 @@ pub(crate) fn processors(sys: &impl Sys) -> Processors {
     platform::processors(sys)
 }
 
+/// The memory the firmware reserves for the GPU at `location`, which the OS
+/// does not count as host RAM: Linux reads amdgpu's `mem_info_vram_total`;
+/// Windows reports it through DXGI instead (`crate::adapters`).
+pub(crate) fn carve_out(sys: &impl Sys, location: PciLocation) -> Option<u64> {
+    platform::carve_out(sys, location)
+}
+
 /// The memory node of the PCI device at `location`.
 pub(crate) fn device_node(sys: &impl Sys, location: PciLocation) -> HostNode {
     platform::device_node(sys, location)

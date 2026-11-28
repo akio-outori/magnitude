@@ -89,6 +89,11 @@ pub(crate) fn pin(_cpus: &[usize]) -> Result<(), String> {
     Ok(())
 }
 
+/// macOS reads no device's firmware-reserved memory.
+pub(crate) fn carve_out(_sys: &impl Sys, _location: PciLocation) -> Option<u64> {
+    None
+}
+
 /// macOS reads no device's memory node.
 pub(crate) fn device_node(_sys: &impl Sys, _location: PciLocation) -> HostNode {
     HostNode::Any
