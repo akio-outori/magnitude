@@ -1911,7 +1911,7 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
     let vulkan_sample = Sample::scripted(vulkan_scope.changes(), linux_gb10.clone());
     let vulkan_left = seismic::fixtures::GB10_VULKAN_HEAP - 4 * GB;
     let (_, vulkan_reading) = DeviceLedgers::unified_in(&vulkan_scope, shape())
-        .read_granted(&vulkan_sample, DeviceGrant::HostBudget { capacity: seismic::fixtures::GB10_VULKAN_HEAP, left: vulkan_left, dedicated: 0 });
+        .read_granted(&vulkan_sample, DeviceGrant::HostBudget { capacity: seismic::fixtures::GB10_VULKAN_HEAP, left: vulkan_left, dedicated: 0, dedicated_left: 0 });
     assert_eq!(vulkan_reading.device.wired_limit(), None);
     assert_eq!(vulkan_reading.device.budget(), vulkan_left, "bounded by the Vulkan heap budget left");
 
@@ -3101,6 +3101,75 @@ fn cuda_device_cache_reserve_bounds_elastic_bank_without_reducing_resident_admis
     let pressed = ledger.estimate();
     assert_eq!(pressed.hold_room(), bank_bytes - EXTERNAL_CTX);
     assert_eq!(pressed.budget(), VRAM - EXTERNAL_CTX);
+}
+
+/// A carve-out the OS does not manage reads as free only as far as the
+/// device's live sample leaves it (`Reading::with_dedicated`): with 60 GB of
+/// the process's own in a 64 GB carve-out and 12 GB of host RAM in others'
+/// use, the ledger reads those 12 GB as others' and the process's 60 GB as
+/// in use. Added whole, the full carve-out read as free supply, the
+/// process's bytes in it as unobserved, and others' 12 GB as none.
+#[test]
+fn a_full_carve_out_leaves_others_host_ram_in_view() {
+    const HOST: u64 = 62 * GB;
+    const CARVE_OUT: u64 = 64 * GB;
+    const OWN: u64 = 60 * GB;
+    const OTHERS: u64 = 12 * GB;
+
+    let reading = |free: u64| {
+        Reading::host_budget(&host_sample(HOST, HOST - OTHERS), HOST + CARVE_OUT, HOST + CARVE_OUT).with_dedicated(CARVE_OUT, free)
+    };
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    ledger.read(ledger.sampled(clock.next()), reading(CARVE_OUT));
+    let _own = commit(&ledger, OWN);
+
+    ledger.read(ledger.sampled(clock.next()), reading(CARVE_OUT - OWN));
+    let live = ledger.estimate();
+    assert_eq!(live.others(), OTHERS);
+    assert_eq!(live.unobserved_resident(), 0);
+    assert_eq!(live.budget(), HOST + CARVE_OUT - OTHERS);
+
+    ledger.read(ledger.sampled(clock.next()), reading(CARVE_OUT));
+    let whole = ledger.estimate();
+    assert_eq!(whole.others(), 0, "a carve-out added whole hides others' host RAM");
+}
+
+/// Host RAM's bank takes its share of the room other applications leave
+/// (`Reading::with_bank_share`), not every free byte: on a unified Vulkan
+/// grant over 64 GB of RAM, a 75 percent share holds three quarters of the
+/// room beyond committed memory and leaves the rest free, and when another
+/// application takes 16 GB the bank's room falls by three quarters of it,
+/// while resident admission (`budget`, `room`) still sees all of it.
+#[test]
+fn host_bank_takes_its_share_of_what_other_applications_leave() {
+    const TOTAL: u64 = 64 * GB;
+    const COMMITTED: u64 = 8 * GB;
+    const OTHER_APP: u64 = 16 * GB;
+
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    let at = |available: u64, share: u64| Reading::host_budget(&host_sample(TOTAL, available), TOTAL, TOTAL).with_bank_share(share);
+    ledger.read(ledger.sampled(clock.next()), at(48 * GB, 100));
+    let _committed = commit(&ledger, COMMITTED);
+
+    ledger.read(ledger.sampled(clock.next()), at(48 * GB, 100));
+    let whole = ledger.estimate();
+    let spare = whole.budget() - COMMITTED;
+    assert_eq!(whole.hold_room(), spare - whole.cache_reserve(), "a whole share takes every byte beside the compaction floor");
+
+    ledger.read(ledger.sampled(clock.next()), at(48 * GB, 75));
+    let shared = ledger.estimate();
+    assert_eq!(shared.budget(), whole.budget(), "the share bounds no resident admission");
+    assert_eq!(shared.room(), whole.room());
+    assert_eq!(shared.hold_room(), spare / 4 * 3);
+    assert_eq!(shared.import_room(), spare / 4 * 3);
+    assert_eq!(shared.pinned_hold_room(), shared.pinned_budget() - COMMITTED - (shared.pinned_budget() - COMMITTED) / 4);
+
+    ledger.read(ledger.sampled(clock.next()), at(48 * GB - OTHER_APP, 75));
+    let pressed = ledger.estimate();
+    assert_eq!(pressed.budget(), whole.budget() - OTHER_APP);
+    assert_eq!(pressed.hold_room(), (spare - OTHER_APP) / 4 * 3, "the bank yields three quarters of what the other application took");
 }
 
 /// Executing a relief plan at `ReliefBoundary::InFlight` must NEVER invoke a

@@ -84,6 +84,10 @@ pub(super) struct Read {
     /// compaction floor); 0 on plain host stores and wired-ceiling Metal.
     /// Never subtracted from `budget()` or resident admission `room()`.
     cache_reserve: u64,
+    /// The percent of the room beyond committed memory the bank may hold
+    /// (`Reading::bank_share`): below 100 only on host RAM, the store other
+    /// applications share.
+    bank_share: u64,
     /// The store's pool block unit at the reading (`State::unit`).
     unit: u64,
     /// What the process had allocated as the sample shows it (including any
@@ -435,7 +439,8 @@ impl Estimate {
     /// minor KV/scratch growth does not immediately force synchronous bank
     /// reclaim on every turn.
     fn bank_budget(&self) -> u64 {
-        let budget = self.budget().saturating_sub(self.read.cache_reserve);
+        let budget = self.budget();
+        let budget = budget.saturating_sub(self.read.cache_reserve.max(self.left_to_others(budget)));
         match (self.read.ceiling, self.read.grant) {
             (Some(_), Some(grant)) => budget.min(grant.saturating_sub(self.read.unit)),
             _ => budget,
@@ -516,14 +521,14 @@ impl Estimate {
     /// committed memory, other caches, unreleased shed cache, and `guarantee`,
     /// bounded by `cap`.
     pub fn pinned_import_room(&self) -> u64 {
-        self.room_in(self.pinned_budget(), self.guarantee())
+        self.room_in(self.pinned_bank_budget(), self.guarantee())
     }
 
     /// The room the store leaves a pinned host bank for holding already-resident
     /// slots without subtracting the transient `guarantee` derivative a second
     /// time.
     pub fn pinned_hold_room(&self) -> u64 {
-        self.room_in(self.pinned_budget(), 0)
+        self.room_in(self.pinned_bank_budget(), 0)
     }
 
     /// Runtime growth target for a pinned host bank: [`Self::pinned_import_room`]
@@ -539,7 +544,7 @@ impl Estimate {
     /// still regrow immediately.
     pub fn pinned_grow_room(&self) -> u64 {
         let rise = self.read.rise.max(self.read.peak_rise);
-        self.gate_growth(self.room_in(self.pinned_budget(), rise))
+        self.gate_growth(self.room_in(self.pinned_bank_budget(), rise))
     }
 
     /// Live pinned-host headroom for a fresh `sample` taken during background
@@ -564,6 +569,31 @@ impl Estimate {
     /// under the ledger's per-byte value comparison (`Value`).
     pub fn prefix_yields_to_bank(&self) -> bool {
         self.prefix_yields_to_bank
+    }
+
+    /// Of `budget`, what host RAM's bank leaves to other applications: the
+    /// part of the room beyond committed memory past the bank's share
+    /// (`Reading::bank_share`). The room counts the
+    /// bank's own bytes, so the share is no feedback on itself: as others
+    /// take memory the room falls and the bank's share with it, and room
+    /// they free regrows it. None on device stores and under a wired
+    /// ceiling, which bounds the bank by its own grant.
+    fn left_to_others(&self, budget: u64) -> u64 {
+        if self.read.ceiling.is_some() {
+            return 0;
+        }
+        let spare = budget.saturating_sub(self.committed);
+        let share = u128::from(self.read.bank_share.min(100));
+        let taken = u64::try_from(u128::from(spare) * share / 100).expect("a share of a store's bytes fits u64");
+        spare - taken
+    }
+
+    /// `pinned_budget` less what host RAM's bank leaves to other
+    /// applications ([`Self::left_to_others`]): the budget a pinned host
+    /// bank sizes by, never a committed claim's.
+    fn pinned_bank_budget(&self) -> u64 {
+        let budget = self.pinned_budget();
+        budget.saturating_sub(self.left_to_others(budget))
     }
 
     fn room_in(&self, budget: u64, reserve: u64) -> u64 {
@@ -883,6 +913,7 @@ impl State {
             immediate_supply,
             pinned_reserve,
             cache_reserve,
+            bank_share: reading.bank_share(),
             unit,
             visible: visible_allocated,
             nonresident,

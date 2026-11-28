@@ -505,13 +505,15 @@ impl DeviceLedgers {
             }
             (true, DeviceGrant::HostLimit { limit, dedicated }) => {
                 DeviceReading {
-                    device: self.host.read_after(at, Reading::host_limit(sample.host(), limit).with_dedicated(dedicated), after_idle),
+                    device: self.host.read_after(at, Reading::host_limit(sample.host(), limit).with_dedicated(dedicated, dedicated), after_idle),
                     host: None,
                 }
             }
-            (true, DeviceGrant::HostBudget { capacity, left, dedicated }) => {
+            (true, DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left }) => {
                 DeviceReading {
-                    device: self.host.read_after(at, Reading::host_budget(sample.host(), capacity, left).with_dedicated(dedicated), after_idle),
+                    device: self
+                        .host
+                        .read_after(at, Reading::host_budget(sample.host(), capacity, left).with_dedicated(dedicated, dedicated_left), after_idle),
                     host: None,
                 }
             }
@@ -910,8 +912,9 @@ pub enum DeviceGrant {
     HostLimit { limit: u64, dedicated: u64 },
     /// Unified host RAM bounded by a Vulkan heap budget (`left` left of
     /// `capacity` beyond current heap usage), plus any OS-unmanaged
-    /// DXGI-dedicated carve-out bytes spanned by the placement.
-    HostBudget { capacity: u64, left: u64, dedicated: u64 },
+    /// carve-out bytes spanned by the placement (DXGI-dedicated, or a Linux
+    /// driver's), `dedicated_left` of them free at the sample.
+    HostBudget { capacity: u64, left: u64, dedicated: u64, dedicated_left: u64 },
     /// A store of the device's own: `free` of its `capacity` that its grant
     /// leaves, read in step with what the ledger counts, plus an elastic-cache
     /// reserve kept free for external contexts (e.g. CUDA primary context
@@ -1288,12 +1291,13 @@ pub(crate) fn device_grant(
             }
             seismic::GrantKind::HostBudget => {
                 let (capacity, dedicated) = unified_totals(seismic::GrantKind::HostBudget);
+                let dedicated_left = dedicated_left(topology, path_ids, sample).map_or(dedicated, |left| left.min(dedicated));
                 let left = sample
                     .grant
                     .unwrap_or_else(|| panic!("invariant violated: {} read no grant with its usage", executor.selector()))
                     .left
                     .min(capacity);
-                DeviceGrant::HostBudget { capacity, left, dedicated }
+                DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left }
             }
             seismic::GrantKind::DeviceUnopened => {
                 let capacity = topology.store(first.store()).expect("a path's store is of its revision").capacity().value;
@@ -1319,6 +1323,31 @@ pub(crate) fn device_grant(
             }
         },
     }
+}
+
+/// What the live sample leaves of the placement's device-dedicated paths
+/// (a carve-out the OS does not manage), summed: their grants less what the
+/// process uses of the device's heaps, attributed to them first. Only the
+/// sample shows what of a carve-out is in use: host RAM's counters never
+/// do, so without it a full carve-out reads as free supply and hides what
+/// others use of host RAM. None where a path reports no live grant (a
+/// scripted sample), and the carve-out reads free as before.
+fn dedicated_left(topology: &seismic::DeviceTopology, path_ids: &[seismic::AccessPathId], sample: &Sample) -> Option<u64> {
+    let status = sample.status();
+    path_ids
+        .iter()
+        .map(|id| topology.access_path(*id).expect("a placement's path belongs to its topology"))
+        .filter(|path| {
+            matches!(
+                topology.store(path.store()).expect("a path's store is of its revision").kind(),
+                seismic::StoreKind::DeviceMemory(_)
+            )
+        })
+        .map(|path| match status.sample.executors.contains(&path.executor()) {
+            true => status.grant_left(path).and_then(Result::ok).map(|left| left.value),
+            false => None,
+        })
+        .try_fold(0u64, |sum, left| left.map(|bytes| sum.saturating_add(bytes)))
 }
 
 /// Whether `device`'s own memory and host RAM are one store: unified memory,
@@ -1426,7 +1455,7 @@ mod tests {
 
         let grant = device_grant(&topology, vulkan, &sample);
         match grant {
-            DeviceGrant::HostBudget { capacity, left, dedicated } => {
+            DeviceGrant::HostBudget { capacity, left, dedicated, .. } => {
                 assert_eq!(capacity, LUNAR_LAKE_WINDOWS_HEAP);
                 assert_eq!(left, live_left);
                 assert_eq!(dedicated, LUNAR_LAKE_WINDOWS_DEDICATED);
@@ -1466,7 +1495,7 @@ mod tests {
 
         let grant = device_grant(&topology, vulkan, &sample);
         match grant {
-            DeviceGrant::HostBudget { capacity, left, dedicated } => {
+            DeviceGrant::HostBudget { capacity, left, dedicated, .. } => {
                 assert_eq!(capacity, expected_total);
                 assert_eq!(left, live_left);
                 assert_eq!(dedicated, STRIX_HALO_WINDOWS_DEDICATED);
