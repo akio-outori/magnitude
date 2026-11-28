@@ -148,6 +148,27 @@ pub(crate) fn unified_gpu_bank_reserve(total: u64) -> u64 {
     (total / 64).clamp(MIN_RESERVE, MAX_RESERVE).min(total)
 }
 
+/// The percent of host RAM's room the expert bank may hold as cache: the
+/// room beyond committed memory that other applications leave, the bank's
+/// own bytes counted in it. The rest stays free for them, so the bank
+/// yields to their growth before the OS has to reclaim, and follows their
+/// use both ways. `MAGNITUDE_HOST_BANK_SHARE` sets it (1 to 100; 100 takes
+/// every free byte beside the unified compaction floor, as before); 75 by
+/// default. Device memory, carve-outs included, is never shared this way.
+/// Unit tests read 100, the behavior their figures were written for, and
+/// set a share on a reading ([`Reading::with_bank_share`]).
+pub(crate) fn host_bank_share() -> u64 {
+    const DEFAULT: u64 = if cfg!(test) { 100 } else { 75 };
+    static SHARE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| {
+        std::env::var("MAGNITUDE_HOST_BANK_SHARE")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|share| (1..=100).contains(share))
+            .unwrap_or(DEFAULT)
+    })
+}
+
 /// One store's figures at one sample: the ledger's one OS input
 /// ([`super::ledger::Ledger::read`]). Fields are private: `supply ≤ total`
 /// holds by construction.
@@ -163,6 +184,9 @@ pub struct Reading {
     /// `0` on host stores. Never subtracted from `budget()` or resident
     /// admission `room()`.
     cache_reserve: u64,
+    /// The percent of the room beyond committed memory the expert bank may
+    /// hold ([`host_bank_share`] on host RAM, 100 on device stores).
+    bank_share: u64,
     /// A unified device's grant over host RAM (§4.3).
     grant: Option<HostGrant>,
     /// Host RAM's paging signals, where the store is host RAM.
@@ -255,6 +279,7 @@ impl Reading {
             supply: sample.supply,
             reclaim_band: sample.reclaim_band,
             cache_reserve: 0,
+            bank_share: host_bank_share(),
             grant: None,
             paging: Some(Paging {
                 harm: sample.harm,
@@ -325,18 +350,22 @@ impl Reading {
     }
 
     /// Add `dedicated` bytes of OS-unmanaged device-dedicated memory (e.g.
-    /// Windows DXGI `DedicatedVideoMemory` on an integrated GPU whose placement
-    /// spans `[DeviceMemory(dedicated), HostRam(beyond)]`) to this unified
-    /// host reading's total and immediate free supply.
+    /// Windows DXGI `DedicatedVideoMemory` or a Linux driver's carve-out on an
+    /// integrated GPU whose placement spans `[DeviceMemory(dedicated),
+    /// HostRam(beyond)]`) to this unified host reading's total, and the
+    /// `free` of them the device's sample leaves to its immediate free supply.
+    /// The carve-out's use shows in no host counter: added whole, a full
+    /// carve-out reads as free and the process's bytes in it as unobserved,
+    /// which hides others' use of host RAM as much.
     ///
     /// Windows `GlobalMemoryStatusEx::ullTotalPhys` excludes BIOS-carved-out
     /// dedicated memory (e.g. 96 GB on Strix Halo, 128 MiB on Intel Arc 140V),
     /// while the unified Vulkan/CUDA grant spans both the dedicated carve-out
     /// and shared system RAM.
-    pub fn with_dedicated(mut self, dedicated: u64) -> Self {
+    pub fn with_dedicated(mut self, dedicated: u64, free: u64) -> Self {
         if dedicated > 0 {
             self.total = self.total.saturating_add(dedicated);
-            let add = i64::try_from(dedicated).expect("dedicated memory fits i64");
+            let add = i64::try_from(free.min(dedicated)).expect("dedicated memory fits i64");
             self.supply.free_beyond_target = self.supply.free_beyond_target.saturating_add(add);
         }
         self
@@ -351,7 +380,7 @@ impl Reading {
     pub fn device(capacity: u64, free: u64, lag: seismic::Lag) -> Self {
         assert!(free <= capacity, "invariant violated: a device's grant leaves {free} of its {capacity} bytes");
         let supply = seismic::Supply { free_beyond_target: i64::try_from(free).expect("a store's bytes fit i64"), clean_cache: 0, cold_reclaimable: 0 };
-        Self { total: capacity, supply, reclaim_band: 0, cache_reserve: 0, grant: None, paging: None, own_reclaimed: None, lag }
+        Self { total: capacity, supply, reclaim_band: 0, cache_reserve: 0, bank_share: 100, grant: None, paging: None, own_reclaimed: None, lag }
     }
 
     /// Attach an elastic-cache-only headroom reserve to a discrete device
@@ -359,6 +388,23 @@ impl Reading {
     pub fn with_cache_reserve(mut self, reserve: u64) -> Self {
         self.cache_reserve = reserve.min(self.total);
         self
+    }
+
+    /// The bank's share of host RAM's room set to `share` percent (1 to 100;
+    /// [`host_bank_share`] by default).
+    ///
+    /// # Panics
+    /// Where `share` lies outside 1 to 100.
+    pub fn with_bank_share(mut self, share: u64) -> Self {
+        assert!((1..=100).contains(&share), "invariant violated: a bank share of {share} percent");
+        self.bank_share = share;
+        self
+    }
+
+    /// The percent of the room beyond committed memory the expert bank may
+    /// hold as cache: below 100 only on host RAM.
+    pub(crate) fn bank_share(&self) -> u64 {
+        self.bank_share
     }
 
     /// Elastic-cache-only headroom reserved below `budget()`:
