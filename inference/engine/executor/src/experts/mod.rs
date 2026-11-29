@@ -145,11 +145,24 @@ impl Words {
             return Err(format!("bank words at {:p}, not 8-byte aligned", base.as_ptr()));
         }
         let words = Self { tensor, len };
-        for index in 0..len {
-            words
-                .tensor
-                .store_release(index as u64 * 4, initial as u32)
-                .map_err(|error| format!("bank word {index}: {error}"))?;
+        // Every word `initial`, then one release fence publishes them all:
+        // what a release store of each orders, without a checked store per
+        // word (millions of them on a large bank, a load's seconds).
+        match words.tensor.shared_words().ok().filter(|shared| shared.len() >= len) {
+            Some(shared) => {
+                for word in &shared[..len] {
+                    word.store(initial as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            }
+            None => {
+                for index in 0..len {
+                    words
+                        .tensor
+                        .store_release(index as u64 * 4, initial as u32)
+                        .map_err(|error| format!("bank word {index}: {error}"))?;
+                }
+            }
         }
         Ok(words)
     }
