@@ -104,3 +104,29 @@ pub fn take() -> Vec<Event> {
     events.sort_by_key(|event| event.at);
     events
 }
+
+/// Where `MAGNITUDE_TIMELINE` asks the timeline to be written, turning
+/// recording on the first time it is asked (a diagnostic, off by default).
+pub fn from_env() -> Option<std::path::PathBuf> {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        let dir = std::env::var_os("MAGNITUDE_TIMELINE").map(std::path::PathBuf::from)?;
+        record();
+        Some(dir)
+    });
+    dir.clone()
+}
+
+/// Write the events since the last take to `<MAGNITUDE_TIMELINE>/<name>.tsv`
+/// (time ns, kind, job, a, b, c), when the env asks for it.
+pub fn dump_env(name: &str) {
+    let Some(dir) = from_env() else { return };
+    let events = take();
+    let _ = std::fs::create_dir_all(&dir);
+    let mut out = String::with_capacity(events.len() * 48);
+    for e in &events {
+        use std::fmt::Write;
+        let _ = writeln!(out, "{}\t{}\t{}\t{}\t{}\t{}", e.at, e.kind.name(), e.job, e.a, e.b, e.c);
+    }
+    let _ = std::fs::write(dir.join(format!("{name}.tsv")), out);
+}
