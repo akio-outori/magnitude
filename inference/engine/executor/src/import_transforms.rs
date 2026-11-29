@@ -660,6 +660,53 @@ fn to_usize(value: u64) -> Result<usize, String> {
 /// representation, then its reference decode. Exact: a packed value (a
 /// scale times a code) is an F32 value.
 pub(crate) fn dequantize(source: Element, shape: &[u64], bytes: &[u8]) -> Result<Vec<u8>, String> {
+    // Rows decode independently: a tensor of whole rows is decoded a band
+    // of rows at a time, each band on its own thread, by a source's fast row
+    // decoder where it has one (`crate::shortlist::FastDecoder`, exact
+    // against the reference below) and by the reference otherwise.
+    let columns = shape.last().copied().unwrap_or(0) as usize;
+    let rows = if columns == 0 { 0 } else { shape.iter().product::<u64>() as usize / columns };
+    if rows > 1 && bytes.len() % rows == 0 {
+        let row_bytes = bytes.len() / rows;
+        let threads = seismic::threads::share().get().min(bytes.len().div_ceil(DEQUANTIZE_BYTES_PER_THREAD)).max(1);
+        let fast = crate::shortlist::FastDecoder::of(source);
+        if threads > 1 || fast.is_some() {
+            let band = rows.div_ceil(threads);
+            let mut out = vec![0u8; rows * columns * 4];
+            std::thread::scope(|scope| -> Result<(), String> {
+                let mut handles = Vec::with_capacity(threads);
+                for (index, dst) in out.chunks_mut(band * columns * 4).enumerate() {
+                    let count = dst.len() / (columns * 4);
+                    let src = &bytes[index * band * row_bytes..][..count * row_bytes];
+                    handles.push(scope.spawn(move || -> Result<(), String> {
+                        match fast {
+                            Some(decoder) => {
+                                let mut row = vec![0f32; columns];
+                                for (src, dst) in src.chunks_exact(row_bytes).zip(dst.chunks_exact_mut(columns * 4)) {
+                                    decoder.decode_row(src, &mut row);
+                                    for (dst, value) in dst.chunks_exact_mut(4).zip(&row) {
+                                        dst.copy_from_slice(&value.to_le_bytes());
+                                    }
+                                }
+                            }
+                            None => dst.copy_from_slice(&dequantize_reference(source, &[count as u64, columns as u64], src)?),
+                        }
+                        Ok(())
+                    }));
+                }
+                handles.into_iter().try_for_each(|handle| handle.join().map_err(|_| "dequantize worker panicked".to_string())?)
+            })?;
+            return Ok(out);
+        }
+    }
+    dequantize_reference(source, shape, bytes)
+}
+
+/// The source bytes each thread of a [`dequantize`] takes at least.
+const DEQUANTIZE_BYTES_PER_THREAD: usize = 1 << 20;
+
+/// [`dequantize`] by the registry's reference alone, on the calling thread.
+pub(crate) fn dequantize_reference(source: Element, shape: &[u64], bytes: &[u8]) -> Result<Vec<u8>, String> {
     let packet = crate::planning::value_packets(source)
         .ok_or_else(|| format!("{} has no packet representation", source.name()))?;
     let canonical = packet
@@ -864,6 +911,33 @@ mod tests {
         assert_eq!(out.len() as u64, source.canonical_byte_len(&[96, 32]).unwrap());
         let error = admit(&weight(80, vec![part("k", 16), part("v", 32)]), &[32, 32], source).unwrap_err();
         assert!(error.contains("[16, 32]") && error.contains("tiles of 32 rows"), "{error}");
+    }
+
+    /// A tensor of many rows dequantizes in bands on several threads, by the
+    /// fast row decoders and by the reference, to exactly the reference's
+    /// values on the whole tensor.
+    #[test]
+    fn banded_dequantize_is_the_reference() {
+        for (name, block_bytes, block, scales) in [("gguf_q8_0", 34usize, 32usize, &[0usize][..]), ("gguf_q4_k", 144, 256, &[0, 2]), ("gguf_q4_0", 18, 32, &[0])] {
+            let source = Element::named(name).unwrap();
+            let (rows, columns) = (1024usize, 512usize);
+            let mut state = 0x2545_f491u32;
+            let mut bytes: Vec<u8> = (0..rows * columns / block * block_bytes)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    (state >> 24) as u8
+                })
+                .collect();
+            for at in (0..bytes.len()).step_by(block_bytes) {
+                for &offset in scales {
+                    bytes[at + offset..at + offset + 2].copy_from_slice(&0x2c00u16.to_le_bytes());
+                }
+            }
+            let shape = [rows as u64, columns as u64];
+            assert_eq!(dequantize(source, &shape, &bytes).unwrap(), dequantize_reference(source, &shape, &bytes).unwrap(), "{name}");
+        }
     }
 
     /// A Q8_0 block (an f16 scale, then 32 int8 codes) dequantizes to the
