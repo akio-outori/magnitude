@@ -850,12 +850,28 @@ pub fn longest_history(limits: TuningLimits, window: Option<u64>) -> u64 {
 /// the context, or for a layer whose window is shorter than the context
 /// the window, which it sees in every prompt longer than it and never
 /// exceeds. A window that holds the whole context bounds nothing.
+///
+/// The longest is held to the objective's longest context
+/// ([`workload::contexts`]): no metric's launch sees more history, and the
+/// longest point is one of the three a launch's time is interpolated
+/// between ([`apply_invocation_counts`]). A point at the model's whole
+/// context instead (1048576 rows for GLM-5.3 Flash) priced every launch
+/// past 4096 rows of history against a history up to 16 times longer than
+/// any metric runs, and timed one launch of a dense prefill over all of it,
+/// which no division of a submission bounds: on a Radeon 8060S (RADV) the
+/// default `attention_prefill` there ran past amdgpu's job timeout and lost
+/// the device, failing the load's tuning.
 pub fn with_contexts(
     limits: TuningLimits,
     window: Option<u64>,
     rows: Vec<PointShape>,
 ) -> Vec<PointShape> {
-    let longest = longest_history(limits, window);
+    let longest = longest_history(limits, window).min(
+        workload::contexts(limits)
+            .into_iter()
+            .max()
+            .expect("the workload has a context"),
+    );
     let mut contexts = TUNING_CONTEXTS
         .into_iter()
         .filter(|context| *context <= longest)

@@ -3456,7 +3456,7 @@ fn stored_attention_choice_must_admit_every_served_span_class() {
 }
 
 #[test]
-fn full_context_demand_is_nonnegative_and_covers_the_actual_longest_history() {
+fn full_context_demand_is_nonnegative_and_covers_the_objectives_longest_history() {
     let limits = TuningLimits {
         context_tokens: 262144,
         ..LIMITS
@@ -3467,7 +3467,10 @@ fn full_context_demand_is_nonnegative_and_covers_the_actual_longest_history() {
             .iter()
             .all(|point| point.weight.is_finite() && point.weight >= 0.)
     );
-    assert!(points.iter().any(|point| point.context == Some(262144)));
+    // The longest history any metric's launch sees, not the model's context.
+    let longest = workload::contexts(limits).into_iter().max().unwrap();
+    assert!(points.iter().any(|point| point.context == Some(longest)));
+    assert!(points.iter().all(|point| point.context <= Some(longest)));
     assert!((points.iter().map(|point| point.weight).sum::<f64>() - 1.).abs() < 1e-12);
 }
 #[test]
@@ -4517,4 +4520,18 @@ fn tuning_limits_rounds_non_power_of_two_context_up_to_covering_pass_row_class()
     };
     definition.decoder.context_limit = 4052;
     assert_eq!(TuningLimits::of(four_places, &load, &definition).max_pass_rows, 2048);
+}
+
+/// A model whose context exceeds every metric's is tuned at the objective's
+/// longest context, not its own: no point times a history no metric runs.
+#[test]
+fn points_stop_at_the_objectives_longest_context() {
+    let long = TuningLimits { context_tokens: 1 << 20, ..LIMITS };
+    let longest = workload::contexts(long).into_iter().max().unwrap();
+    assert!(longest < long.context_tokens);
+    let points = attention_points(long);
+    assert_eq!(points.iter().filter_map(|point| point.context).max(), Some(longest));
+    // A window shorter than the objective's longest still bounds it.
+    let windowed = with_contexts(long, Some(4096), vec![row_point(8, 1.)]);
+    assert_eq!(windowed.iter().filter_map(|point| point.context).max(), Some(4096));
 }
