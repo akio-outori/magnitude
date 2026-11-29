@@ -2372,10 +2372,19 @@ impl Scratch {
             self.lease_records = self.compute_lease_records(core);
         }
         let tier = core.groups[lender].tier.as_deref();
+        // What the relocation has copied and how long it took: where the
+        // host reads the records' memory slower than a read of them from the
+        // drive would land (uncached host loads from a carve-out mapping run
+        // at a few hundred MB/s), the rest are left to be read on demand.
+        let mut moved = (0u64, std::time::Duration::ZERO);
         let mut copy_fn = |src: u32, dst: u32| -> bool {
             let Some(tensors) = tier else {
                 return false;
             };
+            if moved.0 >= RELOCATION_PROBE_BYTES && (moved.0 as f64) < RELOCATION_FLOOR_BYTES_PER_SECOND * moved.1.as_secs_f64() {
+                return false;
+            }
+            let began = std::time::Instant::now();
             assert_ne!(src, dst, "lease relocation source and destination must differ ({src})");
             // Non-blocking hold across all tensors first: `Scratch::lease` runs
             // inside `residency` / `NoBlockingAllocationGuard`, where calling
@@ -2398,10 +2407,22 @@ impl Scratch {
                 // unheld kept record (read-only), and `dst` is ready or an
                 // unheld victim.
                 unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), d.address().as_ptr(), bytes as usize) };
+                moved.0 += bytes;
             }
+            moved.1 += began.elapsed();
             true
         };
-        let copy = tier.is_some().then_some(&mut copy_fn as &mut dyn FnMut(u32, u32) -> bool);
+        let copied = std::cell::Cell::new((0u64, 0u64, std::time::Duration::ZERO));
+        let mut timed_copy = |src: u32, dst: u32| -> bool {
+            let t = std::time::Instant::now();
+            let ok = copy_fn(src, dst);
+            let (n, b, d) = copied.get();
+            let bytes: u64 = if ok { tier.map_or(0, |ts| ts.iter().map(|t| t.records.bytes()).sum()) } else { 0 };
+            copied.set((n + ok as u64, b + bytes, d + t.elapsed()));
+            ok
+        };
+        let lease_began = std::time::Instant::now();
+        let copy = tier.is_some().then_some(&mut timed_copy as &mut dyn FnMut(u32, u32) -> bool);
         // Host-record leasing (including any host-record memcpy via `copy`) runs
         // completely outside `transport.registry` lock.
         let unmapped = core.directory.lease_host_records(
@@ -2411,6 +2432,10 @@ impl Scratch {
             may_evict,
             copy,
         );
+        let (n, b, d) = copied.get();
+        if n > 0 || lease_began.elapsed() > std::time::Duration::from_millis(100) {
+            tracing::info!("scratch lease: lender={lender} relocated={n} bytes={b} copy_s={:.3} lease_s={:.3} unmapped={}", d.as_secs_f64(), lease_began.elapsed().as_secs_f64(), unmapped.len());
+        }
         for (owner, expert) in unmapped {
             self.demote(owner, expert);
         }
@@ -4053,3 +4078,11 @@ mod tests {
         assert_eq!(prefill_hit_probability(8, 8, 1.0), 1.0);
     }
 }
+
+/// The bytes a lease's relocation copies before its rate is judged.
+const RELOCATION_PROBE_BYTES: u64 = 256 << 20;
+
+/// The least rate a lease's relocation keeps copying at: below it the host
+/// moves a record slower than the drive reads one, so a record is better
+/// left to be read again on demand.
+const RELOCATION_FLOOR_BYTES_PER_SECOND: f64 = 2e9;
