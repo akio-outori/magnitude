@@ -678,7 +678,7 @@ pub(crate) fn dequantize(source: Element, shape: &[u64], bytes: &[u8]) -> Result
                 for (index, dst) in out.chunks_mut(band * columns * 4).enumerate() {
                     let count = dst.len() / (columns * 4);
                     let src = &bytes[index * band * row_bytes..][..count * row_bytes];
-                    handles.push(scope.spawn(move || -> Result<(), String> {
+                    handles.push(seismic::threads::spawn_scoped(scope, "import-dequantize", move || -> Result<(), String> {
                         match fast {
                             Some(decoder) => {
                                 let mut row = vec![0f32; columns];
@@ -692,7 +692,7 @@ pub(crate) fn dequantize(source: Element, shape: &[u64], bytes: &[u8]) -> Result
                             None => dst.copy_from_slice(&dequantize_reference(source, &[count as u64, columns as u64], src)?),
                         }
                         Ok(())
-                    }));
+                    }).map_err(|error| format!("dequantize thread: {error}"))?);
                 }
                 handles.into_iter().try_for_each(|handle| handle.join().map_err(|_| "dequantize worker panicked".to_string())?)
             })?;
