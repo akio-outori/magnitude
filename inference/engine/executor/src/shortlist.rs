@@ -349,7 +349,7 @@ fn quantize_block_q2_0(values: &[f32; 64], out: &mut [u8; 18]) {
 }
 
 #[derive(Clone, Copy)]
-enum FastDecoder {
+pub(crate) enum FastDecoder {
     F32,
     F16,
     BF16,
@@ -360,7 +360,7 @@ enum FastDecoder {
 }
 
 impl FastDecoder {
-    fn of(source: Element) -> Option<Self> {
+    pub(crate) fn of(source: Element) -> Option<Self> {
         match source.name() {
             "f32" => Some(Self::F32),
             "f16" => Some(Self::F16),
@@ -373,7 +373,7 @@ impl FastDecoder {
         }
     }
 
-    fn decode_row(self, src: &[u8], out: &mut [f32]) {
+    pub(crate) fn decode_row(self, src: &[u8], out: &mut [f32]) {
         match self {
             Self::F32 => {
                 for (dst, chunk) in out.iter_mut().zip(src.chunks_exact(4)) {
@@ -530,7 +530,7 @@ mod tests {
                         .copy_from_slice(&scale_bits);
                 }
             }
-            let ref_bytes = crate::import_transforms::dequantize(source, &[1, cols as u64], &bytes).unwrap();
+            let ref_bytes = crate::import_transforms::dequantize_reference(source, &[1, cols as u64], &bytes).unwrap();
             let ref_vals: Vec<f32> = ref_bytes
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
