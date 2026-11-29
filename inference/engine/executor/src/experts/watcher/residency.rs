@@ -520,6 +520,7 @@ impl Residency {
                 if let Some(line) = self.shared.telemetry.take_route_stats_summary(residency) {
                     tracing::info!("route stats (request {}): {line}", request.0);
                 }
+                seismic_io::timeline::dump_env(&format!("request-{}", request.0));
             }
         }
         if !self.shared.resizing.is_pending() {
