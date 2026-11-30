@@ -1372,6 +1372,15 @@ fn assemble_domain(
         "load",
         "pricing the load: its step, shrink moves and host storage's routes",
     );
+    // Pricing walks the executor's costs and the bank's lines through the
+    // kernels' checked entries many times over. Outside a planning session a
+    // kernel module is held only while a lookup holds it
+    // (`module_from_bundle`), so every lookup decoded the whole kernel bundle
+    // again: on a Radeon 8060S, DeepSeek V4.1 Flash's pricing spent 12.7 s on
+    // one core, 44% of it in the bundle's SHA-256 checksum and most of the
+    // rest decoding and hashing its IR. One session shares a single decode
+    // across the walk, and drops it once the load is priced.
+    let pricing_session = seismic::PlanningSession::begin();
     let bank = planned
         .load()
         .expert_bank()
@@ -1384,6 +1393,7 @@ fn assemble_domain(
     domain
         .measure_load(load_measures(&pricing).map_err(internal)?, &mut bindings)
         .map_err(|error| internal(error.to_string()))?;
+    drop(pricing_session);
     phase.enter("warm-up forward");
     let bindings = warm_up(&mut domain, bindings, primes_drafter)?;
     phase.enter("loaded memory report");
