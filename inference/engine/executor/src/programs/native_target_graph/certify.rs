@@ -1776,6 +1776,13 @@ struct TargetFamilyComposition {
     picked: Vec<Option<PickedRead>>,
 }
 
+/// A distinct graphed layout's index in a composition's intern table. The
+/// table lives only while one composition certifies, so its width costs a few
+/// bytes per layout; a model whose blocks, row classes, stages and pass lengths
+/// multiply past 65,535 layouts (DeepSeek V4.1 Flash with a 32-row pass) must
+/// still certify.
+type GraphedId = u32;
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Graphed {
     Entry(EntryTokens),
@@ -1876,15 +1883,15 @@ impl TargetFamilyComposition {
 
         // Intern table for `LaunchGraphs` layouts.
         let mut graphed_table: Vec<Graphed> = Vec::new();
-        let mut graphed_ids: FxHashMap<Graphed, u16> = fx_map();
-        let mut intern = |graphed: Graphed| -> u16 {
+        let mut graphed_ids: FxHashMap<Graphed, GraphedId> = fx_map();
+        let mut intern = |graphed: Graphed| -> GraphedId {
             *graphed_ids.entry(graphed).or_insert_with(|| {
-                let id = u16::try_from(graphed_table.len()).expect("distinct graphed layouts exceed u16");
+                let id = GraphedId::try_from(graphed_table.len()).expect("distinct graphed layouts exceed GraphedId");
                 graphed_table.push(graphed);
                 id
             })
         };
-        let mut entry_ids: Vec<u16> = Vec::with_capacity(entries.len() + usize::from(per_layer.is_some()));
+        let mut entry_ids: Vec<GraphedId> = Vec::with_capacity(entries.len() + usize::from(per_layer.is_some()));
         for &source in entries.keys() {
             entry_ids.push(intern(Graphed::Entry(source)));
         }
@@ -1912,7 +1919,7 @@ impl TargetFamilyComposition {
         let mut sealed_least = GraphCounts::default();
         let mut block_classes = vec![GraphCounts::default(); block_count];
         let mut block_bindings = vec![GraphCounts::default(); block_count];
-        let mut once_staged: Vec<(u16, OnceStage, u64)> = Vec::new();
+        let mut once_staged: Vec<(GraphedId, OnceStage, u64)> = Vec::new();
 
         let seg_count = segment_classes(max_segments).count() as u64;
         let scores: Vec<bool> = blocks.iter().map(|&slot| slot_scores(slot)).collect();
@@ -2129,7 +2136,7 @@ impl TargetFamilyComposition {
             served: ServedForm,
             listings: &'a BlockListings,
             count: u64,
-            once_runs: Vec<(u16, u64)>,
+            once_runs: Vec<(GraphedId, u64)>,
         }
 
         let mut block_groups: Vec<BlockGroup<'_>> = Vec::new();
@@ -2185,6 +2192,29 @@ impl TargetFamilyComposition {
         }
 
         let k = graphed_table.len();
+        {
+            // What the layouts multiply over, for a model whose table grows large.
+            let (mut shapes, mut forms, mut stages, mut passes_seen) =
+                (FxHashSet::default(), FxHashSet::default(), FxHashSet::default(), FxHashSet::default());
+            for graphed in &graphed_table {
+                if let Graphed::Block(first, (form, _, _, stage, pass_rows)) | Graphed::Untapped(first, (form, _, _, stage, pass_rows)) = *graphed {
+                    shapes.insert(first);
+                    forms.insert(form);
+                    stages.insert(stage);
+                    passes_seen.insert(pass_rows);
+                }
+            }
+            tracing::debug!(
+                layouts = k,
+                blocks = block_count,
+                shapes = shapes.len(),
+                row_classes = row_classes.len(),
+                row_forms = forms.len(),
+                stages = stages.len(),
+                pass_lengths = passes_seen.len(),
+                "target graph layouts interned"
+            );
+        }
         let mut most = vec![0u64; k];
         let mut decode = vec![0u64; k];
         let mut runs = vec![0u64; k];
@@ -2531,10 +2561,10 @@ fn verify_composition_against_enumeration<L: Certified>(
     );
 
     let mut graphed_table: Vec<Graphed> = Vec::new();
-    let mut graphed_ids: HashMap<Graphed, u16> = HashMap::new();
-    let mut intern = |graphed: Graphed| -> u16 {
+    let mut graphed_ids: HashMap<Graphed, GraphedId> = HashMap::new();
+    let mut intern = |graphed: Graphed| -> GraphedId {
         *graphed_ids.entry(graphed).or_insert_with(|| {
-            let id = u16::try_from(graphed_table.len()).expect("distinct graphed layouts exceed u16");
+            let id = GraphedId::try_from(graphed_table.len()).expect("distinct graphed layouts exceed GraphedId");
             graphed_table.push(graphed);
             id
         })
@@ -2546,8 +2576,8 @@ fn verify_composition_against_enumeration<L: Certified>(
     if per_layer.is_some() {
         entry_ids.push(intern(Graphed::PerLayer));
     }
-    let mut once_staged: Vec<(u16, OnceStage, u64)> = Vec::new();
-    let mut run_entries: Vec<(usize, StagedClass, u16)> = Vec::new();
+    let mut once_staged: Vec<(GraphedId, OnceStage, u64)> = Vec::new();
+    let mut run_entries: Vec<(usize, StagedClass, GraphedId)> = Vec::new();
     for (index, staged) in enumeration
         .sealing
         .iter()
