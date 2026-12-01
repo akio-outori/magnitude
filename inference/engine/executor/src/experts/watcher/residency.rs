@@ -460,15 +460,15 @@ impl Residency {
                     );
                     for chosen in choices.iter_mut() {
                         if let Some(lp) = self.prefetch.take_landed_prefetch((layer, chosen.expert)) {
-                            engagement.record_landed_hit(lp.bytes, lp.carryover);
+                            engagement.record_landed_hit(lp.bytes);
                         }
                         let link_landed = self.ledger.has_link_landed(step, layer, chosen.expert);
                         if classify_link_stage_hit(chosen, link_landed, link_only) {
-                            engagement.record_staged_hit(layer_bytes, false);
+                            engagement.record_staged_hit(layer_bytes);
                         }
                     }
                 }
-                self.prefetch.prune_evicted_prefetches(&mut self.core, &self.shared);
+                self.prefetch.prune_evicted_prefetches(&mut self.core);
             }
             let _ = self.ledger.tell(event);
             if began_step.is_some() || draft_tokens {
@@ -476,12 +476,12 @@ impl Residency {
                     .directory
                     .set_token_reads(self.ledger.token_protected().iter().copied());
             }
-            if let Some(step) = began_step {
+            if began_step.is_some() {
                 if let Some((step, m_active)) = decode_began {
                     self.core.directory.set_decode_rows(m_active);
                     self.prefetch.decode_step_began(step, &self.shared);
                 }
-                self.prefetch.on_began(step);
+                self.prefetch.on_began();
             } else if draft {
                 self.shared.telemetry.engagement().on_draft_window(true, Instant::now());
                 self.prefetch.on_draft_window();
@@ -493,8 +493,7 @@ impl Residency {
             if let Some(request) = closed_request {
                 self.core.directory.clear_token_reads();
                 self.shared.telemetry.engagement().on_draft_window(false, Instant::now());
-                self.prefetch.prune_evicted_prefetches(&mut self.core, &self.shared);
-                self.prefetch.on_request_closed();
+                self.prefetch.prune_evicted_prefetches(&mut self.core);
                 let site_served = self.shared.compute.site_served();
                 let mut residency = self.shared.telemetry.residency();
                 residency.vram_held = (0..self.core.layers.len())
@@ -561,7 +560,7 @@ impl Residency {
         }
         let joined = self.join();
         let retired = self.retire();
-        let (landed, newly_landed) = self.prefetch.settle(&mut self.core.directory, &mut self.ledger, &self.shared);
+        let (landed, newly_landed) = self.prefetch.settle(&mut self.core.directory, &mut self.ledger);
         let refilled = self.refill_tier();
         // Pipeline chain-through: if Path 1 just landed an expert into Tier 1
         // that is live in `NameLedger` for an upcoming step, mark changed so
@@ -703,7 +702,7 @@ impl Residency {
         if paused {
             self.prefetch.cancel_cover();
         }
-        let (settled, newly_landed) = self.prefetch.settle(&mut self.core.directory, &mut self.ledger, shared);
+        let (settled, newly_landed) = self.prefetch.settle(&mut self.core.directory, &mut self.ledger);
         let chain_through = !paused && newly_landed.into_iter().any(|(layer, expert)| self.ledger.is_wanted(layer, expert));
         let refilled = self.refill_tier();
         let reads_finished = self.prefetch.take_reads_finished();
@@ -745,7 +744,7 @@ impl Residency {
     /// after settling.
     fn advance_retired(&mut self, progress: Point) {
         self.prefetch.past(progress);
-        let _ = self.prefetch.settle(&mut self.core.directory, &mut self.ledger, &self.shared);
+        let _ = self.prefetch.settle(&mut self.core.directory, &mut self.ledger);
         for listed in self.core.take_past(progress) {
             listed.release(&mut self.scratch.conveyor);
         }
@@ -763,7 +762,7 @@ impl Residency {
     /// free the conveyor records whose converts have completed, without moving
     /// device progress backwards across steps in the set.
     pub(super) fn advance_window(&mut self) {
-        let _ = self.prefetch.settle(&mut self.core.directory, &mut self.ledger, &self.shared);
+        let _ = self.prefetch.settle(&mut self.core.directory, &mut self.ledger);
         for listed in self.core.take_converted() {
             listed.release(&mut self.scratch.conveyor);
         }

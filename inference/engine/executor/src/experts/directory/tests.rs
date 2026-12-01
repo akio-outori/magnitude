@@ -1804,49 +1804,6 @@ fn seed_skips_lent_and_stage_ring_and_keeps_seeded_from_at_lent() {
     assert_eq!(directory.free_stage_slot(0, 3), Some(4));
 }
 
-#[test]
-fn claim_carryover_prices_eviction_on_full_two_tier_bank() {
-    use crate::experts::host_records::{Claim, Taking};
-
-    // 2-tier unified bank (`Placement::Bank`): 4 total records (2 kept + 2 reserve).
-    let experts = 8usize;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
-    let steps = steps();
-    let host = HostTier {
-        records: vec![4],
-        lent: vec![0],
-        reserve: 2,
-        placement: Placement::Bank {
-            landing_maps: vec![LandingMap::Bank {
-                map: std::sync::Arc::new(StampedMap::new(cpu_words(&[experts as u64, map_words], 0))),
-                steps: std::sync::Arc::new(steps),
-            }],
-        },
-    };
-    let mut directory = Directory::new(&[0], &[0], &[experts], host);
-    // Land experts 0 and 1 so the 2 non-reserve slots are full of resident experts.
-    for expert in 0..2 {
-        let Claim::Taken(grant) = directory.claim_landing(0, expert, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
-            panic!("expected free slot for resident expert {expert}");
-        };
-        directory.landed(0, HostRecord(grant.record()), expert, Some(1));
-    }
-
-    // 1. Non-positive net_benefit is ALWAYS rejected (even if reserve slots exist).
-    assert!(matches!(directory.claim_carryover(0, 2, 1, Taking::Ahead, 0.0, true), Claim::Short));
-    assert!(matches!(directory.claim_carryover(0, 2, 1, Taking::Ahead, -0.25, true), Claim::Short));
-
-    // 2. On a full bank (`keep = 2`, zero free slots), `strict_rank = true`
-    // rejects tied candidates (`cand_uses == victim_uses`) to prevent tie-churn.
-    assert!(
-        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, 0.5, true), Claim::Short),
-        "strict_rank carryover must reject tied eviction on full 2-tier bank"
-    );
-
-    // 3. When a free slot is available (`keep = 1`), positive net_benefit admits without evicting.
-    let claim = directory.claim_carryover(0, 2, 1, Taking::Ahead, 0.5, true);
-    assert!(matches!(claim, Claim::Taken(_)), "profitable carryover must admit into free slot");
-}
 
 #[test]
 fn alone_excludes_lent_slot_dual_resident_experts() {
@@ -2111,11 +2068,11 @@ fn replenish_demand_free_writes_back_victims_without_leaking_host_records() {
     assert_eq!(directory.host(0).ready(), 2, "zero leaked Host::WritingBack records");
 }
 
-/// On a non-covering `Placer::Tier` host tier, `claim_ahead` and
-/// `claim_carryover` must skip experts already held in non-lent VRAM so
+/// On a non-covering `Placer::Tier` host tier, `claim_ahead` must skip
+/// experts already held in non-lent VRAM so
 /// speculative NVMe prefetches never duplicate VRAM experts in `HostTier`.
 #[test]
-fn claim_ahead_and_carryover_skip_non_lent_vram_experts_on_non_covering_tier() {
+fn claim_ahead_skips_non_lent_vram_experts_on_non_covering_tier() {
     use crate::experts::host_records::{Claim, Taking};
 
     let steps = steps();
@@ -2141,7 +2098,6 @@ fn claim_ahead_and_carryover_skip_non_lent_vram_experts_on_non_covering_tier() {
     assert!(directory.held(0, 0).is_some() && !directory.in_tier(0, 0));
 
     assert!(matches!(directory.claim_ahead(0, 0, 0, Taking::Ahead, 4, 1.0, 0.0), Claim::Short));
-    assert!(matches!(directory.claim_carryover(0, 0, 0, Taking::Ahead, 1.0, false), Claim::Short));
     // Cold expert 1 (not in VRAM) is still admitted normally.
     assert!(matches!(directory.claim_ahead(0, 1, 0, Taking::Ahead, 4, 1.0, 0.0), Claim::Taken(_)));
 }
@@ -3699,71 +3655,6 @@ fn finish_demand_landings_batch_swaps_hot_miss_with_cold_held_at_and_below_free_
     assert_eq!(directory.bank_free_count(0), 3, "unpromoted cold miss 50 returned its slot to Free (2 -> 3)");
 }
 
-#[test]
-fn claim_carryover_never_evicts_hotter_resident_for_colder_candidate() {
-    use crate::experts::host_records::{Claim, Taking};
-
-    let experts = 8usize;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
-    let steps = std::sync::Arc::new(steps());
-    let host = HostTier {
-        records: vec![4],
-        lent: vec![0],
-        reserve: 2,
-        placement: Placement::Bank {
-            landing_maps: vec![LandingMap::Bank {
-                map: std::sync::Arc::new(StampedMap::new(cpu_words(&[experts as u64, map_words], 0))),
-                steps: std::sync::Arc::clone(&steps),
-            }],
-        },
-    };
-    let mut directory = Directory::new(&[0], &[0], &[experts], host);
-    // Land experts 0 and 1 into the 2 non-reserve slots.
-    for expert in 0..2 {
-        let Claim::Taken(grant) = directory.claim_landing(0, expert, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
-            panic!("expected free slot for resident expert {expert}");
-        };
-        directory.landed(0, HostRecord(grant.record()), expert, Some(1));
-    }
-    // Feed decode history making residents 0 and 1 strictly hotter than cold candidate 2.
-    for _ in 0..8 {
-        let s = steps.begin_group(1, None);
-        log(&directory, s, 0, &[0, 1]);
-    }
-    assert!(directory.settle_changes());
-
-    // Cold candidate 2 has lower expected uses than hotter residents 0 & 1:
-    // with `keep = 2` (matching the 2 reserve slots so zero free slots remain),
-    // strict_rank rejects it, and small net_benefit (0.15) that does not
-    // overcome the victim's expected-uses margin also rejects it.
-    assert!(
-        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, 0.15, true), Claim::Short),
-        "strict_rank carryover must never evict a strictly hotter resident"
-    );
-    assert!(
-        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, 0.15, false), Claim::Short),
-        "small net_benefit must not evict a much hotter resident"
-    );
-
-    // When `!strict_rank` (free drive slack hides the read) and the avoided
-    // exposed stall (`net_benefit`) exceeds the victim's turnover margin,
-    // `claim_carryover` admits on a full UMA bank (while `strict_rank = true`
-    // still rejects it to protect drive-bound hosts).
-    let tier = directory.host_tier();
-    let victim_uses = directory
-        .reuse_now()
-        .expected(0, 0, tier, crate::experts::horizon::Reader::Move, None)
-        .uses();
-    let stall_benefit = victim_uses + 0.5;
-    assert!(
-        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, stall_benefit, true), Claim::Short),
-        "drive-bound strict_rank must still reject colder carryover"
-    );
-    assert!(
-        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, stall_benefit, false), Claim::Taken(_)),
-        "non-drive-bound free-slack carryover must credit avoided exposed stall on full UMA bank"
-    );
-}
 
 #[test]
 fn claim_ahead_stall_credit_admits_on_full_bank_while_preserving_token_protection() {
