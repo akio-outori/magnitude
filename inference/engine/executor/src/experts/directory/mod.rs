@@ -412,7 +412,7 @@ pub(super) struct Directory {
     /// High-confidence `Source::Token` predictions (`p >= 0.70`) for the
     /// upcoming drafted/active burst, keyed by `(layer, expert) -> (step, p)`:
     /// protects residents needed by the upcoming drafted tokens from eviction
-    /// in `claim_demand`, `prepare_demand`, `claim_ahead`, and `claim_carryover`.
+    /// in `claim_demand`, `prepare_demand`, and `claim_ahead`.
     token_reads: HashMap<Staged, (Step, f64)>,
     /// Who places into the bank: where the host does (the one store), a
     /// prompt group's scratch and seeds are its host records'.
@@ -1376,52 +1376,6 @@ impl Directory {
         } else {
             self.host[group].claim((layer, expert), keep, taking, outranking(ranker, &self.prompt_reads, &self.token_reads, at, candidate))
         }
-    }
-
-    /// Claim a carryover prefetch landing of `layer`'s `expert` in its group's
-    /// host tier, leaving `keep` reserve records, admitted iff `net_benefit_uses > 0`
-    /// and (when the tier is full and evicting a non-banked resident):
-    /// - When `strict_rank` is true (`drive_binds()`), require strict outranking
-    ///   `cand_uses > victim.expected().uses()` so a colder or tied carryover
-    ///   never evicts a resident or causes tie-churn drive misses.
-    /// - Otherwise (non-drive-bound free slack hides the read), credit the
-    ///   avoided exposed synchronous stall against the victim's turnover margin:
-    ///   `cand_uses + net_benefit_uses > victim.expected().uses()`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn claim_carryover(
-        &mut self,
-        layer: usize,
-        expert: usize,
-        keep: usize,
-        taking: Taking,
-        net_benefit_uses: f64,
-        strict_rank: bool,
-    ) -> Claim {
-        if !(net_benefit_uses.is_finite() && net_benefit_uses > 0.0) {
-            return Claim::Short;
-        }
-        let (group, tier) = (self.bank.group(layer), self.host_tier());
-        if !self.host[group].covers() && self.in_bank(layer, expert) {
-            return Claim::Short;
-        }
-        let reuse = Reuse::of(&self.ranking);
-        let ranker = reuse.ranker(group, tier, Reader::Move);
-        let at = self.host[group].progress().map(|p| (p.sequence, p.layer));
-        let candidate = store_rank(ranker, &self.prompt_reads, &self.token_reads, at)((layer, expert), None);
-        let cand_uses = candidate.expected().uses();
-        let effective_uses = if strict_rank {
-            cand_uses
-        } else {
-            cand_uses + net_benefit_uses
-        };
-        let admit = (store_rank(ranker, &self.prompt_reads, &self.token_reads, at), move |kept: Kept, victim: Rank| {
-            if kept == Kept::Banked {
-                return true;
-            }
-            let victim_uses = victim.expected().uses();
-            effective_uses > victim_uses
-        });
-        self.host[group].claim((layer, expert), keep, taking, admit)
     }
 
     /// Replace the active high-confidence `Source::Token` eviction-protection
