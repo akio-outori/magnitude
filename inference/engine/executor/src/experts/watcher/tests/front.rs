@@ -223,8 +223,8 @@ fn a_non_parking_pass_retires_graced_tier_records_from_its_rings() {
     // Seed layer 0's four incumbents across two steps (`[0, 1]` then `[2, 3]`)
     // and layer 1's `[0, 1]` on the second step, followed by one decay step
     // routing the unseen skips `[4, 5, 6, 7]` (layer 0) and `[2, 3]` (layer 1)
-    // without fetching them. That leaves all six incumbents kept with zero
-    // carryover prefetch and a strict `Tier::HOST` (`V + H`) ranking order:
+    // without fetching them. That leaves all six incumbents kept with no
+    // read ahead and a strict `Tier::HOST` (`V + H`) ranking order:
     // `(0, 0..4)` (1/3 steps) < `(1, 0..2)` (1/2 steps) < skips (certain
     // `p = 1.0` uses), so layer 0's four skips grace all four layer-0
     // incumbents first and layer 1's front ring retires them mid-step.

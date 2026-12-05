@@ -57,7 +57,6 @@ use super::Shared;
 use super::core::{At, Core, ReadTable};
 use crate::experts::Words;
 use crate::experts::directory::{Directory, HostRecord, Point};
-use crate::experts::horizon::{RegimeEpoch, RegimeWindow, Tally, Time};
 use crate::experts::host_records::{Claim, Grant, Located, Taking};
 use crate::experts::compute::Urgency;
 use crate::experts::interest::{Act, Admit, Class, Ledger, Name, Origin, Read as ReadState, Scheduled, Source, When};
@@ -407,10 +406,6 @@ struct Inbound {
     /// True once a parked request already counted this in-flight prefetch as a
     /// `staged_hits` hit in `Decode::serve` (prevents double-counting on land).
     counted_hit: bool,
-    /// Raw uncalibrated hit probability predicted when this speculative read
-    /// was issued (`0.0` for demand/cover reads), used to update closed-loop
-    /// [`OnlineCalibration`] on hit or eviction/waste.
-    predicted_p: f64,
 }
 
 fn subtract_remaining_bytes(remaining: &std::sync::atomic::AtomicU64, delta: u64) {
@@ -423,92 +418,10 @@ fn subtract_remaining_bytes(remaining: &std::sync::atomic::AtomicU64, delta: u64
 }
 
 /// Metadata for a prefetched expert that landed into the tier ahead of need,
-/// held until routed (`landed_hits` / `carryover_hits`) or evicted unused
-/// (`carryover_wasted`).
+/// held until routed (`landed_hits`) or evicted unused.
 #[derive(Clone, Copy)]
 pub(super) struct LandedPrefetch {
     pub(super) bytes: u64,
-    pub(super) carryover: bool,
-    pub(super) predicted_p: f64,
-}
-
-/// Per-turnover calibration tally for [`OnlineCalibration`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct CalTally {
-    hits: f64,
-    predicted: f64,
-}
-
-impl Tally for CalTally {
-    fn is_empty(&self) -> bool {
-        self.predicted == 0.0
-    }
-}
-
-/// Closed-loop online probability calibration for speculative drive prefetches
-/// (`carryover` reads): tracks realized hits against the sum of raw predicted
-/// probabilities `p_raw` over the bank-wide turnover window
-/// (`horizon::RegimeWindow` on `(regime_epoch, bank_epoch)`) with a weak unit
-/// conjugate prior (`1` pseudo-observation at nominal calibration `1.0`).
-///
-/// Calibration rolls automatically on bank turnover and physical regime
-/// changes, and allows `cal -> 0.0` (no arbitrary floor) so a broken 0%-hit
-/// predictor actually shuts off.
-#[derive(Clone)]
-struct OnlineCalibration {
-    time: Time,
-    window: RegimeWindow<CalTally>,
-}
-
-impl OnlineCalibration {
-    fn new(time: Time) -> Self {
-        let (regime, epoch) = {
-            let times = time.lock();
-            (times.regime_epoch(), times.bank_epoch())
-        };
-        Self { time, window: RegimeWindow::new(regime, epoch) }
-    }
-
-    fn regime_and_epoch(&self) -> (RegimeEpoch, u64) {
-        let times = self.time.lock();
-        (times.regime_epoch(), times.bank_epoch())
-    }
-
-    fn observe(&mut self, predicted_p: f64, hit: bool) {
-        let p = predicted_p.clamp(0.0, 1.0);
-        if !p.is_finite() || p <= 0.0 {
-            return;
-        }
-        let (regime, epoch) = self.regime_and_epoch();
-        let tally = self.window.count(regime, epoch);
-        tally.predicted += p;
-        if hit {
-            tally.hits += 1.0;
-        }
-    }
-
-    fn factor(&mut self) -> f64 {
-        let (regime, epoch) = self.regime_and_epoch();
-        let (hits, predicted) = match self.window.read(regime, epoch) {
-            Some((prev, curr)) => (prev.hits + curr.hits, prev.predicted + curr.predicted),
-            None => (0.0, 0.0),
-        };
-        // Weak unit conjugate prior (1 pseudo-observation at cal = 1.0):
-        // unbiased before observations, converges to `hits / predicted`, and
-        // reaches `0.0` when a predictor has 0% hits.
-        ((hits + 1.0) / (predicted + 1.0)).clamp(0.0, 1.0)
-    }
-
-    fn calibrate(&mut self, p: f64) -> f64 {
-        (p.clamp(0.0, 1.0) * self.factor()).clamp(0.0, 1.0)
-    }
-
-    /// Reset calibration window (used in unit tests).
-    #[cfg(test)]
-    fn reset(&mut self) {
-        let (regime, epoch) = self.regime_and_epoch();
-        self.window = RegimeWindow::new(regime, epoch);
-    }
 }
 
 /// Why an expert is inbound, with the read that brings it.
@@ -531,24 +444,13 @@ enum Ahead {
     /// The covering tier's ([`Prefetch::cover`]), undated, which no
     /// interest names.
     Cover,
-    /// Carryover prefetch from the reuse ranking (`Directory::reuse_now`),
-    /// issued during an MTP `DraftWindow` (`target_step == 0`, bound to the
-    /// next step on `Told::Began`) or continuously across the remaining
-    /// non-drive pass window of an active verify/decode burst (`target_step`
-    /// = current burst `B` for remaining visits `target_visit > current_layer`
-    /// or `B+1` for `target_visit = first_visit`).
-    /// Unbegun carryover reads are cancelled by `Prefetch::pass` once their
-    /// exact logical deadline `(target_step, target_visit)` has passed, while
-    /// `seismic_io` strictly serves `Want::now()` demand reads ahead of
-    /// `Want::undated` carryover.
-    Carryover { target_step: Step, target_visit: usize },
 }
 
 impl Ahead {
     /// How its landing takes its tier record.
     fn taking(self) -> Taking {
         match self {
-            Self::Interest { .. } | Self::Carryover { .. } => Taking::Ahead,
+            Self::Interest { .. } => Taking::Ahead,
             Self::Cover => Taking::Out,
         }
     }
@@ -564,23 +466,21 @@ impl Inbound {
     }
 
     /// The step that will read it: a request's step for demand reads, or the
-    /// target step for read-aheads; none for the cover's or carryover's.
+    /// target step for read-aheads; none for the cover's.
     fn read(&self) -> Option<Step> {
         match &self.need {
             Need::Due { read, .. } => Some(*read),
             Need::Ahead { ahead: Ahead::Interest { target_step, .. }, .. } => Some(*target_step),
-            Need::Ahead { ahead: Ahead::Cover | Ahead::Carryover { .. }, .. } => None,
+            Need::Ahead { ahead: Ahead::Cover, .. } => None,
         }
     }
 }
 
 /// A landing in flight a request waits for ([`Prefetch::reading`]): read
-/// ahead for an interest the route at its `At` published, a carryover
-/// prefetch from live reuse history, or one no prediction made (the cover's,
-/// or another request's).
+/// ahead for an interest the route at its `At` published, or one no
+/// prediction made (the cover's, or another request's).
 pub(super) enum Reading {
     Predicted(At),
-    Carryover,
     Unpredicted,
 }
 
@@ -664,45 +564,6 @@ thread_local! {
     static PREFETCH_PRUNE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Remaining carryover slots that may be newly issued in one `prefetch_carryover`
-/// call without double-counting already-posted carryovers:
-/// - `active_reads` (`engagement.active_reads()`) is the single-owner posted-read
-///   occupancy counter: it increments at posting before insertion into `inbound`
-///   and decrements on completion after `read_done` (covering demand, carryover,
-///   and posted-but-unstarted reads alike).
-/// - `remaining_qd = knee_cap.saturating_sub(active_reads)` is therefore the
-///   exact remaining QD capacity without an extra `inbound` scan.
-/// - When `drive_contended`, `inter_layer_idle <= 0.0` (including whenever
-///   `active_reads > 0`) permits `0` new carryovers; otherwise the fit bound
-///   `ceil(inter_layer_idle / t_ref)` is reduced once by `inflight_carryovers`
-///   and capped by `remaining_qd`.
-fn carryover_remaining_slots(
-    knee_cap: usize,
-    active_reads: usize,
-    inflight_carryovers: usize,
-    drive_contended: bool,
-    inter_layer_idle: f64,
-    t_ref: f64,
-) -> usize {
-    if drive_contended && inter_layer_idle <= 0.0 {
-        return 0;
-    }
-    let remaining_qd = knee_cap.saturating_sub(active_reads);
-    if remaining_qd == 0 {
-        return 0;
-    }
-    if drive_contended {
-        let fits = if t_ref > 0.0 {
-            (inter_layer_idle / t_ref).ceil().max(1.0) as usize
-        } else {
-            1
-        };
-        fits.saturating_sub(inflight_carryovers).min(remaining_qd)
-    } else {
-        remaining_qd
-    }
-}
-
 /// The staging records and the reads into them (Path 1: NVMe -> RAM / bank).
 /// The shared `NameLedger` (`experts::interest::Ledger`) is owned by
 /// `Residency` and passed in so both Path 1 (`Prefetch`) and Path 0
@@ -744,11 +605,8 @@ pub(super) struct Prefetch {
     /// lookahead reads into the newly freed drive window.
     reads_finished: Arc<AtomicBool>,
     /// Prefetched experts that landed into the tier ahead of need, tracked
-    /// until routed (`landed_hits` / `carryover_hits`) or evicted unused
-    /// (`carryover_wasted`).
+    /// until routed (`landed_hits`) or evicted unused.
     landed_prefetches: HashMap<Staged, LandedPrefetch>,
-    /// Closed-loop online probability calibration for carryover drive reads.
-    carryover_cal: OnlineCalibration,
     /// Currently active decode/verify steps for `DriveEngagement`'s
     /// active-burst wall clock (excludes prompt steps and inter-request idle).
     active_decode_steps: HashSet<Step>,
@@ -803,76 +661,6 @@ fn speculative_path_cost(p_eff: f64, net_benefit: f64, contended: bool) -> f64 {
         unhidden_wire + (1.0 - p_eff).max(0.0)
     } else {
         unhidden_wire
-    }
-}
-
-/// Shared remaining-service budget for active-decode carryover prefetch.
-///
-/// Single owner of the active-decode remaining window (`pass_remaining` on
-/// uncontended compute-bound hosts, `inter_layer_idle` on drive-contended
-/// hosts) minus all unfinished inbound drive service (`queued_secs`). Once
-/// remaining slack reaches `0.0`, NO further speculative carryover read is
-/// admitted — regardless of whether `drive_binds()` or step byte quota still
-/// has room.
-struct ActiveCarryoverBudget {
-    horizon: seismic_io::FabricHorizon,
-    idle_window: f64,
-    consumed_secs: f64,
-    drive_contended: bool,
-}
-
-impl ActiveCarryoverBudget {
-    fn new(
-        price: &super::telemetry::ReadPrice,
-        layers: usize,
-        current_layer: usize,
-        queued_secs: f64,
-        inter_layer_idle: f64,
-    ) -> Self {
-        let drive_contended = drive_contended(price);
-        let remaining_layers = layers.saturating_sub(current_layer.saturating_add(1)).max(1);
-        let pass_remaining = if layers == 0 {
-            0.0
-        } else {
-            (remaining_layers as f64 / layers as f64) * price.non_drive_pass_seconds()
-        };
-        let idle_window = if drive_contended {
-            inter_layer_idle
-        } else {
-            pass_remaining.max(inter_layer_idle)
-        };
-        Self {
-            horizon: seismic_io::FabricHorizon::new(idle_window, 0.0, queued_secs),
-            idle_window,
-            consumed_secs: queued_secs,
-            drive_contended,
-        }
-    }
-
-    #[inline]
-    fn exhausted(&self) -> bool {
-        self.horizon.remaining() <= 0.0
-    }
-
-    /// Remaining effective slack for a candidate of service time `t_read`, or
-    /// `None` once the shared remaining window is exhausted.
-    #[inline]
-    fn effective_slack(&self, t_read: f64) -> Option<f64> {
-        let free_slack = self.horizon.remaining();
-        if free_slack <= 0.0 {
-            return None;
-        }
-        if self.drive_contended {
-            Some(stochastic_interlayer_slack_at(t_read, self.idle_window, self.consumed_secs))
-        } else {
-            Some(free_slack)
-        }
-    }
-
-    #[inline]
-    fn record_issued(&mut self, t_read: f64) {
-        self.horizon.consume(t_read);
-        self.consumed_secs += t_read;
     }
 }
 
@@ -1047,9 +835,8 @@ impl<F: Fn(&super::telemetry::ReadPrice) -> DriveBudget> Admit for Admitting<'_,
 
 impl Prefetch {
     /// `records` staging records, every one free, for `layers` streamed layers
-    /// sharing physical stacks mapped by `stack_visits`, with carryover
-    /// calibration rolling on `time`'s bank-wide turnover.
-    pub(super) fn new(records: u32, layers: usize, time: Time, stack_visits: Vec<Vec<usize>>) -> Self {
+    /// sharing physical stacks mapped by `stack_visits`.
+    pub(super) fn new(records: u32, layers: usize, stack_visits: Vec<Vec<usize>>) -> Self {
         let has_shared_stacks = stack_visits.iter().any(|visits| visits.len() > 1);
         Self {
             staging: Arc::new(StagingPool::new(records)),
@@ -1065,7 +852,6 @@ impl Prefetch {
             step_prefetch_bytes: 0,
             reads_finished: Arc::new(AtomicBool::new(false)),
             landed_prefetches: HashMap::new(),
-            carryover_cal: OnlineCalibration::new(time),
             active_decode_steps: HashSet::new(),
         }
     }
@@ -1102,20 +888,9 @@ impl Prefetch {
     }
 
     /// Called by `Residency::learn` when `Told::Began` arrives: reset per-step
-    /// speculative byte accounting and bind any untargeted draft-window
-    /// carryover reads (`target_step == 0`) to `step` without cancelling them.
-    /// `seismic_io` already serves `Want::now()` demand reads strictly ahead of
-    /// `Want::undated` carryover, and `Prefetch::pass` cancels unbegun reads
-    /// once `(step, layer)` has passed.
-    pub(super) fn on_began(&mut self, step: Step) {
+    /// speculative byte accounting.
+    pub(super) fn on_began(&mut self) {
         self.step_prefetch_bytes = 0;
-        for inbound in self.inbound.values_mut() {
-            if let Need::Ahead { ahead: Ahead::Carryover { target_step, .. }, .. } = &mut inbound.need {
-                if *target_step == 0 {
-                    *target_step = step;
-                }
-            }
-        }
     }
 
     /// Called by `Residency::learn` when `Told::DraftWindow` arrives.
@@ -1123,55 +898,32 @@ impl Prefetch {
         self.step_prefetch_bytes = 0;
     }
 
-    /// Called by `Residency::learn_told` when a request closes: keep
-    /// `carryover_cal`'s in-regime `RegimeWindow` intact (it rolls naturally
-    /// on bank turnover and resets on `regime_epoch` changes) so Request 2+
-    /// does not forget Request 1's measured carryover calibration.
-    pub(super) fn on_request_closed(&mut self) {}
-
-    /// Consume a previously landed prefetch record when a step routes `staged`,
-    /// feeding realized carryover hits back into closed-loop [`OnlineCalibration`].
+    /// Consume a previously landed prefetch record when a step routes `staged`.
     pub(super) fn take_landed_prefetch(&mut self, staged: Staged) -> Option<LandedPrefetch> {
-        let lp = self.landed_prefetches.remove(&staged)?;
-        if lp.carryover {
-            self.carryover_cal.observe(lp.predicted_p, true);
-        }
-        Some(lp)
+        self.landed_prefetches.remove(&staged)
     }
 
     /// Mark an in-flight prefetch as already counted as a `staged_hits` hit so
-    /// it is not double-counted when it subsequently lands, and feed carryover
-    /// hits into closed-loop [`OnlineCalibration`].
+    /// it is not double-counted when it subsequently lands.
     pub(super) fn mark_inbound_hit(&mut self, staged: Staged) {
         if let Some(inbound) = self.inbound.get_mut(&staged) {
-            if !inbound.counted_hit {
-                inbound.counted_hit = true;
-                if matches!(inbound.need, Need::Ahead { ahead: Ahead::Carryover { .. }, .. }) {
-                    self.carryover_cal.observe(inbound.predicted_p, true);
-                }
-            }
+            inbound.counted_hit = true;
         }
     }
 
     /// Drop any landed prefetch entries that were evicted from the tier before
-    /// being used, counting evicted carryover entries as `carryover_wasted`
-    /// and feeding carryover evictions into [`OnlineCalibration`].
+    /// being used.
     /// Runs in `O(evictions)` by draining `Directory::take_evicted()` rather
     /// than scanning all `landed_prefetches` on every step.
-    pub(super) fn prune_evicted_prefetches(&mut self, core: &mut Core, shared: &Shared) {
-        self.prune_evicted_in(&mut core.directory, shared.telemetry.engagement());
+    pub(super) fn prune_evicted_prefetches(&mut self, core: &mut Core) {
+        self.prune_evicted_in(&mut core.directory);
     }
 
-    fn prune_evicted_in(
-        &mut self,
-        directory: &mut Directory,
-        engagement: &super::telemetry::DriveEngagement,
-    ) {
+    fn prune_evicted_in(&mut self, directory: &mut Directory) {
         if self.landed_prefetches.is_empty() {
             directory.clear_evicted();
             return;
         }
-        let carryover_cal = &mut self.carryover_cal;
         match directory.take_evicted() {
             Some(evicted) => {
                 for staged in evicted {
@@ -1184,26 +936,15 @@ impl Prefetch {
                     let still_present =
                         directory.held(layer, expert).is_some() || directory.located(layer, expert) != Located::Lacked;
                     if !still_present {
-                        if let Some(lp) = self.landed_prefetches.remove(&staged) {
-                            if lp.carryover {
-                                engagement.record_carryover_wasted();
-                                carryover_cal.observe(lp.predicted_p, false);
-                            }
-                        }
+                        self.landed_prefetches.remove(&staged);
                     }
                 }
             }
             None => {
-                self.landed_prefetches.retain(|&(layer, expert), lp| {
+                self.landed_prefetches.retain(|&(layer, expert), _| {
                     #[cfg(test)]
                     PREFETCH_PRUNE_VISITS.with(|c| c.set(c.get() + 1));
-                    let still_present =
-                        directory.held(layer, expert).is_some() || directory.located(layer, expert) != Located::Lacked;
-                    if !still_present && lp.carryover {
-                        engagement.record_carryover_wasted();
-                        carryover_cal.observe(lp.predicted_p, false);
-                    }
-                    still_present
+                    directory.held(layer, expert).is_some() || directory.located(layer, expert) != Located::Lacked
                 });
             }
         }
@@ -1448,7 +1189,7 @@ impl Prefetch {
             }
         }
         let need = Need::Due { ticket, read: naming.sequence, device };
-        self.arrive(staged_key, Inbound { record: Some(staged), tier, bytes, need, ended, urgency, read_done, remaining_bytes, counted_hit: false, predicted_p: 0.0 });
+        self.arrive(staged_key, Inbound { record: Some(staged), tier, bytes, need, ended, urgency, read_done, remaining_bytes, counted_hit: false });
     }
 
     /// The landing of `staged` in flight a request finds, by what read it:
@@ -1461,7 +1202,6 @@ impl Prefetch {
         }
         Some(match inbound.need {
             Need::Ahead { ahead: Ahead::Interest { issued, .. }, .. } => Reading::Predicted(issued),
-            Need::Ahead { ahead: Ahead::Carryover { .. }, .. } => Reading::Carryover,
             Need::Due { .. } | Need::Ahead { ahead: Ahead::Cover, .. } => Reading::Unpredicted,
         })
     }
@@ -1490,7 +1230,6 @@ impl Prefetch {
             Need::Ahead { ahead: Ahead::Interest { source: Source::Token, .. }, .. } => 5,
             Need::Ahead { ahead: Ahead::Interest { .. }, .. } => 1,
             Need::Ahead { ahead: Ahead::Cover, .. } => 2,
-            Need::Ahead { ahead: Ahead::Carryover { .. }, .. } => 4,
         });
         if !inbound.urgency.is_waited() {
             inbound.ticket().reprice(inbound.urgency.get().min(Want::now()));
@@ -1576,22 +1315,6 @@ impl Prefetch {
         if !changed.is_empty() {
             self.derive(core, ledger, shared, Some(changed.as_slice()));
         }
-        // Cancel any unbegun carryover reads whose exact logical deadline
-        // `(target_step, target_visit)` the device has already passed, freeing
-        // staging for upcoming layers.
-        for inbound in self.inbound.values_mut() {
-            let Need::Ahead { ticket, ahead: Ahead::Carryover { target_step, target_visit } } = &mut inbound.need else {
-                continue;
-            };
-            if *target_step == 0 || inbound.urgency.is_waited() || ticket.begun() || ticket.cancelled() {
-                continue;
-            }
-            let passed = served.is_some_and(|(sequence, at)| (*target_step, *target_visit) <= (sequence, at))
-                || steps.ended(*target_step);
-            if passed {
-                ticket.cancel();
-            }
-        }
     }
 
     /// Track `inbound`, the one landing of `staged`.
@@ -1610,7 +1333,7 @@ impl Prefetch {
     /// the expert again once nothing holds.
     pub(super) fn cancel_cover(&mut self) {
         for inbound in self.inbound.values_mut() {
-            let Need::Ahead { ticket, ahead: Ahead::Cover | Ahead::Carryover { .. } } = &mut inbound.need else {
+            let Need::Ahead { ticket, ahead: Ahead::Cover } = &mut inbound.need else {
                 continue;
             };
             if !inbound.urgency.is_waited() && !ticket.cancelled() {
@@ -1621,19 +1344,18 @@ impl Prefetch {
 
     /// Staging and what is in flight into it, for the exchange's watchdog.
     pub(super) fn describe(&self) -> String {
-        let [mut hints, mut fronts, mut covers, mut carryover, mut due, mut running] = [0; 6];
+        let [mut hints, mut fronts, mut covers, mut due, mut running] = [0; 5];
         for inbound in self.inbound.values() {
             match inbound.need {
                 Need::Due { .. } => due += 1,
                 Need::Ahead { ahead: Ahead::Interest { source: Source::Ahead(_), .. }, .. } => fronts += 1,
                 Need::Ahead { ahead: Ahead::Interest { .. }, .. } => hints += 1,
                 Need::Ahead { ahead: Ahead::Cover, .. } => covers += 1,
-                Need::Ahead { ahead: Ahead::Carryover { .. }, .. } => carryover += 1,
             }
             running += usize::from(inbound.ticket().running());
         }
         format!(
-            "staging {} free of {}; inbound: hints {hints}, front {fronts}, covers {covers}, carryover {carryover}, due {due}; reads running for {running}",
+            "staging {} free of {}; inbound: hints {hints}, front {fronts}, covers {covers}, due {due}; reads running for {running}",
             self.staging.free(),
             self.staging.records(),
         )
@@ -1669,16 +1391,7 @@ impl Prefetch {
     /// `newly_landed` lists every `(layer, expert)` that just landed into
     /// Tier 1 (used for Path 1 -> Path 0 pipeline chain-through to `LinkMover`).
     /// Runs in `O(completions + device_due)` — zero `inbound` scan on empty wakes.
-    pub(super) fn settle(&mut self, directory: &mut Directory, ledger: &mut Ledger, shared: &Shared) -> (bool, Vec<Staged>) {
-        self.settle_in(directory, ledger, shared.telemetry.engagement())
-    }
-
-    fn settle_in(
-        &mut self,
-        directory: &mut Directory,
-        ledger: &mut Ledger,
-        engagement: &super::telemetry::DriveEngagement,
-    ) -> (bool, Vec<Staged>) {
+    pub(super) fn settle(&mut self, directory: &mut Directory, ledger: &mut Ledger) -> (bool, Vec<Staged>) {
         let mut freed = false;
         if !self.device_due.is_empty() {
             let past = self.past;
@@ -1714,25 +1427,16 @@ impl Prefetch {
             let Some(landed) = inbound.ended.get() else {
                 unreachable!("staged {staged:?} was pushed to completed before Ended::set");
             };
-            let prefetch_kind = match &inbound.need {
-                Need::Ahead { ahead: Ahead::Interest { .. }, .. } => Some((false, false)),
-                Need::Ahead { ticket, ahead: Ahead::Carryover { .. } } => Some((true, ticket.begun())),
-                Need::Due { .. } | Need::Ahead { ahead: Ahead::Cover, .. } => None,
-            };
-            ended.push((inbound.record, staged, inbound.tier, inbound.read(), landed, inbound.bytes, inbound.counted_hit, inbound.predicted_p, prefetch_kind));
+            let predicted = matches!(inbound.need, Need::Ahead { ahead: Ahead::Interest { .. }, .. });
+            ended.push((inbound.record, staged, inbound.tier, inbound.read(), landed, inbound.bytes, inbound.counted_hit, predicted));
         }
         let settled = freed || !ended.is_empty();
         let mut newly_landed = Vec::new();
-        for (record, staged, tier, read, landed, bytes, counted_hit, predicted_p, prefetch_kind) in ended {
+        for (record, staged, tier, read, landed, bytes, counted_hit, predicted) in ended {
             if landed {
                 newly_landed.push(staged);
-            }
-            if let Some((carryover, begun)) = prefetch_kind {
-                if landed && !counted_hit {
-                    self.landed_prefetches.insert(staged, LandedPrefetch { bytes, carryover, predicted_p });
-                } else if !landed && begun && !counted_hit && carryover {
-                    engagement.record_carryover_wasted();
-                    self.carryover_cal.observe(predicted_p, false);
+                if predicted && !counted_hit {
+                    self.landed_prefetches.insert(staged, LandedPrefetch { bytes });
                 }
             }
             self.ended(directory, ledger, record, staged, tier, read, landed);
@@ -1958,15 +1662,11 @@ impl Prefetch {
     }
 
     /// Mark routes and ended steps past, then derive every read from the
-    /// ledger, the soonest wanted first ([`Self::derive`]), and fill any idle
-    /// drive window (MTP `DraftWindow` or in-step slack between `routed_land`
-    /// parks) with victim-admitted carryover prefetches
-    /// ([`Self::prefetch_carryover`]). True when any was read.
+    /// ledger, the soonest wanted first ([`Self::derive`]). True when any was
+    /// read.
     pub(super) fn drive(&mut self, core: &mut Core, ledger: &mut Ledger, shared: &Arc<Shared>) -> bool {
         self.pass(core, ledger, shared, None);
-        let mut read = self.derive(core, ledger, shared, None);
-        read |= self.prefetch_carryover(core, ledger, shared);
-        read
+        self.derive(core, ledger, shared, None)
     }
 
     /// Where `staged`'s read stands, as the ledger is told it: read ahead
@@ -2016,7 +1716,7 @@ impl Prefetch {
     }
 
     /// Remaining physical drive service (in seconds) across all unfinished
-    /// inbound reads (demand, `Interest`, `Cover`, `Carryover`), priced by the
+    /// inbound reads (demand, `Interest`, `Cover`), priced by the
     /// exact same `ReadPrice::remaining_read_seconds` law used when admitting
     /// new reads.
     fn queued_drive_service(&self, price: &super::telemetry::ReadPrice, exclude_unbegun_seen: Option<&HashSet<Staged>>) -> f64 {
@@ -2182,15 +1882,14 @@ impl Prefetch {
             match item.act {
                 Act::Keep | Act::Issue(Class::Due) => {}
                 Act::Reprice(Class::Due) => self.hasten(staged),
-                // A read ahead takes its want's price; the cover's and
-                // carryover's, undated, are only hastened by a want of their
-                // expert.
+                // A read ahead takes its want's price; the cover's, undated,
+                // is only hastened by a want of its expert.
                 Act::Reprice(class) => {
                     if let Some(Inbound { need: Need::Ahead { ticket, ahead }, urgency, .. }) = self.inbound.get(&staged) {
                         if !urgency.is_waited() && !ticket.cancelled() {
                             let want = match ahead {
                                 Ahead::Interest { .. } => wanted(class),
-                                Ahead::Cover | Ahead::Carryover { .. } => urgency.get().min(wanted(class)),
+                                Ahead::Cover => urgency.get().min(wanted(class)),
                             };
                             ticket.reprice(want);
                             urgency.set(want);
@@ -2240,7 +1939,7 @@ impl Prefetch {
                 )
             });
             let budget_slack = budget.slack_for(t_read);
-            let (claim, predicted_p) = match class {
+            let claim = match class {
                 Class::Expected { step, p: raw_p } => {
                     let p_eff = raw_p.clamp(0.0, 1.0);
                     if budget.exhausted(t_read) || !p.admits_with_idle(p_eff, layer_bytes, budget_slack) {
@@ -2251,9 +1950,9 @@ impl Prefetch {
                         continue;
                     }
                     let path_cost = speculative_path_cost(p_eff, net_benefit, drive_contended(p));
-                    (AheadClaim::Interest { step, p: p_eff, path_cost }, p_eff)
+                    AheadClaim::Interest { step, p: p_eff, path_cost }
                 }
-                Class::Due => (AheadClaim::None, 0.0),
+                Class::Due => AheadClaim::None,
             };
             let interest = leading.expect("an expected read has a leading interest");
             let target_step = match class {
@@ -2261,7 +1960,7 @@ impl Prefetch {
                 Class::Due => interest.from.point.sequence,
             };
             let ahead = Ahead::Interest { source: interest.source, issued: interest.from, target_step };
-            match self.read_ahead(core, shared, staged, wanted(class), ahead, claim, predicted_p, reserve) {
+            match self.read_ahead(core, shared, staged, wanted(class), ahead, claim, reserve) {
                 Ok(bytes) => {
                     if let Some(budget) = issue_budget.as_mut() {
                         budget.consume(p.measured_read_seconds(bytes));
@@ -2282,246 +1981,6 @@ impl Prefetch {
         }
         Self::spend(ledger, shared);
         read
-    }
-
-    fn prefetch_carryover(&mut self, core: &mut Core, ledger: &mut Ledger, shared: &Arc<Shared>) -> bool {
-        if core.steps.prompt_running() {
-            return false;
-        }
-        let reserve = self.reserve(core, false);
-        let room = self.staging.free().saturating_sub(reserve.0);
-        if room == 0 || core.layers.is_empty() {
-            return false;
-        }
-        let price = Priced::new(&shared.telemetry);
-        let now = Instant::now();
-        let draft_idle = ledger.draft_window_remaining(now);
-        if draft_idle > 0.0 {
-            let p = price.get();
-            // Executor-owned queue snapshot: sum remaining physical service of
-            // ALL unfinished inbound reads (demand, Interest, Cover, Carryover)
-            // using the exact same `remaining_read_seconds` law as admission.
-            let queued_secs = self.queued_drive_service(p, None);
-            let mut snapshot = magnitude_cost_model::PathQueueSnapshot::new(
-                magnitude_cost_model::Seconds::non_negative(draft_idle),
-                magnitude_cost_model::Seconds::non_negative(queued_secs),
-            );
-            if snapshot.free_slack().as_f64() <= 0.0 {
-                return false;
-            }
-            // Rank by `p_next` descending (`layer_order = false`) so the finite
-            // draft window always fetches the highest-probability experts first.
-            let candidates = {
-                let reuse = core.directory.reuse_now();
-                reuse.next_step_candidates(room, false, |stack, expert| Self::candidate(core, (stack, expert)))
-            };
-            let mut read = false;
-            for cand in candidates {
-                if self.staging.free() <= reserve.0 {
-                    break;
-                }
-                let bytes = core.layers[core.stack_rep(cand.layer)].expert_bytes();
-                let t_read = p.measured_read_seconds(bytes);
-                let slack_for_wire = snapshot.free_slack().as_f64();
-                // During `DraftWindow` the GPU touches zero routed experts, so
-                // `slack_for_wire` is genuinely idle drive time on every host.
-                let cal_factor = self.carryover_cal.factor();
-                let p_raw = cand.p_next.clamp(0.0, 1.0);
-                let p_eff = self.carryover_cal.calibrate(p_raw);
-                let net_benefit = p.expected_saving_uses(p_eff, bytes, slack_for_wire);
-                if net_benefit <= 0.0 {
-                    continue;
-                }
-                let path_cost = speculative_path_cost(p_eff, net_benefit, drive_contended(p));
-                let target_visit = self.stack_visits[cand.layer][0];
-                let want = Want::undated(p_eff);
-                let claim = AheadClaim::Carryover {
-                    net_benefit,
-                    cal_factor,
-                    path_cost,
-                };
-                match self.read_ahead(core, shared, (cand.layer, cand.expert), want, Ahead::Carryover { target_step: 0, target_visit }, claim, p_raw, reserve) {
-                    Ok(_) => {
-                        read = true;
-                        snapshot.consume(magnitude_cost_model::Seconds::non_negative(t_read));
-                        if t_read > 0.0 && snapshot.free_slack().as_f64() <= 0.0 {
-                            break;
-                        }
-                    }
-                    Err(Short::Staging) => break,
-                    Err(Short::Tier | Short::Refused) => {}
-                }
-            }
-            return read;
-        }
-
-        // Continuous full-burst & per-layer inter-park carryover: keep the
-        // drive busy across any genuine idle window — either the remaining
-        // non-drive pass window (when `!drive_binds()`) or the live per-layer
-        // inter-park compute gap `c_layer_tail` when `active_reads == 0`
-        // (including when `drive_binds()`, capped at 1 in-flight next-layer
-        // read so `Want::now()` + `tau_hol` strictly preempt it).
-        let (step, current_layer) = self.active_point(ledger);
-        if step == 0 || shared.steps.ended(step) {
-            return false;
-        }
-        let p = price.get();
-        let drive_contended = drive_contended(p);
-        let layers = core.layers.len();
-        let ref_bytes = core.layers[current_layer.min(layers - 1)].expert_bytes();
-        let knee_cap = active_carryover_max_inflight(core.table.source().knee(), ref_bytes);
-        let active_reads = shared.telemetry.engagement().active_reads();
-        let t_ref = p.measured_read_seconds(ref_bytes);
-        // When the drive is completely idle (`active_reads == 0`), use the
-        // measured inter-layer gap `c_layer_tail()`. When active demand reads
-        // occupy the path (`active_reads > 0`), the drive is NOT idle — treat
-        // `knee_cap.saturating_sub(active_reads)` strictly as a cap on
-        // outstanding requests, never as fabricated idle seconds.
-        let inter_layer_idle = if active_reads == 0 {
-            shared.telemetry.engagement().c_layer_tail()
-        } else {
-            0.0
-        };
-        // Single-owner occupancy accounting: `active_reads` already counts
-        // every posted (active or queued-but-unstarted) read until completion.
-        // Only scan `inbound` for `inflight_carryovers` when the separate
-        // contended fit bound applies.
-        let inflight_carryovers = if drive_contended && inter_layer_idle > 0.0 {
-            self.inflight_carryover_reads()
-        } else {
-            0
-        };
-        let remaining_slots = carryover_remaining_slots(
-            knee_cap,
-            active_reads,
-            inflight_carryovers,
-            drive_contended,
-            inter_layer_idle,
-            t_ref,
-        );
-        if remaining_slots == 0 {
-            return false;
-        }
-        let mut issued = 0usize;
-        let binds = p.binds();
-        let mut remaining_budget = if binds {
-            u64::MAX
-        } else {
-            let b = p.prefetch_byte_budget().saturating_sub(self.step_prefetch_bytes);
-            if b == 0 {
-                return false;
-            }
-            b
-        };
-        // Always include ALL unfinished inbound reads (demand, Interest, Cover,
-        // Carryover) ONCE in `queued_secs` at the same physical service rate as
-        // newly admitted reads (`remaining_read_seconds`), and enforce shared
-        // remaining window slack unconditionally (regardless of `drive_binds`).
-        let queued_secs = self.queued_drive_service(p, None);
-        let mut budget = ActiveCarryoverBudget::new(p, layers, current_layer, queued_secs, inter_layer_idle);
-        if budget.exhausted() {
-            return false;
-        }
-        let mut candidates: Vec<(usize, usize, f64)> = {
-            let reuse = core.directory.reuse_now();
-            let stack_visits = &self.stack_visits;
-            reuse
-                .next_step_candidates(room, false, |stack, expert| {
-                    // When the drive is idle between layers (`active_reads == 0`),
-                    // prefer upcoming visits of the active burst (`visit > current_layer`,
-                    // sorted earliest-deadline-first below) rather than restricting
-                    // strictly to `L+1..L+2`, which often have 0 absent candidates
-                    // when VRAM+HostTier already cover ~50% of experts.
-                    (!drive_contended
-                        || stack_visits[stack].iter().any(|&visit| visit > current_layer || is_interlayer_target(visit, current_layer, layers)))
-                        && Self::candidate(core, (stack, expert))
-                })
-                .into_iter()
-                .map(|c| (c.layer, c.expert, c.p_next))
-                .collect()
-        };
-        // Earliest-deadline-first across the burst boundary: remaining visits
-        // of burst B (`visit > current_layer`) first, then early visits of
-        // burst B+1 (`visit <= current_layer`), each ascending by next visit,
-        // tie-broken by calibrated `p_next` descending.
-        {
-            let stack_visits = &self.stack_visits;
-            let deadline = |stack: usize| -> (bool, usize) {
-                match stack_visits[stack].iter().copied().find(|&v| v > current_layer) {
-                    Some(visit) => (false, visit),
-                    None => (true, stack_visits[stack][0]),
-                }
-            };
-            candidates.sort_unstable_by(|a, b| {
-                deadline(a.0)
-                    .cmp(&deadline(b.0))
-                    .then_with(|| b.2.total_cmp(&a.2))
-            });
-        }
-        let mut read = false;
-        for (cand_layer, cand_expert, cand_p_next) in candidates {
-            if self.staging.free() <= reserve.0 {
-                break;
-            }
-            let bytes = core.layers[core.stack_rep(cand_layer)].expert_bytes();
-            if !binds && bytes > remaining_budget {
-                continue;
-            }
-            let t_read = p.measured_read_seconds(bytes);
-            let Some(effective_slack) = budget.effective_slack(t_read) else {
-                break;
-            };
-            let cal_factor = self.carryover_cal.factor();
-            let p_raw = cand_p_next.clamp(0.0, 1.0);
-            let p_eff = self.carryover_cal.calibrate(p_raw);
-            let net_benefit = p.expected_saving_uses(p_eff, bytes, effective_slack);
-            if net_benefit <= 0.0 {
-                continue;
-            }
-            let path_cost = speculative_path_cost(p_eff, net_benefit, drive_contended);
-            let (target_step, target_visit) = match self.stack_visits[cand_layer].iter().copied().find(|&v| v > current_layer) {
-                Some(visit) => (step, visit),
-                None => (step.saturating_add(1), self.stack_visits[cand_layer][0]),
-            };
-            let want = Want::undated(p_eff);
-            let claim = AheadClaim::Carryover {
-                net_benefit,
-                cal_factor,
-                path_cost,
-            };
-            match self.read_ahead(core, shared, (cand_layer, cand_expert), want, Ahead::Carryover { target_step, target_visit }, claim, p_raw, reserve) {
-                Ok(bytes) => {
-                    self.step_prefetch_bytes = self.step_prefetch_bytes.saturating_add(bytes);
-                    remaining_budget = remaining_budget.saturating_sub(bytes);
-                    budget.record_issued(t_read);
-                    issued += 1;
-                    read = true;
-                    if issued >= remaining_slots || (!binds && remaining_budget == 0) || (t_read > 0.0 && budget.exhausted()) {
-                        break;
-                    }
-                }
-                Err(Short::Staging) => break,
-                Err(Short::Tier | Short::Refused) => {}
-            }
-        }
-        read
-    }
-
-    /// Number of active or queued (unfinished, uncancelled, non-waited)
-    /// carryover reads currently tracked in `self.inbound`.
-    fn inflight_carryover_reads(&self) -> usize {
-        self.inbound
-            .values()
-            .filter(|inbound| {
-                !inbound.read_done.load(Ordering::Acquire)
-                    && !inbound.urgency.is_waited()
-                    && matches!(
-                        inbound.need,
-                        Need::Ahead { ref ticket, ahead: Ahead::Carryover { .. } }
-                        if !ticket.cancelled()
-                    )
-            })
-            .count()
     }
 
     /// Hand telemetry the reads ahead's fates the ledger learned
@@ -2565,7 +2024,7 @@ impl Prefetch {
             if self.staging.free() <= keep {
                 break;
             }
-            match self.read_ahead(core, shared, staged, Want::undated(0.), Ahead::Cover, AheadClaim::None, 0.0, reserve) {
+            match self.read_ahead(core, shared, staged, Want::undated(0.), Ahead::Cover, AheadClaim::None, reserve) {
                 Ok(_) => {}
                 // Refused, or its group's tier holds no record for it now:
                 // the cover goes on to the next.
@@ -2598,7 +2057,6 @@ impl Prefetch {
         want: Want,
         ahead: Ahead,
         claim_kind: AheadClaim,
-        predicted_p: f64,
         (staging, ahead_staging): (usize, Option<usize>),
     ) -> Result<u64, Short> {
         let (target, expert) = staged;
@@ -2608,18 +2066,17 @@ impl Prefetch {
         };
         // Beyond what its group's reserve (`HostRecords::reserve`) holds
         // past the reads ahead's staging, whose landings it counts already;
-        // none for the cover. For speculative `Carryover` reads (and `Interest`
-        // reads on a tier with decode cache capacity beyond its reserve), pass
-        // the full `reserve()` so `HostRecords::displaced_for_mut` always
-        // evaluates the real coldest resident victim on a full tier instead of
-        // silently bypassing victim ranking via the demand reserve pool. On a
+        // none for the cover. For `Interest` reads on a tier with decode cache
+        // capacity beyond its reserve, pass the full `reserve()` so
+        // `HostRecords::displaced_for_mut` always evaluates the real coldest
+        // resident victim on a full tier instead of silently bypassing victim
+        // ranking via the demand reserve pool. On a
         // pure-reserve tier (`capacity() == 0`, e.g. `Placer::Bank` where no
         // cache residents exist above the reserve), `Interest` keeps only the
         // demand portion (`reserve - ahead_staging`) so front-row hints can
         // still land in the ahead staging slots.
         let host = core.directory.host(core.layers[rep].group);
         let keep = match claim_kind {
-            AheadClaim::Carryover { .. } => host.reserve(),
             AheadClaim::Interest { .. } if host.capacity() > 0 => host.reserve(),
             AheadClaim::Interest { .. } | AheadClaim::None => {
                 ahead_staging.map_or(0, |ahead| host.reserve().saturating_sub(ahead))
@@ -2628,17 +2085,6 @@ impl Prefetch {
         let claim = match claim_kind {
             AheadClaim::Interest { step, p, path_cost } => {
                 core.directory.claim_ahead(target, expert, keep, ahead.taking(), step, p, path_cost)
-            }
-            AheadClaim::Carryover { net_benefit, cal_factor, path_cost } => {
-                core.directory.claim_carryover(
-                    target,
-                    expert,
-                    keep,
-                    ahead.taking(),
-                    net_benefit,
-                    cal_factor,
-                    path_cost,
-                )
             }
             AheadClaim::None => core.directory.claim_landing(target, expert, keep, ahead.taking(), (|_, _| (), |_, _| false)),
         };
@@ -2729,7 +2175,7 @@ impl Prefetch {
                     seismic_io::timeline::note(seismic_io::timeline::Kind::Noted("ahead_read"), 0, (target as i64, expert as i64, read as i64));
                     serving.events().notify();
                 });
-                self.arrive(staged, Inbound { record: Some(record), tier, bytes, need: Need::Ahead { ticket, ahead }, ended, urgency, read_done, remaining_bytes, counted_hit: false, predicted_p });
+                self.arrive(staged, Inbound { record: Some(record), tier, bytes, need: Need::Ahead { ticket, ahead }, ended, urgency, read_done, remaining_bytes, counted_hit: false });
                 Ok(bytes)
             }
             // The engine took no request: the read stages and lands nothing and
@@ -2763,7 +2209,6 @@ pub(super) struct RingName {
 enum AheadClaim {
     None,
     Interest { step: Step, p: f64, path_cost: f64 },
-    Carryover { net_benefit: f64, cal_factor: f64, path_cost: f64 },
 }
 
 /// Active-burst drive idle fraction for `drive_fabric_horizon`: returns `0.0`
@@ -2789,23 +2234,6 @@ enum Short {
     Tier,
 }
 
-/// Whether `layer` is an immediate next-layer target (`L+1..=L+2`, wrapping
-/// modulo `layers` at the end of a step) for drive-bound inter-park carryover.
-/// When `current_layer >= layers` (e.g. `usize::MAX` sentinel after a step
-/// finishes), the next immediate targets are the start of the next step (`0..=1`).
-fn is_interlayer_target(layer: usize, current_layer: usize, layers: usize) -> bool {
-    if layers == 0 {
-        return false;
-    }
-    let next1 = if current_layer >= layers {
-        0
-    } else {
-        (current_layer + 1) % layers
-    };
-    let next2 = (next1 + 1) % layers;
-    layer == next1 || layer == next2
-}
-
 /// Expected hidden overlap `E[min(t_bw, X)] = c * (1 - exp(-t_bw / c))` for a
 /// transfer of duration `t_bw` launched during a stochastic inter-layer compute
 /// gap `X ~ Exp(mean = c)` on a contended drive.
@@ -2821,22 +2249,6 @@ fn stochastic_interlayer_slack_at(t_bw: f64, mean_gap: f64, queued_ahead: f64) -
 #[cfg(test)]
 fn stochastic_interlayer_slack(t_bw: f64, mean_gap: f64) -> f64 {
     stochastic_interlayer_slack_at(t_bw, mean_gap, 0.0)
-}
-
-/// Maximum concurrent in-flight `Ahead::Carryover` NVMe reads during an active
-/// decode/verify step (`draft_idle == 0.0`), derived directly from the drive's
-/// measured `knee` (`Source::knee()`).
-///
-/// `seismic_io` (`IoPlane` + `scheduler::queue`) enforces `Blocking` demand
-/// preemption (`Want::now()` ahead of `Want::undated`), the `knee` in-flight
-/// cap, and `tau_hol` residual service-time bounding; capping active carryover
-/// at `ceil(knee_bytes / expert_bytes)` keeps the drive saturated at its
-/// measured knee without piling excess unbegun carryover reads into staging.
-fn active_carryover_max_inflight(knee_bytes: u64, bytes: u64) -> usize {
-    if knee_bytes == 0 || bytes == 0 {
-        return 1;
-    }
-    (knee_bytes.div_ceil(bytes).min(usize::MAX as u64) as usize).max(1)
 }
 
 #[cfg(test)]
@@ -2858,7 +2270,7 @@ mod tests {
 
     #[test]
     fn a_read_holding_staging_outside_the_landings_is_outstanding() {
-        let prefetch = Prefetch::new(2, 1, Time::new(&[vec![4]], 8), vec![vec![0]]);
+        let prefetch = Prefetch::new(2, 1, vec![vec![0]]);
         assert!(!prefetch.outstanding(), "nothing read");
         let posted = prefetch.staging.take_up_to(1);
         assert!(prefetch.outstanding(), "a posted read's staging record is taken");
@@ -2898,7 +2310,7 @@ mod tests {
         let price = ReadPrice::priced(non_drive_passes.read_admission(Some(line)));
         assert!(!price.drive_binds());
 
-        let mut prefetch = Prefetch::new(4, 2, Time::new(&[vec![4]], 8), vec![vec![0], vec![1]]);
+        let mut prefetch = Prefetch::new(4, 2, vec![vec![0], vec![1]]);
         let events = Arc::new(Events::default());
         let seen = HashSet::from([(1, 0)]);
 
@@ -2925,7 +2337,6 @@ mod tests {
                 read_done: due_done.clone(),
                 remaining_bytes: due_rem.clone(),
                 counted_hit: false,
-                predicted_p: 0.0,
             },
         );
         let queued = prefetch.drive_queued_bytes(&seen);
@@ -2973,7 +2384,6 @@ mod tests {
                 read_done: Arc::new(AtomicBool::new(false)),
                 remaining_bytes: Arc::new(std::sync::atomic::AtomicU64::new(bytes)),
                 counted_hit: false,
-                predicted_p: 0.0,
             },
         );
         assert!(prefetch.drive_queued_bytes(&seen).is_empty(), "in-pass unbegun ahead read is not pre-counted");
@@ -2989,7 +2399,6 @@ mod tests {
                 read_done: Arc::new(AtomicBool::new(false)),
                 remaining_bytes: Arc::new(std::sync::atomic::AtomicU64::new(bytes)),
                 counted_hit: false,
-                predicted_p: 0.0,
             },
         );
         let queued = prefetch.drive_queued_bytes(&seen);
@@ -2998,7 +2407,7 @@ mod tests {
     }
 
     #[test]
-    fn draft_window_opens_idle_budget_and_binds_unbegun_reads_on_began() {
+    fn draft_window_opens_idle_budget_and_began_closes_it() {
         use crate::experts::interest::{Launched, Told};
         use std::time::Instant;
 
@@ -3013,8 +2422,7 @@ mod tests {
         let time = Time::new(&[vec![4, 4]], 32);
         let stands = Stands::new(time.clone());
         let mut ledger = Ledger::new(vec![0, 0], 4, time.clone(), stands);
-        let mut prefetch = Prefetch::new(8, 2, time, vec![vec![0], vec![1]]);
-        let events = Arc::new(Events::default());
+        let mut prefetch = Prefetch::new(8, 2, vec![vec![0], vec![1]]);
 
         ledger.tell(Told::DraftWindow { estimated_seconds: 0.019 });
         assert!(ledger.in_draft_window());
@@ -3024,37 +2432,12 @@ mod tests {
         let idle = drive_fabric_horizon(&price, 48, 1, &[], rem, 0.0, 0.0);
         assert!(price.admits_with_idle(0.0, bytes, idle.remaining()));
 
-        // Insert an unbegun draft-window carryover read (`target_step == 0`).
-        // `on_began(2)` must NOT cancel it (seismic_io serves `Want::now()`
-        // strictly ahead of `Want::undated`), and must bind `target_step = 2`
-        // so `Prefetch::pass` can cancel it once `(2, layer)` passes.
-        prefetch.inbound.insert(
-            (1, 0),
-            Inbound {
-                record: Some(0),
-                tier: 0,
-                bytes,
-                need: Need::Ahead { ticket: Ticket::empty(), ahead: Ahead::Carryover { target_step: 0, target_visit: 1 } },
-                ended: Ended::new(&events),
-                urgency: Urgency::ahead(Want::undated(0.25)),
-                read_done: Arc::new(AtomicBool::new(false)),
-                remaining_bytes: Arc::new(std::sync::atomic::AtomicU64::new(bytes)),
-                counted_hit: false,
-                predicted_p: 0.25,
-            },
-        );
         prefetch.step_prefetch_bytes = 10_000_000;
         ledger.tell(Told::Began { step: 2, launch: Launched::Decode { rows: Box::new([]), padding: 0 } });
-        prefetch.on_began(2);
+        prefetch.on_began();
         assert!(!ledger.in_draft_window());
         assert_eq!(ledger.draft_window_remaining(Instant::now()), 0.0);
         assert_eq!(prefetch.step_prefetch_bytes, 0);
-        let inbound = prefetch.inbound.get(&(1, 0)).expect("draft carryover stays queued across on_began");
-        assert!(!inbound.ticket().cancelled(), "on_began must not cancel unbegun draft carryover reads");
-        assert!(
-            matches!(inbound.need, Need::Ahead { ahead: Ahead::Carryover { target_step: 2, target_visit: 1 }, .. }),
-            "on_began binds untargeted draft carryover to the new step"
-        );
         let post_idle = drive_fabric_horizon(&price, 48, 1, &[bytes], 0.0, 0.0, 0.0);
         assert!(!price.admits_with_idle(0.0, bytes, post_idle.remaining()));
     }
@@ -3093,7 +2476,7 @@ mod tests {
     /// pass overlap window (compute + RAM -> VRAM DMA) open instead of
     /// zeroing it, while `PathAdmission` prices actual DDR5 contention
     /// (`bytes / host_bw`) against exposed NVMe demand stall (`s_demand`)
-    /// for both hints and active-step carryover.
+    /// for speculative reads ahead.
     #[test]
     fn drive_prefetch_overlaps_non_drive_pass_and_prices_ddr_contention_when_host_memory_binds() {
         use crate::experts::compute::Urgency;
@@ -3125,8 +2508,8 @@ mod tests {
         assert!(mem_bound.admits_with_idle(0.10, bytes, idle.remaining()));
         assert!(!mem_bound.admits_with_idle(0.05, bytes, idle.remaining()));
 
-        // Active-step carryover with `budget.remaining()` admits SSD-only candidates
-        // whose `p_next` clears DDR contention (`> ~0.075`), while rejecting noise.
+        // A speculative read with `budget.remaining()` admits SSD-only candidates
+        // whose `p` clears DDR contention (`> ~0.075`), while rejecting noise.
         assert!(mem_bound.expected_saving_uses(0.20, bytes, idle.remaining()) > 0.0);
         assert!(mem_bound.expected_saving_uses(0.05, bytes, idle.remaining()) < 0.0);
 
@@ -3183,12 +2566,11 @@ mod tests {
 
     /// Continuous inter-park idle-window admission replaces the binary
     /// `!drive_binds()` cliff: when `drive_binds()`, a live per-layer
-    /// `c_layer_tail` window (when `active_reads == 0`) feeds `DriveIdleBudget`
-    /// and `carryover_net_benefit` for immediate next-layer targets (`L+1..L+2`),
-    /// while `c_layer_tail == 0.0` (or `active_reads > 0`) keeps `free_slack == 0.0`.
+    /// `c_layer_tail` window (when `active_reads == 0`) feeds `FabricHorizon`
+    /// and `expected_saving_uses`, while `c_layer_tail == 0.0` (or
+    /// `active_reads > 0`) keeps `free_slack == 0.0`.
     #[test]
-    fn interlayer_idle_window_admits_next_layer_carryover_even_when_drive_binds() {
-        use super::{is_interlayer_target, OnlineCalibration};
+    fn interlayer_idle_window_admits_speculative_reads_even_when_drive_binds() {
         use magnitude_cost_model::{PathAdmission, Terms};
 
         let bytes = 1_800_000u64; // ~0.27 ms at 6.6 GB/s
@@ -3227,204 +2609,19 @@ mod tests {
 
         // Under stochastic inter-layer overlap `E[min(t_bw, X)] = c * (1 - exp(-t_bw / c))`,
         // a mean gap equal to `t_bw` still leaves `t_bw / e` (~36.8%) exposed
-        // spillover, rejecting low-probability (`p = 0.15`) carryover that would
+        // spillover, rejecting low-probability (`p = 0.15`) reads that would
         // thrash a finite host tier while still admitting high-probability (`p = 0.60`)
         // candidates.
         let t_bw = ssd_unified.transfer_seconds(bytes);
         let stoch_slack = super::stochastic_interlayer_slack(t_bw, t_bw);
         assert!(
             ssd_unified.expected_saving_uses(0.15, bytes, stoch_slack) < 0.0,
-            "stochastic inter-layer overlap must reject low-p carryover on contended drive"
+            "stochastic inter-layer overlap must reject low-p reads on contended drive"
         );
         assert!(
             ssd_unified.expected_saving_uses(0.60, bytes, stoch_slack) > 0.0,
-            "stochastic inter-layer overlap must admit high-p carryover on contended drive"
+            "stochastic inter-layer overlap must admit high-p reads on contended drive"
         );
-
-        // Immediate next-layer target selection wraps modulo `layers`.
-        assert!(is_interlayer_target(5, 4, 48));
-        assert!(is_interlayer_target(6, 4, 48));
-        assert!(!is_interlayer_target(7, 4, 48));
-        assert!(!is_interlayer_target(4, 4, 48));
-        assert!(is_interlayer_target(0, 47, 48));
-        assert!(is_interlayer_target(1, 47, 48));
-        assert!(!is_interlayer_target(2, 47, 48));
-        // Step-finished sentinel (`usize::MAX`) must wrap cleanly to layers 0..=1 without overflowing.
-        assert!(is_interlayer_target(0, usize::MAX, 48));
-        assert!(is_interlayer_target(1, usize::MAX, 48));
-        assert!(!is_interlayer_target(2, usize::MAX, 48));
-
-        // Request-boundary `reset` recovers `OnlineCalibration` from cold-start waste.
-        let mut cal = OnlineCalibration::new(Time::new(&[vec![4]], 8));
-        for _ in 0..80 {
-            cal.observe(0.80, false);
-        }
-        let throttled = cal.factor();
-        assert!(throttled < 0.05, "0%-hit predictor must drop well below old 0.25 floor, got {throttled}");
-        cal.reset();
-        assert!((cal.factor() - 1.0).abs() < 1e-12, "reset must restore unbiased unit prior, got {}", cal.factor());
-    }
-
-    /// Active-step carryover sizes concurrent in-flight NVMe reads directly to
-    /// the drive's measured `knee` (`ceil(knee_bytes / expert_bytes)`),
-    /// eliminating the `QD=1` throttle while `seismic_io` enforces `Blocking`
-    /// preemption and knee/tau_hol bounds.
-    #[test]
-    fn active_carryover_sizes_inflight_reads_to_measured_knee() {
-        use super::active_carryover_max_inflight;
-
-        let bytes = 8_000_000u64;
-        assert_eq!(active_carryover_max_inflight(32_000_000, bytes), 4);
-        assert_eq!(active_carryover_max_inflight(48_000_000, bytes), 6);
-        assert_eq!(active_carryover_max_inflight(36_000_000, bytes), 5);
-        assert_eq!(active_carryover_max_inflight(4_000_000, bytes), 1);
-        assert_eq!(active_carryover_max_inflight(0, bytes), 1);
-        assert_eq!(active_carryover_max_inflight(32_000_000, 0), 1);
-
-        // `inflight_carryover_reads` counts only active, uncompleted, uncancelled,
-        // non-waited `Ahead::Carryover` reads.
-        let mut prefetch = Prefetch::new(8, 4, Time::new(&[vec![4]], 8), vec![vec![0], vec![1], vec![2], vec![3]]);
-        let events = Arc::new(Events::default());
-        assert_eq!(prefetch.inflight_carryover_reads(), 0);
-
-        let active_done = Arc::new(AtomicBool::new(false));
-        prefetch.inbound.insert(
-            (0, 0),
-            Inbound {
-                record: Some(0),
-                tier: 0,
-                bytes,
-                need: Need::Ahead { ticket: Ticket::empty(), ahead: Ahead::Carryover { target_step: 1, target_visit: 0 } },
-                ended: Ended::new(&events),
-                urgency: Urgency::ahead(Want::undated(0.4)),
-                read_done: active_done.clone(),
-                remaining_bytes: Arc::new(std::sync::atomic::AtomicU64::new(bytes)),
-                counted_hit: false,
-                predicted_p: 0.4,
-            },
-        );
-        assert_eq!(prefetch.inflight_carryover_reads(), 1);
-
-        // Demand read, Cover read, and waited carryover do NOT count.
-        prefetch.inbound.insert(
-            (1, 0),
-            Inbound {
-                record: Some(1),
-                tier: 1,
-                bytes,
-                need: Need::Due { ticket: Ticket::empty(), read: 1, device: None },
-                ended: Ended::new(&events),
-                urgency: Urgency::waited(),
-                read_done: Arc::new(AtomicBool::new(false)),
-                remaining_bytes: Arc::new(std::sync::atomic::AtomicU64::new(bytes)),
-                counted_hit: false,
-                predicted_p: 0.25,
-            },
-        );
-        prefetch.inbound.insert(
-            (2, 0),
-            Inbound {
-                record: Some(2),
-                tier: 2,
-                bytes,
-                need: Need::Ahead { ticket: Ticket::empty(), ahead: Ahead::Cover },
-                ended: Ended::new(&events),
-                urgency: Urgency::ahead(Want::undated(0.0)),
-                read_done: Arc::new(AtomicBool::new(false)),
-                remaining_bytes: Arc::new(std::sync::atomic::AtomicU64::new(bytes)),
-                counted_hit: false,
-                predicted_p: 0.25,
-            },
-        );
-        let waited_urgency = Urgency::ahead(Want::undated(0.4));
-        waited_urgency.hasten();
-        prefetch.inbound.insert(
-            (3, 0),
-            Inbound {
-                record: Some(3),
-                tier: 3,
-                bytes,
-                need: Need::Ahead { ticket: Ticket::empty(), ahead: Ahead::Carryover { target_step: 1, target_visit: 0 } },
-                ended: Ended::new(&events),
-                urgency: waited_urgency,
-                read_done: Arc::new(AtomicBool::new(false)),
-                remaining_bytes: Arc::new(std::sync::atomic::AtomicU64::new(bytes)),
-                counted_hit: false,
-                predicted_p: 0.25,
-            },
-        );
-        assert_eq!(prefetch.inflight_carryover_reads(), 1);
-
-        // Once the active carryover read finishes on the drive (`read_done = true`),
-        // slot frees immediately for the next carryover read.
-        active_done.store(true, Ordering::Release);
-        assert_eq!(prefetch.inflight_carryover_reads(), 0);
-    }
-
-    #[test]
-    fn online_calibration_deflates_overconfident_carryover_and_ahead_probabilities() {
-        use super::OnlineCalibration;
-        use magnitude_cost_model::{PathAdmission, Terms};
-
-        let bytes = 9_000_000u64;
-        // Unpipelined demand stall (`3.0 ms = 2 * t_bw`) -> exact break-even `t_bw / s_demand = 0.50`.
-        let line = ReadLine::new(0.15e-3, 1.0 / 6.0e9).expect("a line");
-        let ssd_bound = ReadPrice::priced(PathAdmission::drive(
-            Terms { compute: 0.050, drive: 0.150, link: 0.0, cpu: 0.0, memory: 0.0 },
-            Some(line),
-            Some(3.0e-3),
-            None,
-        ));
-        assert!(ssd_bound.drive_binds());
-
-        // Simulate 100 carryover resolutions where raw `p = 0.65` only realizes 41% hits.
-        let time = Time::new(&[vec![2]], 8);
-        let mut cal = OnlineCalibration::new(time.clone());
-        for i in 0..100 {
-            cal.observe(0.65, i < 41);
-        }
-        // Closed-loop factor converges to ~0.41 / 0.65 (~0.636 with unit prior).
-        let p_65 = cal.calibrate(0.65);
-        assert!(p_65 < 0.45, "overconfident raw p=0.65 must deflate below 0.50 break-even, got {p_65}");
-        assert!(
-            ssd_bound.expected_saving_uses(p_65, bytes, 0.0) < 0.0,
-            "deflated carryover (realized ~41%) must be rejected on a saturated drive"
-        );
-        // Genuinely high-probability candidates (`p_raw = 0.90 -> p_cal ~ 0.57 > 0.50`) still pass.
-        let p_90 = cal.calibrate(0.90);
-        assert!(
-            ssd_bound.expected_saving_uses(p_90, bytes, 0.0) > 0.0,
-            "high-precision candidate must still be admitted, got p_cal={p_90}"
-        );
-
-        // Well-calibrated predictor (`p = 0.80` realizing 80% hits) stays at 1.0.
-        let mut accurate = OnlineCalibration::new(Time::new(&[vec![2]], 8));
-        for i in 0..100 {
-            accurate.observe(0.80, i < 80);
-        }
-        assert!(accurate.factor() > 0.95, "well-calibrated predictor should not be suppressed: {}", accurate.factor());
-
-        // Broken 0%-hit predictor converges toward 0.0 (no arbitrary 0.25 floor)
-        // and ages out automatically over two bank-wide turnovers.
-        let broken_time = Time::new(&[vec![2]], 8);
-        let mut broken = OnlineCalibration::new(broken_time.clone());
-        for _ in 0..200 {
-            broken.observe(0.80, false);
-        }
-        assert!(broken.factor() < 0.01, "0%-hit predictor must shut off toward 0.0, got {}", broken.factor());
-        // Advance two bank-wide turnovers with accurate hits -> old misses age out.
-        for step in 1..=2u64 {
-            {
-                let mut times = broken_time.lock();
-                times.register(step, crate::experts::horizon::Advance::Known(crate::experts::horizon::Tokens::ONE));
-                times.moved(0, crate::experts::horizon::Tier::COMPUTE);
-                times.moved(0, crate::experts::horizon::Tier::COMPUTE);
-            }
-            for _ in 0..10 {
-                broken.observe(0.80, true);
-            }
-        }
-        assert!(broken.factor() > 0.95, "old 0%-hit window must age out after two bank turnovers, got {}", broken.factor());
     }
 
     #[test]
@@ -3432,16 +2629,14 @@ mod tests {
         use super::{PREFETCH_PRUNE_VISITS, PREFETCH_SETTLE_VISITS};
         use crate::experts::directory::{Directory, HostTier};
         use crate::experts::host_records::{Claim, Located, Taking};
-        use crate::experts::watcher::telemetry::DriveEngagement;
 
         let measure = |n: usize| -> (usize, usize, usize, usize) {
             let events = Arc::new(Events::default());
             let mut directory = Directory::new(&[4], &[0], &[n + 8], HostTier::replay(vec![n as u32 + 4]));
             let time = Time::new(&[vec![(n + 8) as u64]], 32);
-            let mut prefetch = Prefetch::new(n as u32 + 4, 1, time.clone(), vec![vec![0]]);
+            let mut prefetch = Prefetch::new(n as u32 + 4, 1, vec![vec![0]]);
             let stands = Stands::new(time.clone());
             let mut ledger = Ledger::new(vec![0], 4, time, stands);
-            let engagement = DriveEngagement::default();
 
             let mut ended_handles = Vec::with_capacity(n);
             for e in 0..n {
@@ -3463,13 +2658,15 @@ mod tests {
                         record: Some(record),
                         tier,
                         bytes: 1024,
-                        need: Need::Ahead { ticket: Ticket::empty(), ahead: Ahead::Carryover { target_step: 1, target_visit: 0 } },
+                        need: Need::Ahead {
+                            ticket: Ticket::empty(),
+                            ahead: Ahead::Interest { source: super::Source::Token, issued: super::At::whole(1, 0), target_step: 1 },
+                        },
                         ended,
                         urgency: Urgency::ahead(Want::undated(0.8)),
                         read_done: Arc::new(AtomicBool::new(false)),
                         remaining_bytes: Arc::new(std::sync::atomic::AtomicU64::new(1024)),
                         counted_hit: false,
-                        predicted_p: 0.8,
                     },
                 );
             }
@@ -3477,7 +2674,7 @@ mod tests {
             // 64 zero-completion wakes: must do ZERO inbound scans regardless of `n`.
             PREFETCH_SETTLE_VISITS.with(|c| c.set(0));
             for _ in 0..64 {
-                let (settled, newly_landed) = prefetch.settle_in(&mut directory, &mut ledger, &engagement);
+                let (settled, newly_landed) = prefetch.settle(&mut directory, &mut ledger);
                 assert!(!settled);
                 assert!(newly_landed.is_empty());
             }
@@ -3486,7 +2683,7 @@ mod tests {
             // Complete exactly 1 landing: must visit exactly 1 entry.
             ended_handles[0].set(true);
             PREFETCH_SETTLE_VISITS.with(|c| c.set(0));
-            let (settled, newly_landed) = prefetch.settle_in(&mut directory, &mut ledger, &engagement);
+            let (settled, newly_landed) = prefetch.settle(&mut directory, &mut ledger);
             assert!(settled);
             assert_eq!(newly_landed, vec![(0, 0)]);
             let settle_one = PREFETCH_SETTLE_VISITS.with(|c| c.get());
@@ -3495,14 +2692,14 @@ mod tests {
             for handle in &ended_handles[1..] {
                 handle.set(true);
             }
-            let _ = prefetch.settle_in(&mut directory, &mut ledger, &engagement);
+            let _ = prefetch.settle(&mut directory, &mut ledger);
             assert_eq!(prefetch.landed_prefetches.len(), n);
             directory.clear_evicted();
 
             // Zero-eviction prune: must do ZERO work regardless of `n`.
             PREFETCH_PRUNE_VISITS.with(|c| c.set(0));
             for _ in 0..16 {
-                prefetch.prune_evicted_in(&mut directory, &engagement);
+                prefetch.prune_evicted_in(&mut directory);
             }
             let prune_zero = PREFETCH_PRUNE_VISITS.with(|c| c.get());
             assert_eq!(prefetch.landed_prefetches.len(), n);
@@ -3513,7 +2710,7 @@ mod tests {
             };
             directory.evict_host(0, &[rec], |_| None);
             PREFETCH_PRUNE_VISITS.with(|c| c.set(0));
-            prefetch.prune_evicted_in(&mut directory, &engagement);
+            prefetch.prune_evicted_in(&mut directory);
             let prune_one = PREFETCH_PRUNE_VISITS.with(|c| c.get());
             assert_eq!(prefetch.landed_prefetches.len(), n - 1);
 
@@ -3544,96 +2741,6 @@ mod tests {
         let exact_total = c * (1.0 - (-(10.0 * t_bw) / c).exp());
         assert!((sum - exact_total).abs() < 1e-12, "sum {sum} must telescope to exact integral {exact_total}");
         assert!(sum < c, "total expected overlap across 10 reads must never exceed E[X] = c");
-    }
-
-    /// `carryover_remaining_slots` uses the single-owner posted-read counter
-    /// `active_reads` (which `engagement` increments at posting before insertion
-    /// into `inbound` and decrements after `read_done`, covering demand,
-    /// carryover, and posted-but-unstarted reads alike) without double-counting
-    /// carryovers against `knee_cap`.
-    #[test]
-    fn carryover_remaining_slots_counts_reservations_once_without_double_counting() {
-        use super::{carryover_remaining_slots, Ahead, Ended, Inbound, Need, Prefetch, Urgency};
-        use crate::experts::horizon::Time;
-        use seismic_io::Want;
-        use std::sync::atomic::{AtomicBool, AtomicU64};
-        use std::sync::Arc;
-
-        let events = Arc::new(Events::default());
-        let mk_carryover = || Inbound {
-            record: Some(0),
-            tier: 0,
-            bytes: 1_000_000,
-            need: Need::Ahead {
-                ticket: Ticket::empty(),
-                ahead: Ahead::Carryover { target_step: 1, target_visit: 0 },
-            },
-            ended: Ended::new(&events),
-            urgency: Urgency::ahead(Want::undated(0.5)),
-            read_done: Arc::new(AtomicBool::new(false)),
-            remaining_bytes: Arc::new(AtomicU64::new(1_000_000)),
-            counted_hit: false,
-            predicted_p: 0.5,
-        };
-        let mk_demand = || Inbound {
-            record: Some(0),
-            tier: 0,
-            bytes: 1_000_000,
-            need: Need::Due { ticket: Ticket::empty(), read: 0, device: None },
-            ended: Ended::new(&events),
-            urgency: Urgency::waited(),
-            read_done: Arc::new(AtomicBool::new(false)),
-            remaining_bytes: Arc::new(AtomicU64::new(1_000_000)),
-            counted_hit: false,
-            predicted_p: 0.0,
-        };
-
-        // (a) Noncontended, knee = 4, 2 active carryovers, 0 other reads:
-        //     `active_reads = 2`, `inflight_carryovers = 2`.
-        //     Must allow 2 new reads (previously returned 0 via double-counting!).
-        let mut prefetch_a = Prefetch::new(8, 2, Time::new(&[vec![4]], 8), vec![vec![0], vec![1]]);
-        prefetch_a.inbound.insert((0, 0), mk_carryover());
-        prefetch_a.inbound.insert((0, 1), mk_carryover());
-        assert_eq!(prefetch_a.inflight_carryover_reads(), 2);
-        assert_eq!(
-            carryover_remaining_slots(4, 2, prefetch_a.inflight_carryover_reads(), false, 0.0, 0.5e-3),
-            2,
-            "2 active carryovers with knee=4 and 0 other reads must leave 2 free slots"
-        );
-
-        // (b) Mixed demand + carryover reads:
-        //     1 demand + 1 carryover posted (`active_reads = 2`) -> 2 free slots;
-        //     plus 1 additional posted demand read (`active_reads = 3`) -> 1 free slot.
-        let mut prefetch_b = Prefetch::new(8, 2, Time::new(&[vec![4]], 8), vec![vec![0], vec![1]]);
-        prefetch_b.inbound.insert((0, 0), mk_demand());
-        prefetch_b.inbound.insert((0, 1), mk_carryover());
-        assert_eq!(prefetch_b.inflight_carryover_reads(), 1);
-        assert_eq!(
-            carryover_remaining_slots(4, 2, prefetch_b.inflight_carryover_reads(), false, 0.0, 0.5e-3),
-            2
-        );
-        assert_eq!(
-            carryover_remaining_slots(4, 3, prefetch_b.inflight_carryover_reads(), false, 0.0, 0.5e-3),
-            1
-        );
-
-        // (c) Posted-but-unstarted carryover reads: `engagement` already accounts
-        //     them in `active_reads = 2` -> 2 free slots noncontended. Under the
-        //     separate contended policy (`inter_layer_idle = 1.5 ms`, `t_ref = 0.5 ms`
-        //     -> fits = 3), 2 in-flight carryovers leave `min(3 - 2, 4 - 0) = 1`
-        //     new slot; with `inter_layer_idle = 0` (active demand), returns 0.
-        assert_eq!(
-            carryover_remaining_slots(4, 2, prefetch_a.inflight_carryover_reads(), false, 0.0, 0.5e-3),
-            2
-        );
-        assert_eq!(
-            carryover_remaining_slots(4, 0, prefetch_a.inflight_carryover_reads(), true, 1.5e-3, 0.5e-3),
-            1
-        );
-        assert_eq!(
-            carryover_remaining_slots(4, 1, prefetch_a.inflight_carryover_reads(), true, 0.0, 0.5e-3),
-            0
-        );
     }
 
     #[test]
@@ -3708,12 +2815,12 @@ mod tests {
         draft.consume(t_read);
         assert!((draft.slack_for(t_read) - 0.4e-3).abs() < 1e-9);
 
-        // 3. Conservation invariant across watcher passes and category handoff
-        //    (`Interest` -> `Carryover`): inserting those exact unstarted reads
-        //    into `prefetch.inbound` with unchanged `remaining_bytes == bytes`
-        //    must yield the EXACT SAME remaining slack (zero phantom capacity!).
+        // 3. Conservation invariant across watcher passes: inserting those
+        //    exact unstarted reads into `prefetch.inbound` with unchanged
+        //    `remaining_bytes == bytes` must yield the EXACT SAME remaining
+        //    slack (zero phantom capacity!).
         let events = Arc::new(Events::default());
-        let mut prefetch = Prefetch::new(8, 2, Time::new(&[vec![4]], 8), vec![vec![0], vec![1]]);
+        let mut prefetch = Prefetch::new(8, 2, vec![vec![0], vec![1]]);
         let rem0 = Arc::new(std::sync::atomic::AtomicU64::new(bytes));
         let done0 = Arc::new(AtomicBool::new(false));
         let mk_interest = |rem: Arc<std::sync::atomic::AtomicU64>, done: Arc<AtomicBool>| Inbound {
@@ -3733,23 +2840,9 @@ mod tests {
             read_done: done,
             remaining_bytes: rem,
             counted_hit: false,
-            predicted_p: 0.8,
         };
         prefetch.inbound.insert((0, 0), mk_interest(rem0.clone(), done0.clone()));
         prefetch.inbound.insert((0, 1), mk_interest(Arc::new(std::sync::atomic::AtomicU64::new(bytes)), Arc::new(AtomicBool::new(false))));
-
-        // Offer carryover in DraftWindow with unchanged queue state:
-        let queued_carryover = prefetch.queued_drive_service(&price, None);
-        let draft_carryover = magnitude_cost_model::PathQueueSnapshot::new(
-            magnitude_cost_model::Seconds::non_negative(5.0e-3),
-            magnitude_cost_model::Seconds::non_negative(queued_carryover),
-        );
-        assert!(
-            (draft_carryover.free_slack().as_f64() - draft.slack_for(t_read)).abs() < 1e-12,
-            "DraftWindow slack must not increase on Interest -> Carryover handoff: draft={}, carryover={}",
-            draft.slack_for(t_read),
-            draft_carryover.free_slack().as_f64()
-        );
 
         // Next derive watcher pass in StochasticInterlayer with unchanged queue state
         // (unseen by next derive's `only` slice): slack must match `active` after 2 consumes.
@@ -3829,28 +2922,5 @@ mod tests {
         // (slack == 0), FabricHorizon leaves zero slack for new speculative reads.
         let saturated = DriveBudget::for_derive(&gb10_price, 48, 24, 0.050, 0.0, 0.0, 0.0);
         assert_eq!(saturated.slack_for(t_read), 0.0, "saturated window must leave 0 slack");
-
-        // Shared remaining-service exhaustion in the compute-bound regime:
-        // At layer 46/48 (`pass_remaining = 1/48 * 85 ms = 1.77 ms` ~ 2 ms),
-        // (a) with 5 ms already queued into the ~2 ms remaining window,
-        //     ActiveCarryoverBudget is immediately exhausted (zero reads admitted),
-        //     even though `!drive_binds()` and step byte quota still has room.
-        use super::ActiveCarryoverBudget;
-        let already_over = ActiveCarryoverBudget::new(&gb10_price, 48, 46, 5.0e-3, 0.0);
-        assert!(already_over.exhausted(), "5 ms queued into ~1.8 ms window must exhaust budget");
-        assert_eq!(already_over.effective_slack(t_read), None);
-
-        // (b) With 0 ms queued into the ~1.8 ms remaining window, the 1st read
-        //     (`t_read ~= 2.14 ms`) is admitted, exhausts the window, and the
-        //     2nd claim is refused (`effective_slack == None`).
-        let mut two_claims = ActiveCarryoverBudget::new(&gb10_price, 48, 46, 0.0, 0.0);
-        assert!(two_claims.effective_slack(t_read).is_some(), "1st claim fits into open ~1.8 ms window");
-        two_claims.record_issued(t_read);
-        assert!(two_claims.exhausted(), "issuing 2.14 ms read must exhaust ~1.8 ms remaining window");
-        assert_eq!(
-            two_claims.effective_slack(t_read),
-            None,
-            "2nd speculative claim after window exhaustion must be refused"
-        );
     }
 }

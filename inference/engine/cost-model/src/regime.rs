@@ -1229,7 +1229,7 @@ impl PathAdmission {
 
     /// Single-owner signed expected critical-path saving normalized into
     /// miss-equivalent uses (`expected_saving_seconds / s_demand`), for
-    /// victim-eviction comparison in `Directory::claim_carryover`.
+    /// victim-eviction comparison in `Directory::claim_ahead`.
     ///
     /// Strictly positive iff `expected_saving_seconds(p, bytes, free_slack) > 0`
     /// (and `p > 0.0`).
@@ -1981,7 +1981,7 @@ mod tests {
     }
 
     #[test]
-    fn carryover_net_benefit_prices_drive_waste_without_magic_cutoff() {
+    fn expected_saving_uses_prices_drive_waste_without_magic_cutoff() {
         let bytes = Bytes(8_800_000u64);
         // Gen4/Gen5 NVMe: t_bw = 0.50 ms, demand stall = 1.00 ms -> break_even = 0.50.
         let line = ReadLine::new(0.50e-3, 0.50e-3 / bytes.0 as f64).unwrap();
@@ -1997,7 +1997,7 @@ mod tests {
         assert!((adm.expected_saving_uses(0.60, bytes, Seconds::ZERO) - 0.10).abs() < 1e-12);
 
         // When demand reads are already pipelined (`s_demand == t_bw`), break-even
-        // is `Some(1.0)` so no speculative carryover with `p < 1.0` can beat demand fetch.
+        // is `Some(1.0)` so no speculative read with `p < 1.0` can beat demand fetch.
         let pipelined_adm = PathAdmission::drive(drive_bound, Some(line), Some(0.50e-3), None);
         assert_eq!(pipelined_adm.break_even(bytes, Seconds::ZERO), Some(1.0));
         assert!(pipelined_adm.expected_saving_uses(0.60, bytes, Seconds::ZERO) < 0.0);

@@ -2065,7 +2065,7 @@ impl HostRecords {
     /// [`Self::claim_back`]: caches the coldest 64 unheld victims (both
     /// `Kept::Banked` and `Kept::Alone`, plus empty-result exhaustion) keyed by
     /// `(step, banked_gen)` so bursts of `Prefetch::derive`,
-    /// `prefetch_carryover`, `Scratch::land_conveyed`, and write-back claims
+    /// `Scratch::land_conveyed`, and write-back claims
     /// run in `O(1)` amortized without rescanning `self.banked` or all host
     /// records on every candidate.
     fn displaced_for_mut<K: Ord + Copy>(&mut self, rank: impl Rank<K>, keep: usize, taking: Taking) -> Option<Option<(Kept, K)>> {
@@ -4031,7 +4031,7 @@ mod tests {
                 }
             }
             HOST_DISPLACED_SCANS.with(|c| c.set(0));
-            // Simulate a 128-candidate Prefetch::derive / carryover / land_conveyed
+            // Simulate a 128-candidate Prefetch::derive / land_conveyed
             // burst where every candidate queries `displaced_for_mut` (rejected so
             // the reserve stays at 1 and all 128 candidates hit the cache).
             for i in 0..128usize {

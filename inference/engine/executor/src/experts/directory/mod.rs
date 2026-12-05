@@ -434,7 +434,7 @@ pub(super) struct Directory {
     /// High-confidence `Source::Token` predictions (`p >= 0.70`) for the
     /// upcoming drafted/active burst, keyed by `(layer, expert) -> (step, p)`:
     /// protects residents needed by the upcoming drafted tokens from eviction
-    /// in `claim_demand`, `prepare_demand`, `claim_ahead`, and `claim_carryover`.
+    /// in `claim_demand`, `prepare_demand`, and `claim_ahead`.
     token_reads: HashMap<Staged, (Step, f64)>,
     /// Who places into the bank: where the host does (the one store), a
     /// prompt group's scratch and seeds are its host records'.
@@ -1558,51 +1558,6 @@ impl Directory {
         } else {
             self.host[group].claim((layer, expert), keep, taking, outranking(ranker, &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at, candidate))
         }
-    }
-
-    /// Claim a carryover prefetch landing of `layer`'s `expert` in its group's
-    /// host tier, leaving `keep` reserve records, admitted iff `net_benefit_uses > 0`
-    /// and (when the tier is full and evicting a non-banked resident)
-    /// online-calibrated expected turnover uses (`cand_uses * cal_factor`)
-    /// strictly exceed the victim's expected turnover uses plus unhidden path
-    /// and expected replacement miss cost (`victim_uses + path_cost_uses / footprint`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn claim_carryover(
-        &mut self,
-        layer: usize,
-        expert: usize,
-        keep: usize,
-        taking: Taking,
-        net_benefit_uses: f64,
-        cal_factor: f64,
-        path_cost_uses: f64,
-    ) -> Claim {
-        if !(net_benefit_uses.is_finite() && net_benefit_uses > 0.0) {
-            return Claim::Short;
-        }
-        let (group, tier) = (self.bank.group(layer), self.host_tier());
-        if !self.host[group].covers() && self.in_bank(layer, expert) {
-            return Claim::Short;
-        }
-        let reuse = Reuse::of(&self.ranking);
-        let ranker = reuse.ranker(group, tier, Reader::Move);
-        let at = self.host[group].progress().map(|p| (p.sequence, p.layer));
-        let candidate = store_rank(ranker, &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at)((layer, expert), None);
-        let cal = if cal_factor.is_finite() { cal_factor.clamp(0.0, 1.0) } else { 0.0 };
-        let path_cost = if path_cost_uses.is_finite() && path_cost_uses > 0.0 {
-            path_cost_uses / ranker.footprint(layer) as f64
-        } else {
-            0.0
-        };
-        let cand_uses = candidate.expected().uses() * cal;
-        let admit = (store_rank(ranker, &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at), move |kept: Kept, victim: Rank| {
-            if kept == Kept::Banked {
-                return true;
-            }
-            let victim_uses = victim.expected().uses();
-            cand_uses > victim_uses + path_cost
-        });
-        self.host[group].claim((layer, expert), keep, taking, admit)
     }
 
     /// Replace the active `Source::Token` predicted-use set (`p > 0.0`) for

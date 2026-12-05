@@ -3491,7 +3491,7 @@ impl Scratch {
                             }
                         }
                     }
-                    match self.await_landings(layer, &opened.cold, core, prefetch, ledger, shared)
+                    match self.await_landings(layer, &opened.cold, core, prefetch, ledger)
                         && self.claim_scratch(index, set_index, window, at.point.sequence, &mut opened, core, shared)
                     {
                         true => RequestStage::Rounds(self.fix_rounds(at, set_index, window, opened, core, shared)),
@@ -3613,7 +3613,7 @@ impl Scratch {
 
         let mut progressed = false;
         // 1. Settle prefetch & conveyor reads/landings and ensure lease is held.
-        let _ = self.await_landings(layer, &opened.cold, core, prefetch, ledger, shared);
+        let _ = self.await_landings(layer, &opened.cold, core, prefetch, ledger);
         progressed |= self.convey(core, shared);
         if !self.leased(core) {
             self.lease(core, shared);
@@ -4103,7 +4103,6 @@ impl Scratch {
         core: &mut Core,
         prefetch: &mut Prefetch,
         ledger: &mut crate::experts::interest::Ledger,
-        shared: &Shared,
     ) -> bool {
         let stack = core.stack(layer);
         let landing = |scratch: &Self, core: &Core| {
@@ -4121,7 +4120,7 @@ impl Scratch {
         for &staged in &awaited {
             prefetch.hasten(staged);
         }
-        let _ = prefetch.settle(&mut core.directory, ledger, shared);
+        let _ = prefetch.settle(&mut core.directory, ledger);
         self.settle_landings(core);
         landing(self, core).is_empty()
     }
@@ -4425,7 +4424,7 @@ impl Scratch {
             let chunk = rounds.cold.chunks(round_records).nth(round as usize).unwrap_or_default().to_vec();
             // Reads into staging that ended free their records, as the
             // rounds the device has converted free theirs (`convey`).
-            let _ = prefetch.settle(&mut core.directory, ledger, shared);
+            let _ = prefetch.settle(&mut core.directory, ledger);
             self.convey(core, shared);
             let tier = self.tiers.iter().find(|tier| (tier.group, tier.layer) == (group, layer)).expect("a served request's tier");
             if let Some(reason) = chunk.iter().find_map(|&expert| tier.sets[set_index].experts[expert].failure()) {

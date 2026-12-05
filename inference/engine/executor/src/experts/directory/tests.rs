@@ -1807,50 +1807,6 @@ fn seed_skips_lent_and_stage_ring_and_keeps_seeded_from_at_lent() {
 }
 
 #[test]
-fn claim_carryover_prices_eviction_on_full_two_tier_bank() {
-    use crate::experts::host_records::{Claim, Taking};
-
-    // 2-tier unified bank (`Placement::Bank`): 4 total records (2 kept + 2 reserve).
-    let experts = 8usize;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
-    let steps = steps();
-    let host = HostTier {
-        records: vec![4],
-        lent: vec![0],
-        reserve: 2,
-        placement: Placement::Bank {
-            landing_maps: vec![LandingMap::Bank {
-                map: std::sync::Arc::new(StampedMap::new(cpu_words(&[experts as u64, map_words], 0))),
-                steps: std::sync::Arc::new(steps),
-            }],
-        },
-    };
-    let mut directory = Directory::new(&[0], &[0], &[experts], host);
-    // Land experts 0 and 1 so the 2 non-reserve slots are full of resident experts.
-    for expert in 0..2 {
-        let Claim::Taken(grant) = directory.claim_landing(0, expert, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
-            panic!("expected free slot for resident expert {expert}");
-        };
-        directory.landed(0, HostRecord(grant.record()), expert, Some(1));
-    }
-
-    // 1. Non-positive net_benefit is ALWAYS rejected (even if reserve slots exist).
-    assert!(matches!(directory.claim_carryover(0, 2, 1, Taking::Ahead, 0.0, 1.0, 0.0), Claim::Short));
-    assert!(matches!(directory.claim_carryover(0, 2, 1, Taking::Ahead, -0.25, 1.0, 0.0), Claim::Short));
-
-    // 2. On a full bank (`keep = 2`, zero free slots), tied candidates
-    // (`cand_uses == victim_uses`) are rejected to prevent tie-churn.
-    assert!(
-        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, 0.5, 1.0, 0.0), Claim::Short),
-        "carryover must reject tied eviction on full 2-tier bank"
-    );
-
-    // 3. When a free slot is available (`keep = 1`), positive net_benefit admits without evicting.
-    let claim = directory.claim_carryover(0, 2, 1, Taking::Ahead, 0.5, 1.0, 0.0);
-    assert!(matches!(claim, Claim::Taken(_)), "profitable carryover must admit into free slot");
-}
-
-#[test]
 fn alone_excludes_lent_slot_dual_resident_experts() {
     use crate::experts::host_records::{Claim, Taking};
 
@@ -2189,11 +2145,11 @@ fn replenish_demand_free_writes_back_victims_without_leaking_host_records() {
     assert_eq!(directory.host(0).ready(), 2, "zero leaked Host::WritingBack records");
 }
 
-/// On a non-covering `Placer::Tier` host tier, `claim_ahead` and
-/// `claim_carryover` must skip experts already held in non-lent VRAM so
-/// speculative NVMe prefetches never duplicate VRAM experts in `HostTier`.
+/// On a non-covering `Placer::Tier` host tier, `claim_ahead` must skip
+/// experts already held in non-lent VRAM so speculative NVMe prefetches
+/// never duplicate VRAM experts in `HostTier`.
 #[test]
-fn claim_ahead_and_carryover_skip_non_lent_vram_experts_on_non_covering_tier() {
+fn claim_ahead_skips_non_lent_vram_experts_on_non_covering_tier() {
     use crate::experts::host_records::{Claim, Taking};
 
     let steps = steps();
@@ -2220,7 +2176,6 @@ fn claim_ahead_and_carryover_skip_non_lent_vram_experts_on_non_covering_tier() {
     assert!(directory.held(0, 0).is_some() && !directory.in_tier(0, 0));
 
     assert!(matches!(directory.claim_ahead(0, 0, 0, Taking::Ahead, 4, 1.0, 0.0), Claim::Short));
-    assert!(matches!(directory.claim_carryover(0, 0, 0, Taking::Ahead, 1.0, 1.0, 0.0), Claim::Short));
     // Cold expert 1 (not in VRAM) is still admitted normally.
     assert!(matches!(directory.claim_ahead(0, 1, 0, Taking::Ahead, 4, 1.0, 0.0), Claim::Taken(_)));
 }
@@ -3926,13 +3881,13 @@ fn shared_physical_stack_promotion_and_recycle_respect_last_visit() {
     );
 }
 
-/// `store_rank`, `claim_ahead`, and `claim_carryover` must compare candidates
-/// and victims in identical footprint-normalized units (charging bytes once),
-/// even when record footprints are large byte counts (e.g., 1 MiB / 2 MiB).
+/// `store_rank` and `claim_ahead` must compare candidates and victims in
+/// identical footprint-normalized units (charging bytes once), even when
+/// record footprints are large byte counts (e.g., 1 MiB / 2 MiB).
 #[test]
-fn claim_ahead_and_carryover_compare_footprint_normalized_units() {
+fn claim_ahead_compares_footprint_normalized_units() {
     // 2 host records with reserve = 1: 1 Kept victim + 1 Ready reserve record
-    // so `Taking::Ahead` evaluates victim admission (`outranking` / `claim_carryover`).
+    // so `Taking::Ahead` evaluates victim admission (`outranking`).
     let host = HostTier::replay(vec![2]).reserving(1);
     let footprints = [1_000_000u64, 2_000_000u64];
     let mut directory = Directory::new_with_stacks(&[1], &[0, 0], &[8, 8], &[0, 1], &footprints, host);
@@ -3957,106 +3912,6 @@ fn claim_ahead_and_carryover_compare_footprint_normalized_units() {
         panic!("hot 1 MB candidate must displace cold 2 MB victim in claim_ahead");
     };
     directory.unlanded(0, HostRecord(g2.record()));
-
-    // Now replace the kept slot with hot (stack 0, expert 0, 1 MB): a never-read 2 MB
-    // carryover candidate with tiny net_benefit = 0.01 MUST NOT displace it
-    // (`keep = 1 == ready`, forcing victim admission; previously broken because
-    // raw net_benefit wasn't divided by footprint).
-    let mut directory2 = Directory::new_with_stacks(&[1], &[0, 0], &[8, 8], &[0, 1], &footprints, HostTier::replay(vec![2]).reserving(1));
-    for step in 1..=20 {
-        log(&directory2, step, 0, &[0]);
-        log(&directory2, step, 1, &[0]);
-        directory2.time().lock().moved(0, Tier::COMPUTE);
-        directory2.time().lock().moved(0, Tier::HOST);
-    }
-    let Claim::Taken(g3) = directory2.claim_landing(0, 0, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
-        panic!("initial claim expected");
-    };
-    directory2.landed(0, HostRecord(g3.record()), 0, Some(20));
-    assert!(
-        matches!(directory2.claim_carryover(1, 6, 1, Taking::Ahead, 0.01, 1.0, 0.0), Claim::Short),
-        "cold 2 MB carryover with tiny net_benefit must not displace hot 1 MB resident"
-    );
-}
-
-#[test]
-fn claim_carryover_never_evicts_hotter_resident_for_colder_candidate() {
-    use crate::experts::host_records::{Claim, Taking};
-
-    let experts = 8usize;
-    let map_words = magnitude_kernels::constants::MAP_WORDS;
-    let steps = std::sync::Arc::new(steps());
-    let host = HostTier {
-        records: vec![4],
-        lent: vec![0],
-        reserve: 2,
-        placement: Placement::Bank {
-            landing_maps: vec![LandingMap::Bank {
-                map: std::sync::Arc::new(StampedMap::new(cpu_words(&[experts as u64, map_words], 0))),
-                steps: std::sync::Arc::clone(&steps),
-            }],
-        },
-    };
-    let mut directory = Directory::new(&[0], &[0], &[experts], host);
-    // Land experts 0 and 1 into the 2 non-reserve slots.
-    for expert in 0..2 {
-        let Claim::Taken(grant) = directory.claim_landing(0, expert, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
-            panic!("expected free slot for resident expert {expert}");
-        };
-        directory.landed(0, HostRecord(grant.record()), expert, Some(1));
-    }
-    // Feed decode history making residents 0 and 1 strictly hotter than cold candidate 2.
-    for _ in 0..8 {
-        let s = steps.begin_group(1, None);
-        log(&directory, s, 0, &[0, 1]);
-    }
-    assert!(directory.settle_changes());
-
-    // Cold candidate 2 has lower expected uses than hotter residents 0 & 1:
-    // with `keep = 2` (matching the 2 reserve slots so zero free slots remain),
-    // carryover must never evict a strictly hotter resident regardless of
-    // how large `net_benefit` is (no `!strict_rank` inflation).
-    assert!(
-        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, 0.15, 1.0, 0.0), Claim::Short),
-        "carryover must never evict a strictly hotter resident"
-    );
-    let tier = directory.host_tier();
-    let victim_uses = directory
-        .reuse_now()
-        .expected(0, 0, tier, crate::experts::horizon::Reader::Move, None)
-        .uses();
-    let stall_benefit = victim_uses + 0.5;
-    assert!(
-        matches!(directory.claim_carryover(0, 2, 2, Taking::Ahead, stall_benefit, 1.0, 0.0), Claim::Short),
-        "large net_benefit must not inflate a colder speculative candidate past a hotter resident"
-    );
-
-    // Even when candidate 3 becomes slightly hotter than resident 0, charging
-    // expected replacement cost `path_cost = 1.0 - p_eff` must block marginal
-    // eviction while allowing it once candidate 3 clears `victim_uses + path_cost`.
-    for _ in 0..9 {
-        let s = steps.begin_group(1, None);
-        log(&directory, s, 0, &[3]);
-    }
-    assert!(directory.settle_changes());
-    let cand3_uses = directory
-        .reuse_now()
-        .expected(0, 3, tier, crate::experts::horizon::Reader::Move, None)
-        .uses();
-    let res0_uses = directory
-        .reuse_now()
-        .expected(0, 0, tier, crate::experts::horizon::Reader::Move, None)
-        .uses();
-    assert!(cand3_uses > res0_uses, "candidate 3 should be strictly hotter than resident 0");
-    let blocking_path_cost = (cand3_uses - res0_uses) + 0.05;
-    assert!(
-        matches!(directory.claim_carryover(0, 3, 2, Taking::Ahead, 0.5, 1.0, blocking_path_cost), Claim::Short),
-        "replacement path_cost must block marginal carryover eviction"
-    );
-    assert!(
-        matches!(directory.claim_carryover(0, 3, 2, Taking::Ahead, 0.5, 1.0, 0.0), Claim::Taken(_)),
-        "strictly hotter candidate clearing path_cost must be admitted"
-    );
 }
 
 #[test]
@@ -4120,13 +3975,13 @@ fn claim_ahead_charges_replacement_path_cost_and_preserves_token_protection() {
 }
 
 /// Real `Directory` claim test proving nonnegative move cost prevents `A -> B -> A`
-/// thrashing under unchanged predictions for both `claim_carryover` and `claim_ahead`:
+/// thrashing under unchanged predictions for `claim_ahead`:
 /// - Equal-footprint, equal-rank absent `A` cannot displace resident `B` (even at
 ///   zero or small nonnegative uncontended move cost `0.02`).
 /// - Strictly hotter absent `C` can displace `B` at nonnegative uncontended move
 ///   cost `0.02`, and once `C` is resident, `B` cannot displace `C` back.
 #[test]
-fn equal_rank_candidates_cannot_form_eviction_cycle_in_claim_carryover_or_claim_ahead() {
+fn equal_rank_candidates_cannot_form_eviction_cycle_in_claim_ahead() {
     use crate::experts::host_records::{Claim, Taking};
     use crate::experts::horizon::{Advance, Tokens};
 
@@ -4176,16 +4031,8 @@ fn equal_rank_candidates_cannot_form_eviction_cycle_in_claim_carryover_or_claim_
         ((0, 3), next_step, 0.90),
     ]);
 
-    // Equal-rank A (expert 2) cannot displace resident B0/B1 in either
-    // `claim_carryover` or `claim_ahead` with nonnegative move cost (0.02 or 0.0).
-    assert!(
-        matches!(directory.claim_carryover(0, 2, 1, Taking::Ahead, 0.88, 1.0, 0.02), Claim::Short),
-        "equal-rank A must not displace B via claim_carryover (uncontended move cost 0.02)"
-    );
-    assert!(
-        matches!(directory.claim_carryover(0, 2, 1, Taking::Ahead, 0.88, 1.0, 0.0), Claim::Short),
-        "equal-rank A must not displace B via claim_carryover even at zero move cost"
-    );
+    // Equal-rank A (expert 2) cannot displace resident B0/B1 in
+    // `claim_ahead` with nonnegative move cost.
     assert!(
         matches!(directory.claim_ahead(0, 2, 1, Taking::Ahead, next_step, 0.90, 0.02), Claim::Short),
         "equal-rank A must not displace B via claim_ahead"
@@ -4195,7 +4042,7 @@ fn equal_rank_candidates_cannot_form_eviction_cycle_in_claim_carryover_or_claim_
     // B0/B1 at nonnegative move cost 0.02; refilling the reserve evicts the
     // coldest resident (`displaced`).
     directory.set_token_reads([]);
-    let Claim::Taken(c_grant) = directory.claim_carryover(0, 3, 1, Taking::Ahead, 0.88, 1.0, 0.02) else {
+    let Claim::Taken(c_grant) = directory.claim_ahead(0, 3, 1, Taking::Ahead, next_step, 0.90, 0.02) else {
         panic!("strictly hotter C must displace colder B at uncontended move cost 0.02");
     };
     directory.landed(0, HostRecord(c_grant.record()), 3, None);
@@ -4208,10 +4055,6 @@ fn equal_rank_candidates_cannot_form_eviction_cycle_in_claim_carryover_or_claim_
     // Under unchanged symmetric predictions, displaced B cannot displace hotter
     // C (or the remaining equal-rank B) back: strict Lyapunov ordering makes
     // A -> B -> A impossible.
-    assert!(
-        matches!(directory.claim_carryover(0, displaced, 1, Taking::Ahead, 0.88, 1.0, 0.02), Claim::Short),
-        "displaced B must not displace hotter C back (no A->B->A cycle)"
-    );
     directory.set_token_reads([((0, 0), next_step, 0.90), ((0, 1), next_step, 0.90), ((0, 3), next_step, 0.90)]);
     assert!(
         matches!(directory.claim_ahead(0, displaced, 1, Taking::Ahead, next_step, 0.90, 0.02), Claim::Short),

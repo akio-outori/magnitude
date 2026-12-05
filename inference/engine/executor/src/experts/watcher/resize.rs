@@ -478,7 +478,7 @@ impl Residency {
         } else {
             super::link::LinkMover::drain_directory(&mut self.core, &self.shared, self.prefetch.reached());
         }
-        let _ = self.prefetch.settle(&mut self.core.directory, &mut self.ledger, &self.shared);
+        let _ = self.prefetch.settle(&mut self.core.directory, &mut self.ledger);
         if self.shared.life.ended().is_some() {
             return None;
         }

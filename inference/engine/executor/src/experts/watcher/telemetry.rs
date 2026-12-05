@@ -1481,8 +1481,6 @@ struct RequestBaseline {
     link_staged_hits: u64,
     link_staged_bytes: u64,
     landed_hits: u64,
-    carryover_hits: u64,
-    carryover_wasted: u64,
     dma_calls: u64,
     dma_skipped_zero_miss: u64,
     dma_experts_landed: u64,
@@ -1509,8 +1507,6 @@ pub(super) struct EngagementSnapshot {
     pub(super) link_staged_hits: u64,
     pub(super) link_staged_bytes: u64,
     pub(super) landed_hits: u64,
-    pub(super) carryover_hits: u64,
-    pub(super) carryover_wasted: u64,
     pub(super) dma_calls: u64,
     pub(super) dma_skipped_zero_miss: u64,
     pub(super) dma_experts_landed: u64,
@@ -1533,8 +1529,6 @@ impl EngagementSnapshot {
             || self.link_staged_hits > 0
             || self.link_staged_bytes > 0
             || self.landed_hits > 0
-            || self.carryover_hits > 0
-            || self.carryover_wasted > 0
             || self.dma_calls > 0
             || self.dma_experts_landed > 0
             || self.dma_bytes_landed > 0
@@ -1550,7 +1544,7 @@ impl EngagementSnapshot {
         let active_drive_ms = self.active_drive_ns as f64 / 1_000_000.0;
         let dma_wait_ms = self.dma_host_wait_ns as f64 / 1_000_000.0;
         format!(
-            "drive_busy_fraction={:.3} burst_wall_ms={:.3} active_drive_ms={:.3} ssd_bytes_decode_burst={} ssd_bytes_request_total={} bytes_hidden={} bytes_exposed={} staged_hits={} link_staged_hits={} link_staged_bytes={} landed_hits={} carryover_hits={} carryover_wasted={} dma_calls={} dma_skipped_zero_miss={} dma_experts={} dma_bytes={} dma_overflow={} dma_wait_ms={:.3} growth_refusals={} cpu_site_jobs={} cpu_site_experts={} vram_slots={} host_slots={} total_experts={}",
+            "drive_busy_fraction={:.3} burst_wall_ms={:.3} active_drive_ms={:.3} ssd_bytes_decode_burst={} ssd_bytes_request_total={} bytes_hidden={} bytes_exposed={} staged_hits={} link_staged_hits={} link_staged_bytes={} landed_hits={} dma_calls={} dma_skipped_zero_miss={} dma_experts={} dma_bytes={} dma_overflow={} dma_wait_ms={:.3} growth_refusals={} cpu_site_jobs={} cpu_site_experts={} vram_slots={} host_slots={} total_experts={}",
             self.drive_busy_fraction,
             burst_wall_ms,
             active_drive_ms,
@@ -1562,8 +1556,6 @@ impl EngagementSnapshot {
             self.link_staged_hits,
             self.link_staged_bytes,
             self.landed_hits,
-            self.carryover_hits,
-            self.carryover_wasted,
             self.dma_calls,
             self.dma_skipped_zero_miss,
             self.dma_experts_landed,
@@ -1595,8 +1587,6 @@ pub(super) struct RequestEngagementDelta {
     pub(super) req_link_staged_hits: u64,
     pub(super) req_link_staged_bytes: u64,
     pub(super) req_landed_hits: u64,
-    pub(super) req_carryover_hits: u64,
-    pub(super) req_carryover_wasted: u64,
     pub(super) req_dma_calls: u64,
     pub(super) req_dma_skipped_zero_miss: u64,
     pub(super) req_dma_experts: u64,
@@ -1619,8 +1609,6 @@ impl RequestEngagementDelta {
             || self.req_link_staged_hits > 0
             || self.req_link_staged_bytes > 0
             || self.req_landed_hits > 0
-            || self.req_carryover_hits > 0
-            || self.req_carryover_wasted > 0
             || self.req_dma_calls > 0
             || self.req_dma_experts > 0
             || self.req_dma_bytes > 0
@@ -1636,7 +1624,7 @@ impl RequestEngagementDelta {
         let active_drive_ms = self.req_active_drive_ns as f64 / 1_000_000.0;
         let dma_wait_ms = self.req_dma_wait_ns as f64 / 1_000_000.0;
         format!(
-            "drive_busy_fraction={:.3} req_burst_wall_ms={:.3} req_active_drive_ms={:.3} req_ssd_bytes_decode_burst={} req_ssd_bytes_request_total={} req_bytes_hidden={} req_bytes_exposed={} req_staged_hits={} req_link_staged_hits={} req_link_staged_bytes={} req_landed_hits={} req_carryover_hits={} req_carryover_wasted={} req_dma_calls={} req_dma_skipped_zero_miss={} req_dma_experts={} req_dma_bytes={} req_dma_overflow={} req_dma_wait_ms={:.3} req_growth_refusals={} req_cpu_site_jobs={} req_cpu_site_experts={} vram_slots={} host_slots={} total_experts={} vram_held={}/{} vram_reserve={}",
+            "drive_busy_fraction={:.3} req_burst_wall_ms={:.3} req_active_drive_ms={:.3} req_ssd_bytes_decode_burst={} req_ssd_bytes_request_total={} req_bytes_hidden={} req_bytes_exposed={} req_staged_hits={} req_link_staged_hits={} req_link_staged_bytes={} req_landed_hits={} req_dma_calls={} req_dma_skipped_zero_miss={} req_dma_experts={} req_dma_bytes={} req_dma_overflow={} req_dma_wait_ms={:.3} req_growth_refusals={} req_cpu_site_jobs={} req_cpu_site_experts={} vram_slots={} host_slots={} total_experts={} vram_held={}/{} vram_reserve={}",
             self.drive_busy_fraction,
             burst_wall_ms,
             active_drive_ms,
@@ -1648,8 +1636,6 @@ impl RequestEngagementDelta {
             self.req_link_staged_hits,
             self.req_link_staged_bytes,
             self.req_landed_hits,
-            self.req_carryover_hits,
-            self.req_carryover_wasted,
             self.req_dma_calls,
             self.req_dma_skipped_zero_miss,
             self.req_dma_experts,
@@ -1697,8 +1683,6 @@ pub(super) struct DriveEngagement {
     link_staged_hits: AtomicU64,
     link_staged_bytes: AtomicU64,
     landed_hits: AtomicU64,
-    carryover_hits: AtomicU64,
-    carryover_wasted: AtomicU64,
     dma_calls: AtomicU64,
     dma_skipped_zero_miss: AtomicU64,
     dma_experts_landed: AtomicU64,
@@ -1732,8 +1716,6 @@ impl Default for DriveEngagement {
             link_staged_hits: AtomicU64::new(0),
             link_staged_bytes: AtomicU64::new(0),
             landed_hits: AtomicU64::new(0),
-            carryover_hits: AtomicU64::new(0),
-            carryover_wasted: AtomicU64::new(0),
             dma_calls: AtomicU64::new(0),
             dma_skipped_zero_miss: AtomicU64::new(0),
             dma_experts_landed: AtomicU64::new(0),
@@ -1883,12 +1865,9 @@ impl DriveEngagement {
     }
 
     /// Record an in-flight drive prefetch hit.
-    pub(super) fn record_staged_hit(&self, bytes: u64, carryover: bool) {
+    pub(super) fn record_staged_hit(&self, bytes: u64) {
         self.staged_hits.fetch_add(1, Ordering::Relaxed);
         self.bytes_hidden.fetch_add(bytes, Ordering::Relaxed);
-        if carryover {
-            self.carryover_hits.fetch_add(1, Ordering::Relaxed);
-        }
     }
 
     /// Record an on-time `LinkMover` RAM->VRAM `MAP_STAGE` hit (PCIe DMA only,
@@ -1899,18 +1878,9 @@ impl DriveEngagement {
     }
 
     /// Record a zero-park hit on a prefetched expert that landed before use.
-    pub(super) fn record_landed_hit(&self, bytes: u64, carryover: bool) {
+    pub(super) fn record_landed_hit(&self, bytes: u64) {
         self.landed_hits.fetch_add(1, Ordering::Relaxed);
         self.bytes_hidden.fetch_add(bytes, Ordering::Relaxed);
-        if carryover {
-            self.carryover_hits.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    /// Record a carryover prefetch that read from the drive and was evicted or
-    /// failed without being used.
-    pub(super) fn record_carryover_wasted(&self) {
-        self.carryover_wasted.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record one M7 decode DMA layer invocation (`land_decode_misses`).
@@ -2037,8 +2007,6 @@ impl DriveEngagement {
             link_staged_hits: self.link_staged_hits.load(Ordering::Relaxed),
             link_staged_bytes: self.link_staged_bytes.load(Ordering::Relaxed),
             landed_hits: self.landed_hits.load(Ordering::Relaxed),
-            carryover_hits: self.carryover_hits.load(Ordering::Relaxed),
-            carryover_wasted: self.carryover_wasted.load(Ordering::Relaxed),
             dma_calls: self.dma_calls.load(Ordering::Relaxed),
             dma_skipped_zero_miss: self.dma_skipped_zero_miss.load(Ordering::Relaxed),
             dma_experts_landed: self.dma_experts_landed.load(Ordering::Relaxed),
@@ -2119,8 +2087,6 @@ impl DriveEngagement {
             link_staged_hits: cur.link_staged_hits,
             link_staged_bytes: cur.link_staged_bytes,
             landed_hits: cur.landed_hits,
-            carryover_hits: cur.carryover_hits,
-            carryover_wasted: cur.carryover_wasted,
             dma_calls: cur.dma_calls,
             dma_skipped_zero_miss: cur.dma_skipped_zero_miss,
             dma_experts_landed: cur.dma_experts_landed,
@@ -2163,8 +2129,6 @@ impl DriveEngagement {
             req_link_staged_hits: cur.link_staged_hits.saturating_sub(prev.link_staged_hits),
             req_link_staged_bytes: cur.link_staged_bytes.saturating_sub(prev.link_staged_bytes),
             req_landed_hits: cur.landed_hits.saturating_sub(prev.landed_hits),
-            req_carryover_hits: cur.carryover_hits.saturating_sub(prev.carryover_hits),
-            req_carryover_wasted: cur.carryover_wasted.saturating_sub(prev.carryover_wasted),
             req_dma_calls: cur.dma_calls.saturating_sub(prev.dma_calls),
             req_dma_skipped_zero_miss: cur.dma_skipped_zero_miss.saturating_sub(prev.dma_skipped_zero_miss),
             req_dma_experts: cur.dma_experts_landed.saturating_sub(prev.dma_experts_landed),
@@ -4702,10 +4666,9 @@ mod served_tests {
         // Idle gap between requests must NOT dilute drive_busy_fraction.
         std::thread::sleep(std::time::Duration::from_millis(10));
         engagement.record_exposed(1_410_000);
-        engagement.record_staged_hit(1_410_000, true);
-        engagement.record_landed_hit(1_410_000, true);
-        engagement.record_landed_hit(1_410_000, false);
-        engagement.record_carryover_wasted();
+        engagement.record_staged_hit(1_410_000);
+        engagement.record_landed_hit(1_410_000);
+        engagement.record_landed_hit(1_410_000);
 
         let snap = engagement.snapshot();
         assert!(snap.drive_busy_fraction > 0.70 && snap.drive_busy_fraction <= 1.0, "idle gap must not dilute busy fraction: {snap:?}");
@@ -4713,16 +4676,12 @@ mod served_tests {
         assert_eq!(snap.bytes_hidden, 3 * 1_410_000);
         assert_eq!(snap.staged_hits, 1);
         assert_eq!(snap.landed_hits, 2);
-        assert_eq!(snap.carryover_hits, 2);
-        assert_eq!(snap.carryover_wasted, 1);
         let line = engagement.summary_line().expect("active summary line");
         assert!(line.contains("drive_busy_fraction="));
         assert!(line.contains("bytes_hidden=4230000"));
         assert!(line.contains("bytes_exposed=1410000"));
         assert!(line.contains("staged_hits=1"));
         assert!(line.contains("landed_hits=2"));
-        assert!(line.contains("carryover_hits=2"));
-        assert!(line.contains("carryover_wasted=1"));
     }
 
     #[test]
@@ -4740,9 +4699,8 @@ mod served_tests {
 
         // Request 1: drive prefetch + M7 DMA + growth refusal + CPU site jobs
         engagement.record_exposed(2_000_000);
-        engagement.record_staged_hit(1_000_000, false);
-        engagement.record_landed_hit(1_000_000, true);
-        engagement.record_carryover_wasted();
+        engagement.record_staged_hit(1_000_000);
+        engagement.record_landed_hit(1_000_000);
         engagement.record_dma_call(false, 6, 8_400_000, 2);
         engagement.record_dma_call(true, 0, 0, 0);
         engagement.record_dma_host_wait(std::time::Duration::from_micros(1_250));
@@ -4755,8 +4713,6 @@ mod served_tests {
         assert!(line1.contains("req_bytes_exposed=2000000"), "{line1}");
         assert!(line1.contains("req_staged_hits=1"), "{line1}");
         assert!(line1.contains("req_landed_hits=1"), "{line1}");
-        assert!(line1.contains("req_carryover_hits=1"), "{line1}");
-        assert!(line1.contains("req_carryover_wasted=1"), "{line1}");
         assert!(line1.contains("req_dma_calls=2"), "{line1}");
         assert!(line1.contains("req_dma_skipped_zero_miss=1"), "{line1}");
         assert!(line1.contains("req_dma_experts=6"), "{line1}");

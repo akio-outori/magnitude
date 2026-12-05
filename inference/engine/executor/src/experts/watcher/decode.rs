@@ -503,7 +503,7 @@ impl Decode {
     /// miss claimed, answered, landed or dropped.
     pub(super) fn resume(&mut self, serving: Serving<'_>) -> bool {
         let Serving { core, prefetch, ledger, shared } = serving;
-        let mut progressed = !(self.waiting.is_empty() && self.unclaimed.is_empty()) && prefetch.settle(&mut core.directory, ledger, shared).0;
+        let mut progressed = !(self.waiting.is_empty() && self.unclaimed.is_empty()) && prefetch.settle(&mut core.directory, ledger).0;
         let ended = |core: &Core, at: At| request_ended(core, shared, at.point.layer, at.point.sequence);
         for mut unclaimed in std::mem::take(&mut self.unclaimed) {
             let (at, layer) = (unclaimed.at, unclaimed.at.point.layer);
@@ -696,24 +696,19 @@ impl Decode {
                     Located::Kept(tier) | Located::Graced(tier) => {
                         core.directory.answer(stack, HostRecord(tier), point);
                         if let Some(lp) = prefetch.take_landed_prefetch(staged) {
-                            shared.telemetry.engagement().record_landed_hit(lp.bytes, lp.carryover);
+                            shared.telemetry.engagement().record_landed_hit(lp.bytes);
                         }
                         (Plan::Unread(Unread::Kept(tier)), None)
                     }
                     // A landing of it is in flight, whoever's (a read ahead's,
-                    // carryover's, the cover's, another request's): it waits
+                    // the cover's, another request's): it waits
                     // for it, hastened to demand ([`Prefetch::want`], below).
                     Located::Landing => match prefetch.reading(staged) {
                         Some(Reading::Predicted(issued)) => {
                             taken_from(issued);
                             prefetch.mark_inbound_hit(staged);
-                            shared.telemetry.engagement().record_staged_hit(record_bytes, false);
+                            shared.telemetry.engagement().record_staged_hit(record_bytes);
                             (Plan::Unread(Unread::Reading), Some(Anticipation::Reading))
-                        }
-                        Some(Reading::Carryover) => {
-                            prefetch.mark_inbound_hit(staged);
-                            shared.telemetry.engagement().record_staged_hit(record_bytes, true);
-                            (Plan::Unread(Unread::Reading), Some(Anticipation::Demand))
                         }
                         Some(Reading::Unpredicted) | None => {
                             shared.telemetry.engagement().record_exposed(record_bytes);

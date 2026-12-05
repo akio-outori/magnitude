@@ -1188,14 +1188,14 @@ impl Watcher {
         let stack_visits = core.stack_visits.clone();
         let ranks = core.extents.selected;
         let (_, stands) = crate::experts::reuse::Reuse::of(&ranking).rates();
-        let ledger = crate::experts::interest::Ledger::new(visit_groups, ranks, time.clone(), stands);
+        let ledger = crate::experts::interest::Ledger::new(visit_groups, ranks, time, stands);
         let mut residency = Residency {
             homes,
             shared: shared.clone(),
             core,
             ledger,
             inbox,
-            prefetch: Prefetch::new(staging, count, time, stack_visits),
+            prefetch: Prefetch::new(staging, count, stack_visits),
             scratch: Scratch::new(
                 count,
                 flags,
