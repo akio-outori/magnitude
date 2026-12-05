@@ -18,8 +18,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use magnitude_service_contracts::models::{
-    ModelFileRole, ModelId, ModelPackage, ModelPackageSource, RecommendableModel,
-    RecommendableModelCatalog, ServableModelBundle,
+    ModelFileRole, ModelId, ModelPackage, ModelPackageSource, ServableModelBundle,
 };
 use magnitude_service_contracts::{
     HuggingFaceBaseRelation, HuggingFaceModelBase, HuggingFaceRepositoryRequest, InventoryError,
@@ -27,6 +26,7 @@ use magnitude_service_contracts::{
 use serde::Deserialize;
 
 use crate::cache::ModelIndexKind;
+use crate::catalog::{RecommendableModel, RecommendableModelCatalog, explore_model_id};
 use crate::inventory::ManagedModelStore;
 
 const LINEAGE_TTL: Duration = Duration::from_secs(60 * 60);
@@ -156,14 +156,14 @@ impl CatalogLineage {
             .map(catalog_match)
     }
 
-    /// The catalog variant `model_id` names.
+    /// The curated Explore variant `model_id` names.
     #[must_use]
     pub fn variant(&self, model_id: &ModelId) -> Option<CatalogLineageMatch> {
         self.catalog
             .models
             .iter()
+            .find(|model| explore_model_id(model) == *model_id)
             .map(catalog_match)
-            .find(|candidate| &candidate.model_id == model_id)
     }
 
     /// Every catalog model whose target repository or upstream intersects `lineage` (lowercased
@@ -346,7 +346,7 @@ fn upstream(first_hop: Vec<String>, second_hop: Vec<Vec<String>>) -> BTreeSet<St
 
 fn catalog_match(model: &RecommendableModel) -> CatalogLineageMatch {
     CatalogLineageMatch {
-        model_id: ModelId::catalog(&model.model_id, &model.variant_id),
+        model_id: explore_model_id(model),
         model: model.clone(),
     }
 }

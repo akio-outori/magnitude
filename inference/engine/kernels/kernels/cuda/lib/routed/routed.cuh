@@ -7,10 +7,12 @@
 // `PACKETS_RECORD`), wherever that record lies.
 
 #include <seismic/slab.cuh>
+#include "../core/arrive.cuh"
 #include "decode.cuh"
 
 namespace routed {
 
+using element::u16;
 using element::u32;
 using element::u64;
 using element::u8;
@@ -42,6 +44,12 @@ template <class Rows> struct GroupedRows {
     u64 order_stride_1;
     u32 tile_rows;
     __device__ __forceinline__ u64 at(u64 m) const {
+        if ((tile_rows & (tile_rows - 1u)) == 0u) {
+            const u32 shift = (u32)__ffs((int)tile_rows) - 1u;
+            const u64 block = m >> shift;
+            const u64 lane = m & (u64)(tile_rows - 1u);
+            return (u64)order[block * order_stride_0 + lane * order_stride_1];
+        }
         const u64 block = m / tile_rows;
         const u64 lane = m % tile_rows;
         return (u64)order[block * order_stride_0 + lane * order_stride_1];
@@ -65,15 +73,21 @@ template <class E> struct BlockStore {
     u64 block_stride;
     u64 row_stride;
     u32 tile_rows;
+    using TargetElement = E;
+    __device__ __forceinline__ bool is_aligned16() const {
+        return ((reinterpret_cast<u64>(out.stored(0)) | (block_stride * E::bytes) | (row_stride * E::bytes)) & 15u) == 0u;
+    }
+    __device__ __forceinline__ element::Out<E> row_out(u32 m) const {
+        const u32 block = m / tile_rows;
+        const u32 lane = m % tile_rows;
+        return out.offset((u64)block * block_stride + (u64)lane * row_stride);
+    }
+    __device__ static __forceinline__ float eval(float value, float) { return value; }
     __device__ __forceinline__ void operator()(u32 m, u64 n, float value, float) const {
-        const u64 block = m / tile_rows;
-        const u64 lane = m % tile_rows;
-        out.put(block * block_stride + lane * row_stride + n, value);
+        row_out(m).put(n, value);
     }
     __device__ __forceinline__ void pair(u32 m, u64 n, float first, float second, float, float) const {
-        const u64 block = m / tile_rows;
-        const u64 lane = m % tile_rows;
-        out.put2(block * block_stride + lane * row_stride + n, first, second);
+        row_out(m).put2(n, first, second);
     }
 };
 
@@ -203,8 +217,8 @@ template <class Epi> struct ChoiceRows {
 // Activation rows read in place at element offsets: GEMV row r reads
 // x[offsets[r] ..].
 struct GatheredRows {
-    const u8 *x;
-    const u64 *offsets;
+    const u8 *__restrict__ x;
+    const u64 *__restrict__ offsets;
     static constexpr bool STAGED = false;
     static constexpr int FACTORS = 0;
     __device__ __forceinline__ void prepare_row(float *, u32, float *) const {}
@@ -225,23 +239,140 @@ struct GatheredRows {
 // The grouped expert GEMMs (`routed_experts`, `routed_experts_up`): block
 // tiles of BM rows (32, 64, or 128, derived from problem shape/occupancy via
 // `SEISMIC_TUNE_BM`) x 128 columns, one warp row: 3 stages (ROTATE=1) at
-// BM=32/64 for pipeline hiding on narrow/short-K experts, and 2 stages
+// BM=32 for pipeline hiding on narrow/short-K experts, 2 stages (ROTATE=1) at
+// BM=64 so paired 4-bit weights fit <= 48 KB SMEM for 2 CTAs/SM, and 2 stages
 // (ROTATE=2, matching dense `LargeGemm<2>`) at BM=128 for wide experts.
 // Consecutive full T-row blocks of the same expert are coalesced into one
 // super-block of up to BM rows in `expert_grids`, while empty m16 tiles
 // in partial super-blocks are skipped by `live_tiles` inside `gemm_segment`
 // / `gemm_segment_s8`.
-template <u32 BM>
+template <u32 BM, int ROTATE = (BM == 128 ? 2 : 1)>
 using RoutedShapeOf =
-    projection::GemmShape<BM, 1, 8, (BM == 128 ? 2 : 3), false, (BM == 128 ? 2 : 1)>;
+    projection::GemmShape<BM, 1, 8, (BM >= 64 ? 2 : 3), false, ROTATE>;
+
+template <u32 BM, bool S8, class Operands, class WA, class WB = projection::NoWeight>
+__host__ __device__ constexpr bool routed_w4a16_fits_2cta() {
+    if constexpr (projection::FP4_MMA && !S8 && !Operands::FP4 && !Operands::MXFP8 &&
+                  !projection::is_scaled_gemm<WA>() && !WA::DENSE &&
+                  (element::Same<WB, projection::NoWeight>::value ||
+                   (!projection::is_scaled_gemm<WB>() && !WB::DENSE))) {
+        return RoutedShapeOf<BM>::template LAYOUT_BYTES<WA, WB, S8, Operands::FP4, Operands::MXFP8> <= 49152;
+    } else
+        return false;
+}
+
+// Minimum resident blocks/SM for grouped expert GEMM launches: 2 CTAs/SM for
+// FP4/MXFP8 and for unscaled W4A16/W8A16 weights whose shared layout fits two
+// CTAs within 100 KiB SMEM (`<= 48 KiB`), capping registers at <= 128/thread.
+template <unsigned BM, unsigned MAX_BM, bool S8, class Operands, class WA, class WB = projection::NoWeight>
+__host__ __device__ constexpr int routed_min_blocks() {
+    if constexpr (S8 || BM > MAX_BM)
+        return 1;
+    else if constexpr (Operands::FP4 || Operands::MXFP8 || routed_w4a16_fits_2cta<BM, S8, Operands, WA, WB>())
+        return 2;
+    else
+        return 1;
+}
+
+template <u32 BM, bool S8, class Operands, class WA, class WB>
+__host__ __device__ constexpr int routed_rotate() {
+    return (BM == 128 && routed_w4a16_fits_2cta<BM, S8, Operands, WA, WB>()) ? 1 : (BM == 128 ? 2 : 1);
+}
 
 // One block of a grouped expert GEMM over `source` (A rows, or s8 rows where
 // S8), on either path of `projection::gemm_rows`.
-template <u32 BM, bool S8, class Operands, class Rows, class WA, class WB, class Epi>
+template <u32 BM, bool S8, class Operands, class Rows, class WA, class WB, class Epi,
+          class RowMaxT = projection::NoRowAmax>
 __device__ __forceinline__ void routed_gemm(u8 *shared, const Rows &source, u32 M,
                                             u64 K, u64 nblock, u64 rows,
-                                            const WA &wa, const WB &wb, const Epi &epi) {
-    projection::gemm_rows<RoutedShapeOf<BM>, S8, Operands>(shared, source, M, K, nblock, rows, wa, wb, epi);
+                                            const WA &wa, const WB &wb, const Epi &epi,
+                                            const RowMaxT &row_max = RowMaxT{}) {
+    projection::gemm_rows<RoutedShapeOf<BM, routed_rotate<BM, S8, Operands, WA, WB>()>, S8, Operands>(
+        shared, source, M, K, nblock, rows, wa, wb, epi, 0, 1, row_max);
+}
+
+// Wait-free last-arriver NVFP4 in-place quantization over the `m_rows` live
+// rows of an expand tile (`global_row_base .. global_row_base + m_rows`),
+// using exact per-row unsigned-max bits accumulated in `row_amax` across all
+// `gridDim.x` N-CTAs and reusing `dynamic_shared` for coalesced 16-byte stores.
+template <class DownOperands, int DOWN_RECIPE, class Act, u64 F, u32 BM>
+__device__ __noinline__ void finish_expand_nvfp4_quantize(u8 *dynamic_shared, u8 *product_base, u32 *row_amax,
+                                                          u32 *arrivals, u64 global_row_base, u32 m_rows) {
+    __shared__ unsigned last_flag;
+    if (gridDim.x > 1u) {
+        const u64 arrival_idx = (u64)blockIdx.z * gridDim.y + blockIdx.y;
+        if (!arrive::last(arrivals + arrival_idx, gridDim.x, &last_flag))
+            return;
+    } else {
+        __syncthreads();
+    }
+    if (m_rows == 0u)
+        return;
+    constexpr u64 nblocks = F / 16ull;
+    constexpr u64 codes_bytes = F / 2ull;
+    constexpr u64 scales_bytes = F / 16ull;
+    constexpr u64 warp_buf_bytes = (codes_bytes + scales_bytes + 15ull) & ~15ull;
+    if constexpr (8ull * warp_buf_bytes <= 28672ull) {
+        const u32 warp = threadIdx.x >> 5u;
+        const u32 lane = threadIdx.x & 31u;
+        constexpr u64 passes = (nblocks + 7ull) / 8ull;
+        u8 *warp_smem = dynamic_shared + (u64)warp * warp_buf_bytes;
+        u16 *s_codes = reinterpret_cast<u16 *>(warp_smem);
+        u8 *s_scales = warp_smem + codes_bytes;
+        for (u32 r = warp; r < m_rows; r += 8u) {
+            const u64 global_row = global_row_base + r;
+            u8 *row_ptr = product_base + global_row * F * 2ull;
+            u32 amax_u = 0u;
+            if (lane == 0u) {
+                amax_u = row_amax[global_row];
+                row_amax[global_row] = 0u;
+            }
+            amax_u = __shfl_sync(0xffffffffu, amax_u, 0);
+            const float g = packets::nvfp4::global_scale<DOWN_RECIPE == 2>(__uint_as_float(amax_u));
+            for (u64 p = 0ull; p < passes; ++p) {
+                const u64 k = p * 128ull + (u64)lane * 4ull;
+                float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (k < F)
+                    element::span<Act, 4, true>(row_ptr, k, v);
+                u8 sf;
+                u16 packed4;
+                projection::nvfp4_stage::quad_quantize_16_packed<DOWN_RECIPE == 2>(v, g, sf, packed4);
+                if (k < F) {
+                    s_codes[k >> 2] = packed4;
+                    if ((lane & 3u) == 0u)
+                        s_scales[k >> 4] = sf;
+                }
+            }
+            __syncwarp();
+            const u64 vec16 = codes_bytes >> 4;
+            uint4 *dst4 = reinterpret_cast<uint4 *>(row_ptr);
+            const uint4 *src4 = reinterpret_cast<const uint4 *>(s_codes);
+            for (u64 i = lane; i < vec16; i += 32ull)
+                dst4[i] = src4[i];
+            const u64 total_u32 = codes_bytes >> 2;
+            for (u64 i = (vec16 << 2) + lane; i < total_u32; i += 32ull)
+                reinterpret_cast<u32 *>(row_ptr)[i] = reinterpret_cast<const u32 *>(s_codes)[i];
+            u8 *scales_dst = row_ptr + projection::PackedRows::scales(F);
+            const u64 scale_u32 = scales_bytes >> 2;
+            for (u64 i = lane; i < scale_u32; i += 32ull)
+                reinterpret_cast<u32 *>(scales_dst)[i] = reinterpret_cast<const u32 *>(s_scales)[i];
+            for (u64 i = (scale_u32 << 2) + lane; i < scales_bytes; i += 32ull)
+                scales_dst[i] = s_scales[i];
+            if (lane == 0u)
+                *reinterpret_cast<float *>(row_ptr + projection::PackedRows::global(F)) = g;
+            __syncwarp();
+        }
+    } else {
+        for (u32 r = 0u; r < m_rows; ++r) {
+            const u64 global_row = global_row_base + r;
+            if (threadIdx.x == 0u)
+                row_amax[global_row] = 0u;
+            __syncthreads();
+            projection::form_operands_in_place<DownOperands, DOWN_RECIPE, Act, F, 256>(product_base,
+                                                                                      (u32)global_row);
+            __syncthreads();
+        }
+    }
 }
 
 
@@ -275,84 +406,186 @@ __device__ __forceinline__ void write_grid(u8 *grid, u64 x, u64 y, u64 z) {
 }
 
 // The grids of an expert pass over rows[0] grouped rows and used[0] blocks
-// of `tile_rows` rows (`routed_experts`): a stage block per row, a quantize
-// block per 8 rows (INT8, 1 warp/row) or per row (NVFP4 in-place), and the
-// expand's and down's column blocks by the coalesced super-blocks (`tiles_out`:
-// uint2(first_block, live_rows)). Executed by a 256-thread block so all
-// `block_rows` binary searches run in parallel across 256-block chunks.
-template <u32 TILE_M, u32 INT8>
+// of `tile_rows` rows (`routed_experts`, `routed_experts_up`): a stage block
+// per row, a quantize block per 8 rows (Q_WARP) or per row, and the expand's
+// and down's column blocks by their coalesced super-blocks (`tiles_out`:
+// `[0..chunk_cap)` for expand, and when `DOWN_BM != EXPAND_BM`,
+// `[chunk_cap..2*chunk_cap)` for down coalesced up to `DOWN_BM`; when
+// `DOWN_BM == EXPAND_BM`, down reuses the single `[0..chunk_cap)` list).
+// Dual-packed lists avoid empty `blockIdx.y` subtiles when `DOWN_BM > EXPAND_BM`,
+// keeping persistent CTA load balanced on skewed/short routes. Executed by a
+// 256-thread block so all `block_rows` binary searches run in parallel across
+// 256-block chunks.
+struct TileCoalescer {
+    u64 groups;
+    bool has_open;
+    int open_expert;
+    u64 open_b0;
+    u32 open_live;
+    u32 open_last;
+    __device__ __forceinline__ void push(u64 b, int expert, u32 live, u32 tile_rows, u32 limit, uint2 *buf,
+                                         u32 &buf_n) {
+        if (has_open && open_last == tile_rows && expert == open_expert && open_live + tile_rows <= limit) {
+            open_live += live;
+            open_last = live;
+        } else {
+            if (has_open && open_live > 0u) {
+                buf[buf_n++] = make_uint2((u32)open_b0, open_live);
+                ++groups;
+            }
+            has_open = true;
+            open_expert = expert;
+            open_b0 = b;
+            open_live = live;
+            open_last = live;
+        }
+    }
+    __device__ __forceinline__ u64 finish(uint2 *out) {
+        if (has_open && open_live > 0u)
+            out[groups++] = make_uint2((u32)open_b0, open_live);
+        return groups;
+    }
+};
+
+// Coalesced warp-wide search for the first `-1` padding entry in one block's
+// `order` row: single-instruction `int4` read when `rows == 128` and unit
+// 16B-aligned, warp ballot scan when unit-strided, scalar binary search fallback.
+__device__ __forceinline__ u32 block_rows_warp(const int *order, u64 stride, u32 rows, u32 lane) {
+    if (stride == 1ull && rows == 128u && (reinterpret_cast<u64>(order) & 15ull) == 0ull) {
+        const int4 v = reinterpret_cast<const int4 *>(order)[lane];
+        const u32 neg_mask = (v.x < 0 ? 1u : 0u) | (v.y < 0 ? 2u : 0u) | (v.z < 0 ? 4u : 0u) | (v.w < 0 ? 8u : 0u);
+        const u32 has_neg = __ballot_sync(0xffffffffu, neg_mask != 0u);
+        if (has_neg == 0u)
+            return 128u;
+        const u32 first_lane = static_cast<u32>(__ffs(has_neg) - 1);
+        const u32 lane_mask = __shfl_sync(0xffffffffu, neg_mask, first_lane);
+        return first_lane * 4u + static_cast<u32>(__ffs(lane_mask) - 1);
+    }
+    if (stride == 1ull) {
+        for (u32 base = 0u; base < rows; base += 32u) {
+            const u32 idx = base + lane;
+            const bool is_neg = idx < rows && order[idx] < 0;
+            const u32 ballot = __ballot_sync(0xffffffffu, is_neg);
+            if (ballot != 0u)
+                return base + static_cast<u32>(__ffs(ballot) - 1);
+        }
+        return rows;
+    }
+    return lane == 0u ? block_rows(order, stride, rows) : 0u;
+}
+
+template <u32 EXPAND_BM, u32 DOWN_BM, u32 Q_WARP, u32 CHUNK = 0>
 __device__ __forceinline__ void expert_grids(const u8 *rows, const u8 *used_ptr, const int *blocks,
                                              u64 blocks_stride, const int *order, u64 order_stride_0,
-                                             u64 order_stride_1, u64 tile_rows, u64 expand_columns,
-                                             u64 down_columns, u8 *tiles_out, u8 *stage, u8 *expand, u8 *quantize,
-                                             u8 *down) {
+                                             u64 order_stride_1, u64 tile_rows, u64 max_blocks, int chunk_div,
+                                             u64 expand_columns, u64 down_columns, u8 *tiles_out, u8 *stage,
+                                             u8 *expand, u8 *quantize, u8 *down) {
+    static_assert(DOWN_BM >= EXPAND_BM && (DOWN_BM % EXPAND_BM) == 0,
+                  "DOWN_BM must be a positive multiple of EXPAND_BM");
     const u64 grouped = (u64)*reinterpret_cast<const int *>(rows);
     const u64 used = (u64)*reinterpret_cast<const int *>(used_ptr);
-    uint2 *descriptors = reinterpret_cast<uint2 *>(tiles_out);
+    const u64 cd = chunk_div > 1 ? (u64)chunk_div : 1;
+    const u64 chunk_cap = (max_blocks + cd - 1) / cd;
+    const u64 b_start = (u64)CHUNK * chunk_cap;
+    const u64 b_end = used < b_start + chunk_cap ? used : b_start + chunk_cap;
+    const u64 span = b_end > b_start ? b_end - b_start : 0;
+    uint2 *expand_desc = reinterpret_cast<uint2 *>(tiles_out);
+    uint2 *down_desc = (DOWN_BM != EXPAND_BM) ? (expand_desc + chunk_cap) : expand_desc;
     const u32 tid = threadIdx.x;
-    if (tile_rows <= TILE_M) {
+    const bool coalesce_expand = tile_rows < EXPAND_BM;
+    const bool coalesce_down = tile_rows < DOWN_BM;
+    if (coalesce_expand || coalesce_down) {
         __shared__ int s_expert[256];
         __shared__ u32 s_live[256];
-        u64 groups = 0;
-        bool has_open = false;
-        int open_expert = 0;
-        u64 open_b0 = 0;
-        u32 open_live = 0;
-        u32 open_last = 0;
-        for (u64 base = 0; base < used; base += 256) {
+        __shared__ uint2 s_exp[256];
+        __shared__ uint2 s_down[256];
+        __shared__ u64 s_exp_base;
+        __shared__ u64 s_down_base;
+        __shared__ u32 s_exp_n;
+        __shared__ u32 s_down_n;
+        TileCoalescer exp_c{0, false, 0, 0, 0, 0};
+        TileCoalescer down_c{0, false, 0, 0, 0, 0};
+        for (u64 base = b_start; base < b_end; base += 256) {
             const u64 b = base + tid;
-            if (b < used) {
+            if (tid < 256u && b < b_end) {
+                const u32 live = block_rows(order + b * order_stride_0, order_stride_1, (u32)tile_rows);
                 s_expert[tid] = blocks[b * blocks_stride];
-                s_live[tid] = block_rows(order + b * order_stride_0, order_stride_1, (u32)tile_rows);
+                s_live[tid] = live;
+                if (!coalesce_expand)
+                    expand_desc[b - b_start] = make_uint2((u32)b, live);
             }
             __syncthreads();
+            const u64 count = (b_end - base) < 256 ? (b_end - base) : 256;
             if (tid == 0) {
-                const u64 count = (used - base) < 256 ? (used - base) : 256;
-                for (u64 i = 0; i < count; ++i) {
-                    const int expert = s_expert[i];
-                    const u32 live = s_live[i];
-                    if (has_open && open_last == (u32)tile_rows && expert == open_expert &&
-                        open_live + (u32)tile_rows <= TILE_M) {
-                        open_live += live;
-                        open_last = live;
-                    } else {
-                        if (has_open && open_live > 0u) {
-                            descriptors[groups] = make_uint2((u32)open_b0, open_live);
-                            ++groups;
-                        }
-                        has_open = true;
-                        open_expert = expert;
-                        open_b0 = base + i;
-                        open_live = live;
-                        open_last = live;
+                u32 n = 0;
+                const u64 base_g = exp_c.groups;
+                if (coalesce_expand) {
+                    for (u64 i = 0; i < count; ++i)
+                        exp_c.push(base + i, s_expert[i], s_live[i], (u32)tile_rows, EXPAND_BM, s_exp, n);
+                }
+                s_exp_base = base_g;
+                s_exp_n = n;
+            }
+            if constexpr (DOWN_BM != EXPAND_BM) {
+                if (tid == 32) {
+                    u32 n = 0;
+                    const u64 base_g = down_c.groups;
+                    if (coalesce_down) {
+                        for (u64 i = 0; i < count; ++i)
+                            down_c.push(base + i, s_expert[i], s_live[i], (u32)tile_rows, DOWN_BM, s_down, n);
                     }
+                    s_down_base = base_g;
+                    s_down_n = n;
                 }
             }
             __syncthreads();
+            if (tid < s_exp_n)
+                expand_desc[s_exp_base + tid] = s_exp[tid];
+            if constexpr (DOWN_BM != EXPAND_BM) {
+                if (tid < s_down_n)
+                    down_desc[s_down_base + tid] = s_down[tid];
+            }
+            __syncthreads();
         }
         if (tid == 0) {
-            if (has_open && open_live > 0u) {
-                descriptors[groups] = make_uint2((u32)open_b0, open_live);
-                ++groups;
+            if (coalesce_expand) {
+                const u64 groups = exp_c.finish(expand_desc);
+                if constexpr (DOWN_BM == EXPAND_BM)
+                    write_grid(down, down_columns, 1, groups);
+                write_grid(expand, expand_columns, 1, groups);
+            } else {
+                write_grid(expand, expand_columns, (tile_rows + EXPAND_BM - 1) / EXPAND_BM, span);
             }
-            write_grid(expand, expand_columns, 1, groups);
-            write_grid(down, down_columns, 1, groups);
+        }
+        if constexpr (DOWN_BM != EXPAND_BM) {
+            if (tid == 32)
+                write_grid(down, down_columns, 1, down_c.finish(down_desc));
         }
     } else {
-        for (u64 b = tid; b < used; b += 256) {
-            const u32 live = block_rows(order + b * order_stride_0, order_stride_1, (u32)tile_rows);
-            descriptors[b] = make_uint2((u32)b, live);
+        const u32 warp = tid >> 5u;
+        const u32 lane = tid & 31u;
+        const u32 warps = blockDim.x >> 5u;
+        for (u64 idx = warp; idx < span; idx += warps) {
+            const u64 b = b_start + idx;
+            const u32 live = block_rows_warp(order + b * order_stride_0, order_stride_1, (u32)tile_rows, lane);
+            if (lane == 0u) {
+                const uint2 desc = make_uint2((u32)b, live);
+                expand_desc[idx] = desc;
+                if constexpr (DOWN_BM != EXPAND_BM)
+                    down_desc[idx] = desc;
+            }
         }
         if (tid == 0) {
-            const u64 row_tiles = (tile_rows + TILE_M - 1) / TILE_M;
-            write_grid(expand, expand_columns, row_tiles, used);
-            write_grid(down, down_columns, row_tiles, used);
+            write_grid(expand, expand_columns, (tile_rows + EXPAND_BM - 1) / EXPAND_BM, span);
+            write_grid(down, down_columns, (tile_rows + DOWN_BM - 1) / DOWN_BM, span);
         }
     }
     if (tid == 0) {
-        write_grid(stage, grouped, 1, 1);
-        const u64 q_rows = used * tile_rows;
-        const u64 q_blocks = INT8 ? (q_rows + 7) / 8 : q_rows;
+        if (CHUNK == 0) {
+            write_grid(stage, grouped, 1, 1);
+        }
+        const u64 q_rows = span * tile_rows;
+        const u64 q_blocks = Q_WARP ? (q_rows + 7) / 8 : q_rows;
         write_grid(quantize, q_blocks, 1, 1);
     }
 }

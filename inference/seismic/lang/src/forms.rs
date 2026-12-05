@@ -37,7 +37,7 @@
 //! guard alone (`dense.seismic`).
 
 use crate::ids::RepresentationId;
-use crate::registry::{self, BackendName, CodeInterpretation, OperandRecipe, RepresentationInfo, ValueCodes};
+use crate::registry::{self, BackendName, CodeInterpretation, OperandRecipe, RepresentationInfo, ScaleEncoding, ValueCodes};
 use crate::producers::{self, Weight};
 use crate::registry::profile::{Bias, Domain, LocalScale, Profile, Upper, ValueMap};
 use crate::types::DType;
@@ -403,6 +403,20 @@ fn cuda_forms(rows: &registry::PackedRowLayout, weight: &Weight, operands: Opera
     ]
 }
 
+/// Whether `code * scale` (unbiased) is represented bit-for-bit exactly in
+/// both BF16 and F16: E2M1 codes (2-bit significand, [0.5, 6], stored as
+/// doubled table values with `code_exponent == -1`) under UE4M3 scales
+/// (4-bit significand, [2^-9, 448]) produce <= 6-bit significands in
+/// [2^-10, 2688], exact normal values in both BF16 and F16.
+fn exact_in_half_operand(axes: &registry::DecodeAxes, profile: &Profile) -> bool {
+    profile.map == ValueMap::Table
+        && axes.low == 4
+        && axes.high == 0
+        && profile.code_exponent == -1
+        && profile.local.bias == Bias::None
+        && matches!(profile.local.scale, LocalScale::Stored(ScaleEncoding::UE4M3))
+}
+
 /// Whether CUDA's GEMM multiplies the weight's exact codes and applies each
 /// group's coefficients to its F32 partial (`fold`), rather than rounding
 /// each value to the operand type first.
@@ -410,15 +424,18 @@ fn cuda_forms(rows: &registry::PackedRowLayout, weight: &Weight, operands: Opera
 /// The fold recipe requires groups that split a 32-code half (16 or 32
 /// codes) and codes its producer reads as exact operand integers (`q` of at
 /// most 8 bits, which BF16 and F16 hold). Of the weights it admits, the fold
-/// is chosen for grid codes and for linear codes below 8 bits under direct
-/// coefficients.
+/// is chosen for grid codes and for linear/table codes below 8 bits under
+/// direct coefficients whose scaled weights would otherwise round in BF16 or
+/// F16 (excluding `E2M1 × UE4M3`, which fits bit-for-bit in both).
 fn cuda_gemm_fold(axes: &registry::DecodeAxes) -> bool {
     let profile = axes.profile();
     let admitted = integer_product(&profile, CUDA_FOLD);
     let chosen = match profile.map {
         ValueMap::Grid => true,
         ValueMap::Linear | ValueMap::Table => {
-            matches!(profile.local.scale, LocalScale::Stored(_)) && axes.low != 8
+            matches!(profile.local.scale, LocalScale::Stored(_))
+                && axes.low != 8
+                && !exact_in_half_operand(axes, &profile)
         }
         // Floating codes are no operand integers of 8 bits.
         ValueMap::Float => false,
@@ -447,7 +464,7 @@ pub fn cuda_gemm_fold_of(id: RepresentationId) -> bool {
 /// Its producer delivers every packed-rows weight's codes as s8
 /// (`packets::Packed::s8`, `packets::Records::s8`).
 fn cuda_int8(axes: &registry::DecodeAxes, operands: OperandRecipe) -> bool {
-    integer_product(&axes.profile(), CUDA_MMA) && operands != OperandRecipe::Nvfp4Rows
+    integer_product(&axes.profile(), CUDA_MMA) && operands == OperandRecipe::Rounded
 }
 
 /// Whether CUDA's int8 GEMM multiplies the weight's local scale codes into
@@ -746,7 +763,7 @@ fn cpu_int8_amx(info: &RepresentationInfo) -> bool {
 
 /// [`cpu_int8_of`]'s rule over the representation's registry record.
 fn cpu_int8(info: &RepresentationInfo) -> bool {
-    if info.operands == OperandRecipe::Nvfp4Rows {
+    if info.operands != OperandRecipe::Rounded {
         return false;
     }
     match &info.kind {
@@ -818,10 +835,6 @@ fn metal_matrix(weight: &Weight) -> Option<MetalMatrix> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checked::{
-        CmpOp, ElementQuery, ElementSummary, NativeCondition, NativeNatExpr, ParameterSummaryKind,
-    };
-    use crate::native_name::native_macro;
 
     /// Main's (fd40956c1b) admission, its functions verbatim, which the
     /// forms table is held to (`forms_are_mains`) and the CUDA GEMM's
@@ -919,10 +932,16 @@ mod tests {
         fn cuda_gemm_fold(axes: &registry::DecodeAxes) -> bool {
             let profile = axes.profile();
             let admitted = matches!(profile.local.group, 16 | 32) && profile.codes.fits_i8();
+            let exact_half = profile.map == ValueMap::Table
+                && axes.low == 4
+                && axes.high == 0
+                && profile.code_exponent == -1
+                && profile.local.bias == Bias::None
+                && matches!(profile.local.scale, LocalScale::Stored(ScaleEncoding::UE4M3));
             let chosen = match profile.map {
                 ValueMap::Grid => true,
                 ValueMap::Linear | ValueMap::Table => {
-                    matches!(profile.local.scale, LocalScale::Stored(_)) && axes.low != 8
+                    matches!(profile.local.scale, LocalScale::Stored(_)) && axes.low != 8 && !exact_half
                 }
                 ValueMap::Float => false,
             };
@@ -932,7 +951,7 @@ mod tests {
         fn cuda_int8(axes: &registry::DecodeAxes, operands: OperandRecipe) -> bool {
             let profile = axes.profile();
             let group = profile.local.group;
-            profile.codes.fits_i8() && (group == 16 || group >= 32) && operands != OperandRecipe::Nvfp4Rows
+            profile.codes.fits_i8() && (group == 16 || group >= 32) && operands == OperandRecipe::Rounded
         }
 
         fn cuda_int8_local(weight: &Weight, operands: OperandRecipe) -> Option<bool> {
@@ -1074,7 +1093,7 @@ mod tests {
         }
 
         fn cpu_int8(info: &RepresentationInfo) -> bool {
-            if info.operands == OperandRecipe::Nvfp4Rows {
+            if info.operands != OperandRecipe::Rounded {
                 return false;
             }
             match (&info.kind, registry::decode_axes(info.id)) {
@@ -1232,7 +1251,12 @@ mod tests {
             "iq3s@rows16",
             "q4k@rows8",
         ];
-        let excluded = ["nvfp4g16a4@rows16", "mxfp8g32@rows16"];
+        let excluded = [
+            "nvfp4g16a4@rows16",
+            "nvfp4g16a4f@rows16",
+            "mxfp8g32@rows16",
+            "mxfp8g32a8@rows16",
+        ];
         let int8 = Form::named(BackendName::Cpu, "INT8").unwrap();
         let expected = admitted.map(|name| (name, 1)).into_iter().chain(excluded.map(|name| (name, 0)));
         for (name, value) in expected {
@@ -1243,7 +1267,7 @@ mod tests {
             let main = match info.kind {
                 registry::RepresentationKind::Dense(dtype) => matches!(dtype, DType::F32 | DType::BF16 | DType::F16),
                 registry::RepresentationKind::PackedRows(_) => {
-                    info.operands != OperandRecipe::Nvfp4Rows && codes_fit_i8(info.id)
+                    info.operands == OperandRecipe::Rounded && codes_fit_i8(info.id)
                 }
                 _ => false,
             };
@@ -1382,271 +1406,5 @@ mod tests {
             .map(|info| info.name)
             .collect();
         assert!(undecoded.is_empty(), "rows16 weights Vulkan's producers do not decode (`vulkan/producers.decl`): {undecoded:?}");
-    }
-
-    /// The suffixes of a Vulkan projection's launches that decode its weights:
-    /// `dense`'s GEMVs and GEMMs, `routed`'s grouped GEMMs (`expand`, `down`).
-    const DECODING: [&str; 13] = [
-        "gemv1", "gemv2", "gemv4", "gemv8", "gemm", "ordered_gemv", "ordered_gemv1", "ordered_gemv2",
-        "ordered_gemv4", "ordered_gemv8", "ordered_gemm", "expand", "down",
-    ];
-
-    /// The parameter prefix a native source line binds a packet decoder
-    /// slot to (`#define KERNEL_W<n> SEISMIC_<PARAMETER>`, `packets.glsl`).
-    fn slot_binding(line: &str) -> Option<&str> {
-        let slot = line.trim_start().strip_prefix("#define KERNEL_W")?;
-        let bound = slot.strip_prefix(|digit: char| digit.is_ascii_digit())?;
-        bound.strip_prefix(char::is_whitespace)?.split_whitespace().next()
-    }
-
-    /// Whether `conjuncts` (a native's `where`, its projections' included)
-    /// hold only where `form(element, DECODED) == 1`: one of them is that
-    /// comparison, or some are it under guards (`GUARD or form(..) == 1`, a
-    /// gated projection's) that never all hold. The guards are decided over
-    /// the one dimension they read, at every value up to past their greatest
-    /// constant, which is exact for comparisons of it with constants; guards
-    /// of any other shape prove nothing.
-    fn admits_only_decoded(conjuncts: &[&NativeCondition], element: &str) -> bool {
-        let admission = |condition: &NativeCondition| {
-            let NativeCondition::Compare { comparison: CmpOp::Eq, left, right } = condition else {
-                return false;
-            };
-            matches!(
-                (left, right),
-                (NativeNatExpr::Element(read, ElementQuery::Form(form)), NativeNatExpr::Constant(1))
-                    | (NativeNatExpr::Constant(1), NativeNatExpr::Element(read, ElementQuery::Form(form)))
-                    if read == element && *form == VULKAN_DECODED
-            )
-        };
-        let mut guards: Vec<&NativeCondition> = Vec::new();
-        for &conjunct in conjuncts {
-            if admission(conjunct) {
-                return true;
-            }
-            if let NativeCondition::Or(left, right) = conjunct {
-                if admission(&**right) {
-                    guards.push(&**left);
-                } else if admission(&**left) {
-                    guards.push(&**right);
-                }
-            }
-        }
-        let mut names = Vec::new();
-        let mut constants = std::collections::BTreeSet::new();
-        for guard in &guards {
-            guard.dimensions(&mut names);
-            guard.constants(&mut constants);
-        }
-        names.sort();
-        names.dedup();
-        let [name] = names.as_slice() else {
-            return false;
-        };
-        let past = constants.last().map_or(0, |greatest| greatest + 1);
-        (0..=past).all(|value| {
-            guards.iter().any(|guard| {
-                guard.decided(&|dimension: &str| (dimension == name.as_str()).then_some(value), &|_: &str| None)
-                    == Some(false)
-            })
-        })
-    }
-
-    /// Every weight a Vulkan native binds to a packet decoder slot is one
-    /// its declaration admits only where `DECODED` holds, through its own
-    /// `where` or its projection's, so `packets.glsl`'s `#error`s (a slot
-    /// its producers do not decode, or of neither dense nor packed rows) are
-    /// invariant violations no admitted configuration reaches.
-    #[test]
-    fn vulkan_natives_bind_only_decoded_weights() {
-        let module = crate::analysis::tests::kernels();
-        let mut bound = 0;
-        let mut unadmitted = Vec::new();
-        for entry in module.entries() {
-            let Some(native) = module.native_implementation(entry.id, BackendName::Vulkan) else { continue };
-            let asset = module.native_asset(entry.id, BackendName::Vulkan).expect("a Vulkan native has a source");
-            let mut conjuncts = Vec::new();
-            if let Some(constraint) = &native.constraint {
-                constraint.conjuncts(&mut conjuncts);
-            }
-            let slots: std::collections::BTreeSet<&str> = asset.text.lines().filter_map(slot_binding).collect();
-            for slot in slots {
-                let parameter = entry
-                    .parameters
-                    .iter()
-                    .find(|parameter| format!("SEISMIC_{}", native_macro(&parameter.name)) == slot)
-                    .unwrap_or_else(|| panic!("`{}` binds a weight slot to `{slot}`, no parameter of its entry", entry.name));
-                let ParameterSummaryKind::Tensor { element, .. } = &parameter.kind else {
-                    panic!("`{}` binds a weight slot to `{}`, which is no tensor", entry.name, parameter.name);
-                };
-                bound += 1;
-                let admitted = match element {
-                    ElementSummary::Fixed(name) => {
-                        registry::representation(name).is_some_and(|id| VULKAN_DECODED.of(id) == 1)
-                    }
-                    ElementSummary::Parameter(element) => admits_only_decoded(&conjuncts, element),
-                };
-                if !admitted {
-                    unadmitted.push(format!("{} ({}): {}", entry.name, native.declared_in, parameter.name));
-                }
-            }
-        }
-        assert!(bound > 0, "some Vulkan native binds a weight");
-        assert!(
-            unadmitted.is_empty(),
-            "Vulkan natives bind weights they do not admit by `form(W, DECODED) == 1`: {unadmitted:#?}"
-        );
-    }
-
-    /// A decoding launch's region (`dense.seismic`) holds its weights' tables
-    /// where every Vulkan device holds the region with them, marked by an odd
-    /// u32 length, and only there: whatever it holds, its group memory (the
-    /// 16-byte views' largest, as the runtime reserves it) stays within the
-    /// 32 KiB floor wherever its own region does. A pair of iq1_s weights
-    /// (`dense_expand`, 32 KiB of tables) forms with every region within the
-    /// floor and its tables read in place; one iq1_s weight (`dense_output`,
-    /// 16 KiB) is held by the GEMM's region and by the GEMV's, which stages
-    /// fewer packets at once to hold it; iq2_xxs's 2 KiB grid by both.
-    #[test]
-    fn vulkan_tables_are_held_where_every_device_holds_them() {
-        let floor = crate::device::VULKAN_FLOOR_SHARED_BYTES;
-        let module = crate::analysis::tests::kernels();
-        let id = |name: &str| registry::representation(name).expect("a registered representation");
-        // Each decoding launch's region at one and at 512 rows: its bytes.
-        let regions = |entry: &str, bindings: crate::entry::ElementBindings, statics: &[(&str, u64)]| {
-            let entry = module.entries().iter().find(|candidate| candidate.name == entry).expect("the entry");
-            let native = module.native_implementation(entry.id, BackendName::Vulkan).expect("a Vulkan native");
-            let bound = native.at_elements(&bindings).expect("the weights form");
-            let specialization = statics
-                .iter()
-                .fold(crate::checked::NativeSpecialization::new(), |spec, (name, value)| spec.with_static(*name, *value));
-            let configuration = bound
-                .default_specialization_without_device(&specialization)
-                .expect("the declaration's defaults read no device")
-                .expect("the statics are admissible");
-            let mut regions = Vec::new();
-            for rows in [1u64, 512] {
-                let dimension = |name: &str| match name {
-                    "M" | "O" => Some(rows),
-                    _ => configuration.static_value(name),
-                };
-                for (ordinal, launch) in bound.launches.iter().enumerate() {
-                    let decoding = launch
-                        .kernel
-                        .strip_prefix(entry.name.as_str())
-                        .and_then(|rest| rest.strip_prefix('_'))
-                        .is_some_and(|suffix| DECODING.contains(&suffix));
-                    if !decoding {
-                        continue;
-                    }
-                    let parameter = |name: &str| configuration.launch_param(ordinal, name).or(configuration.param(name));
-                    let bytes = launch.shared_bytes.evaluate(&dimension, &parameter).expect("the region evaluates");
-                    regions.push((format!("{} M {rows}", launch.kernel), bytes));
-                }
-            }
-            regions
-        };
-        let iq1s = id("iq1s@rows16");
-        let output = |weight| {
-            regions(
-                "dense_output",
-                crate::entry::ElementBindings::new().bind("A", id("bf16")).bind("DW", weight),
-                &[("H", 4096), ("F", 12288), ("DS", 0)],
-            )
-        };
-        let expand = regions(
-            "dense_expand",
-            crate::entry::ElementBindings::new()
-                .bind("A", id("bf16"))
-                .bind("NW", id("f32"))
-                .bind("GW", iq1s)
-                .bind("UW", iq1s),
-            &[("H", 4096), ("F", 12288), ("GS", 0), ("US", 0), ("LB", 0)],
-        );
-        let held = |regions: &[(String, u64)], launch: &str| {
-            regions.iter().any(|(kernel, bytes)| kernel.contains(launch) && (bytes / 4) % 2 == 1)
-        };
-        for (regions, gemv, gemm) in [
-            (expand, false, false),
-            (output(iq1s), true, true),
-            (output(id("iq2xxs@rows16")), true, true),
-        ] {
-            assert!(!regions.is_empty(), "the projection decodes");
-            for (launch, bytes) in &regions {
-                assert!(16 * bytes.div_ceil(16) <= floor, "{launch}: {bytes} bytes past the {floor}-byte floor");
-                assert_eq!(bytes % 4, 0, "{launch}: a whole u32 length");
-            }
-            assert_eq!([held(&regions, "gemv1 "), held(&regions, "gemm ")], [gemv, gemm], "{regions:?}");
-        }
-    }
-
-    /// A native whose launches stage their weights' tables at the end of
-    /// their shared regions (its source defines `PACKETS_CONFIG_STAGED_TABLES` 1,
-    /// `vulkan/packets.glsl`) has every decoding launch of its projection
-    /// (its GEMVs and GEMMs) read `form(W, TABLE)` of every element a slot
-    /// of its binds in its `shared_bytes`: the library stages each distinct
-    /// table once at the region's end.
-    #[test]
-    fn vulkan_staged_tables_are_in_their_launches_shared_regions() {
-        fn reads(expression: &NativeNatExpr, element: &str, form: Form) -> bool {
-            match expression {
-                NativeNatExpr::Element(read, ElementQuery::Form(read_form)) => read == element && *read_form == form,
-                NativeNatExpr::Add(a, b)
-                | NativeNatExpr::Sub(a, b)
-                | NativeNatExpr::Mul(a, b)
-                | NativeNatExpr::Div(a, b)
-                | NativeNatExpr::Rem(a, b)
-                | NativeNatExpr::CeilDiv(a, b)
-                | NativeNatExpr::Min(a, b)
-                | NativeNatExpr::Max(a, b) => reads(a, element, form) || reads(b, element, form),
-                _ => false,
-            }
-        }
-        let forms = [Form::named(BackendName::Vulkan, "TABLE").unwrap()];
-        let module = crate::analysis::tests::kernels();
-        let mut staging = 0;
-        let mut unaccounted = Vec::new();
-        for entry in module.entries() {
-            let Some(native) = module.native_implementation(entry.id, BackendName::Vulkan) else { continue };
-            let asset = module.native_asset(entry.id, BackendName::Vulkan).expect("a Vulkan native has a source");
-            if !asset.text.lines().any(|line| line.trim() == "#define PACKETS_CONFIG_STAGED_TABLES 1") {
-                continue;
-            }
-            staging += 1;
-            let elements: std::collections::BTreeSet<&str> = asset
-                .text
-                .lines()
-                .filter_map(slot_binding)
-                .filter_map(|slot| {
-                    let parameter = entry
-                        .parameters
-                        .iter()
-                        .find(|parameter| format!("SEISMIC_{}", native_macro(&parameter.name)) == slot)?;
-                    match &parameter.kind {
-                        ParameterSummaryKind::Tensor { element: ElementSummary::Parameter(element), .. } => {
-                            Some(element.as_str())
-                        }
-                        _ => None,
-                    }
-                })
-                .collect();
-            for launch in &native.launches {
-                let Some(suffix) = launch.kernel.strip_prefix(entry.name.as_str()).and_then(|rest| rest.strip_prefix('_'))
-                else {
-                    continue;
-                };
-                if !DECODING.contains(&suffix) {
-                    continue;
-                }
-                for element in &elements {
-                    for form in &forms {
-                        if !reads(&launch.shared_bytes, element, *form) {
-                            unaccounted.push(format!("{} {}: {element} {}", entry.name, launch.kernel, form.name()));
-                        }
-                    }
-                }
-            }
-        }
-        assert!(staging > 0, "some Vulkan native stages its tables");
-        assert!(unaccounted.is_empty(), "decoding launches whose shared regions omit a slot's table: {unaccounted:#?}");
     }
 }

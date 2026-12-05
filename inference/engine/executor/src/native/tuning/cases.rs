@@ -3,10 +3,20 @@
 //! shapes and model geometry, and builds every argument set from real
 //! resident weights of distinct layers plus case-owned activations.
 
-use super::{EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, row_points};
+use super::{EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, UnitWork, row_points};
 use magnitude_family_contracts::{GluLimit, WeightKind, WeightScope};
 use magnitude_kernels::{dense_expand, dense_output, dense_up};
 use seismic::{Element, Tensor};
+use std::collections::BTreeMap;
+
+fn dense_ffn_work(hidden: u64, features: u64, weights: Vec<Element>) -> UnitWork {
+    UnitWork::Dense {
+        rows: hidden.max(1),
+        cols: features.max(1),
+        groups: 1,
+        weights,
+    }
+}
 
 /// The static dimensions `[rows, columns]` a projection weight fixes, checked
 /// to agree across every layer that shares the specialization.
@@ -109,6 +119,8 @@ pub(crate) fn packing_statics(
 /// operator's shared expert).
 #[derive(Clone)]
 pub(crate) struct DenseExpandTuning {
+    pub hidden: u64,
+    pub features: u64,
     pub norm: Element,
     pub gate: Element,
     pub up: Element,
@@ -178,12 +190,19 @@ impl EntryTuning for DenseExpandTuning {
         if projection_shape(inputs, &self.scopes, self.up_kind)? != (features, hidden) {
             return Err("dense gate and up shapes differ".into());
         }
+        let (parts, norm_extent) = if self.gate_kind == WeightKind::DenseGate {
+            inputs.input_form(&self.scopes, hidden)?
+        } else {
+            (1, hidden)
+        };
         let mut statics = vec![
             ("H", hidden),
+            ("PT", parts),
+            ("NM", norm_extent),
             ("F", features),
             ("GS", scale_extent(inputs, &self.scopes, self.gate_kind)?),
             ("US", scale_extent(inputs, &self.scopes, self.up_kind)?),
-            ("LB", GluLimit::word(self.limit)),
+            ("LB", crate::operators::glu_limit_word(self.limit)),
         ];
         statics.extend(packing_statics(
             inputs,
@@ -191,6 +210,10 @@ impl EntryTuning for DenseExpandTuning {
             &[("GB", Some(self.gate_kind)), ("UB", Some(self.up_kind))],
         )?);
         Ok(statics)
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        dense_ffn_work(self.hidden, self.features, vec![self.gate, self.up])
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -202,26 +225,36 @@ impl EntryTuning for DenseExpandTuning {
         inputs: &mut TuningInputs<'_, '_>,
         point: &PointShape,
     ) -> Result<Vec<Self::Case>, seismic::BuildError> {
+        let (parts, norm_extent) = if self.gate_kind == WeightKind::DenseGate {
+            inputs.input_form(&self.scopes, self.hidden)?
+        } else {
+            (1, self.hidden)
+        };
         TuningInputs::rotation_scopes(&self.scopes, point)
             .into_iter()
             .enumerate()
             .map(|(index, scope)| {
                 let gate = inputs.weight(scope, self.gate_kind)?;
                 let hidden = gate.extents()[1];
+                let norm = if norm_extent > 0 {
+                    inputs.weight(scope, WeightKind::InputNorm)?
+                } else {
+                    inputs.activation(self.norm, &[0], 0)?
+                };
                 Ok(DenseExpandCase {
                     residual: inputs.activation(
                         Element::f32(),
-                        &[point.rows, hidden],
+                        &[point.rows, parts * hidden],
                         index as u64 + 1,
                     )?,
                     out_rows: inputs.every_row(point.rows)?,
-                    norm: inputs.weight(scope, WeightKind::InputNorm)?,
+                    norm,
                     up: inputs.weight(scope, self.up_kind)?,
                     gate_scale: inputs.unit_scale(inputs.scale_extent(scope, self.gate_kind)?)?,
                     up_scale: inputs.unit_scale(inputs.scale_extent(scope, self.up_kind)?)?,
                     gate_bound: inputs.bound(scope, self.gate_kind)?,
                     up_bound: inputs.bound(scope, self.up_kind)?,
-                    glu_limit: inputs.i32s(&[0, GluLimit::word(self.limit)], &[])?,
+                    glu_limit: inputs.i32s(&[0, crate::operators::glu_limit_word(self.limit)], &[])?,
                     gate,
                     epsilon: self.epsilon,
                     function: self.function,
@@ -254,6 +287,8 @@ impl EntryTuning for DenseExpandTuning {
 /// up-only shared expert, or an up-only dense feed-forward).
 #[derive(Clone)]
 pub(crate) struct DenseUpTuning {
+    pub hidden: u64,
+    pub features: u64,
     pub norm: Element,
     pub up: Element,
     pub activation: Element,
@@ -304,6 +339,10 @@ impl EntryTuning for DenseUpTuning {
             ("F", features),
             ("US", scale_extent(inputs, &self.scopes, self.up_kind)?),
         ])
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        dense_ffn_work(self.hidden, self.features, vec![self.up])
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -361,6 +400,8 @@ impl EntryTuning for DenseUpTuning {
 /// shared expert's down projection, or a latent operator's up projection).
 #[derive(Clone)]
 pub(crate) struct DenseOutputTuning {
+    pub hidden: u64,
+    pub features: u64,
     pub down: Element,
     pub activation: Element,
     pub down_kind: WeightKind,
@@ -369,6 +410,7 @@ pub(crate) struct DenseOutputTuning {
 
 pub(crate) struct DenseOutputCase {
     residual: Tensor,
+    inject: Tensor,
     product: Tensor,
     down: Tensor,
     out_rows: Tensor,
@@ -403,8 +445,15 @@ impl EntryTuning for DenseOutputTuning {
 
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         let (hidden, features) = projection_shape(inputs, &self.scopes, self.down_kind)?;
+        let (streams, inject) = if self.down_kind == WeightKind::DenseDown {
+            inputs.join(&self.scopes)?
+        } else {
+            (1, 0)
+        };
         let mut statics = vec![
             ("H", hidden),
+            ("SN", streams),
+            ("IN", inject),
             ("F", features),
             ("DS", scale_extent(inputs, &self.scopes, self.down_kind)?),
         ];
@@ -416,6 +465,10 @@ impl EntryTuning for DenseOutputTuning {
         Ok(statics)
     }
 
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        dense_ffn_work(self.hidden, self.features, vec![self.down])
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         row_points(limits)
     }
@@ -425,6 +478,11 @@ impl EntryTuning for DenseOutputTuning {
         inputs: &mut TuningInputs<'_, '_>,
         point: &PointShape,
     ) -> Result<Vec<Self::Case>, seismic::BuildError> {
+        let (streams, inject_width) = if self.down_kind == WeightKind::DenseDown {
+            inputs.join(&self.scopes)?
+        } else {
+            (1, 0)
+        };
         TuningInputs::rotation_scopes(&self.scopes, point)
             .into_iter()
             .enumerate()
@@ -434,8 +492,13 @@ impl EntryTuning for DenseOutputTuning {
                 Ok(DenseOutputCase {
                     residual: inputs.activation(
                         Element::f32(),
-                        &[point.rows, hidden],
+                        &[point.rows, streams * hidden],
                         2 * index as u64 + 1,
+                    )?,
+                    inject: inputs.activation(
+                        Element::f32(),
+                        &[point.rows, inject_width],
+                        2 * index as u64 + 3,
                     )?,
                     product: inputs.activation(
                         self.activation,
@@ -454,6 +517,7 @@ impl EntryTuning for DenseOutputTuning {
     fn args<'a>(case: &'a mut Self::Case) -> dense_output::Args<'a> {
         dense_output::Args {
             residual: &case.residual,
+            inject: &case.inject,
             product: &case.product,
             down_weight: &case.down,
             out_rows: &case.out_rows,

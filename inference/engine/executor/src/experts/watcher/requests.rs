@@ -211,13 +211,19 @@ impl Requests {
                         }
                         None => self.pass(&mut service, &mut held, posted, &mut scratch_arrived, released_passes),
                     };
-                if self.shared.life.ended().is_none() && self.shared.parks.settled() {
+                if self.shared.life.ended().is_none()
+                    && self.shared.parks.settled()
+                    && !seismic_io::global_plane().has_demand_claim(crate::experts::copies::LINK_H2D)
+                    && !residency.has_waiters()
+                {
                     // Yield `Residency` to any waiting `DecodeReactor` before
                     // running ring/prefetch/promotion maintenance, re-acquiring
                     // as a foreground holder so `Residency::keep` can never
                     // starve `expert-requests`.
                     held = held.yield_to_waiters(&residency);
-                    if self.shared.life.ended().is_none() {
+                    if self.shared.life.ended().is_none()
+                        && !seismic_io::global_plane().has_demand_claim(crate::experts::copies::LINK_H2D)
+                    {
                         progressed |= held.rings(&self.shared, service.look.served(), progressed, self.copier.as_ref());
                     }
                 }
@@ -336,11 +342,17 @@ impl Requests {
         // reader lifecycle events were already applied in `apply_polled_passes`).
         let released = released_passes
             | residency.scratch.settle_prefill_copies(&mut residency.core, &self.shared);
-        let refilled = if residency.core.extents.tier_copy_dma && residency.core.directory.refill_short() {
+        let mut refilled = if residency.core.extents.tier_copy_dma && residency.core.directory.refill_short() {
             residency.refill_tier()
         } else {
             false
         };
+        if residency.core.extents.tier_copy_dma
+            && residency.scratch.has_held_demand()
+            && residency.core.directory.needs_scratch_dma_reclaim()
+        {
+            refilled |= residency.reclaim_for_scratch_dma();
+        }
         // The misses waiting for a tier or staging record, or a read
         // ahead's landing.
         let resumed = service.decode.resume(residency.serving());

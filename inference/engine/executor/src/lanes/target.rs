@@ -593,6 +593,10 @@ impl ValidatedTargetLaunch {
     /// launch's output returns to its pool now: every reader of it was
     /// queued by this submission, and the device runs the next launch that
     /// takes it after this one.
+    pub fn boundary(&self) -> Option<&FeatureRef> {
+        self.core.boundary()
+    }
+
     pub(crate) fn into_submission_parts(self) -> (TargetLaunchCore, TargetLaunchWorkspace) {
         (
             self.core,
@@ -733,6 +737,7 @@ mod tests {
             sync_bytes: family.sync_bytes(),
             output_bytes: family.output_bytes(),
             upload_regions: crate::planning::serial_upload_regions(family.upload_bytes()),
+            mirrors_upload: family.mirrors_upload(),
             activations,
             output_slots,
             committed_bytes: 0,

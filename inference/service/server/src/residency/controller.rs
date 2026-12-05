@@ -29,13 +29,12 @@ use magnitude_engine::worker::{
 };
 use magnitude_engine::worker::protocol::{LoadProgress, MemoryObservation, RoomAnswer};
 use magnitude_service_contracts::models::{
-    CatalogModelOptimizer, CatalogOptimizationProgress, CatalogPackageRemover, LoadedPackages,
-    InstalledModelPackages as _, MemoryShortage, ModelAssessment, ModelAssessmentDomainSnapshot,
-    CatalogModelSelection, ModelAssessmentEntryState, ModelAssessmentSubject, ModelAssessments,
-    ModelAssessmentsSnapshot, ModelId, ModelInstance,
-    ModelInstanceId,
+    InstalledModelPackages as _, LoadedPackages, MemoryShortage, ModelAssessment,
+    ModelAssessmentDomainSnapshot, ModelAssessmentEntryState, ModelAssessmentSubject,
+    ModelAssessments, ModelAssessmentsSnapshot, ModelId, ModelInstance, ModelInstanceId,
     ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan,
-    ModelLoadStage, ModelPackageId, ModelServingConfiguration, ServingProfile,
+    ModelLoadStage, ModelOptimizationProgress, ModelOptimizer, ModelPackageId,
+    ModelServingConfiguration, PackageRemover, ServingProfile,
 };
 use magnitude_service_contracts::{HardwareDeviceId, InventoryError};
 use magnitude_service_models::{
@@ -62,13 +61,17 @@ use crate::worker_process::WorkerLauncher;
 
 /// How long a ready instance with no lease stays resident.
 pub const MODEL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-/// How long a released worker has to answer its shutdown before it is killed: to end every
-/// request it holds and make every durable effect of its load. Its process then ends at once,
-/// and the system's release of what it held is waited for however long it takes, as a kill's
-/// is: a kill cannot shorten it.
+/// How long a released worker has to answer its shutdown — and, once answered, to finish exiting
+/// — before it is killed.
 pub(crate) const GRACEFUL_EXIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The same bound for an explicit stop, which must end active execution promptly.
 const INTERRUPTED_ANSWER: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long a load retries `InsufficientMemory` after a previous worker exited, giving the OS
+/// (e.g. macOS's 1s `host_statistics64` cache window and IOGPU teardown) time to surface the
+/// reclaimed memory before concluding the machine lacks room.
+const POST_RELEASE_MEMORY_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
+/// Poll interval during [`POST_RELEASE_MEMORY_SETTLE`].
+const POST_RELEASE_MEMORY_SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// A ready instance's engine: its host chat semantics and its worker client. A lease hands it
 /// out; the protocol layer binds requests to it. It holds its resolved configuration, so
@@ -116,6 +119,9 @@ struct EngineResidency {
     /// ([`ModelResidencyDriver::demand_ended`]): taken by the first load, held across each release
     /// and the next queued load, so the device is never free between them.
     demand: Arc<std::sync::Mutex<Option<Arc<DeviceShare>>>>,
+    /// When the most recent worker process finished exiting, so an immediately following load
+    /// allows the OS a brief settle window to surface the reclaimed memory.
+    last_release: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
 }
 
 /// The model instances this service holds: residency, load plans and host-only resolution.
@@ -128,6 +134,7 @@ pub struct ModelInstances {
     /// The assessment pool whose verdicts admit loads. It is built from these instances, so it
     /// is attached once both exist.
     assessments: Arc<std::sync::OnceLock<Arc<dyn ModelAssessments>>>,
+    actor_task: Arc<std::sync::Mutex<Option<magnitude_service_utils::owner::Owner>>>,
 }
 
 impl ModelInstances {
@@ -144,14 +151,23 @@ impl ModelInstances {
             preparations: preparations.clone(),
             next_instance_id: Arc::new(AtomicU64::new(1)),
             demand: Arc::default(),
+            last_release: Arc::default(),
         };
-        magnitude_service_utils::owner::spawn("model residency", ModelResidency::new(driver).run(inbox));
+        let task = magnitude_service_utils::owner::spawn("model residency", ModelResidency::new(driver).run(inbox));
         Self {
             environment,
             residency: client,
             supervisor,
             preparations,
             assessments: Arc::default(),
+            actor_task: Arc::new(std::sync::Mutex::new(Some(task))),
+        }
+    }
+
+    /// Stop the residency actor task (called only once verified idle).
+    pub fn shutdown(&self) {
+        if let Some(task) = self.actor_task.lock().expect("residency actor lock poisoned").take() {
+            task.abort();
         }
     }
 
@@ -224,6 +240,7 @@ impl ModelInstances {
                 .configurations
                 .resolve(&target.configuration)
                 .await?;
+            seismic::reset_host_sample_history();
             let preview = preview(&self.environment.catalog, &resolved.configuration)
                 .await
                 .map_err(|error| {
@@ -317,10 +334,10 @@ impl ModelInstances {
     }
 
     fn target(&self, model_id: &str) -> Result<ResolvedResidencyTarget, InventoryError> {
-        let model_id = model_id
-            .parse::<ModelId>()
-            .map_err(|error| InventoryError::InvalidId(error.to_string()))?;
-        let model_id = self.environment.model_variants.canonical_model_id(model_id)?;
+        let model_id = self
+            .environment
+            .model_variants
+            .resolve_model_id(model_id)?;
         let configuration = self.environment.model_variants.serving_configuration(&model_id)?;
         Ok(residency_target(model_id, configuration))
     }
@@ -368,11 +385,11 @@ impl magnitude_service_api::ModelInstanceController for ModelInstances {
     }
 }
 
-impl CatalogModelOptimizer for ModelInstances {
-    fn optimize_catalog_model(
+impl ModelOptimizer for ModelInstances {
+    fn optimize_model(
         &self,
         model_id: ModelId,
-        progress: Box<dyn Fn(CatalogOptimizationProgress) + Send + Sync>,
+        progress: Box<dyn Fn(ModelOptimizationProgress) + Send + Sync>,
     ) -> BoxFuture<'static, ()> {
         let environment = Arc::clone(&self.environment);
         let preparations = self.preparations.clone();
@@ -382,8 +399,8 @@ impl CatalogModelOptimizer for ModelInstances {
     }
 }
 
-impl CatalogPackageRemover for ModelInstances {
-    fn remove_catalog_packages(
+impl PackageRemover for ModelInstances {
+    fn remove_packages(
         &self,
         package_ids: Vec<ModelPackageId>,
         loaded: LoadedPackages,
@@ -435,25 +452,13 @@ fn served_profile(
     model_id: &ModelId,
     profile: &ServingProfile,
 ) -> ServedProfile {
-    let entries = [&snapshot.catalog, &snapshot.custom]
-        .into_iter()
-        .flat_map(|domain| match domain {
-            ModelAssessmentDomainSnapshot::Available { entries, .. } => entries.as_slice(),
-            ModelAssessmentDomainSnapshot::Pending { .. } => &[],
-        })
-        .filter(|entry| entry.subject.model_id() == model_id)
-        // A catalog model is served as its effective selection; its desired one may be another
-        // bundle at the same profile.
-        .filter(|entry| {
-            !matches!(
-                entry.subject,
-                ModelAssessmentSubject::Catalog {
-                    selection: CatalogModelSelection::Desired,
-                    ..
-                }
-            )
-        })
-        .collect::<Vec<_>>();
+    let entries = match &snapshot.models {
+        ModelAssessmentDomainSnapshot::Available { entries, .. } => entries.as_slice(),
+        ModelAssessmentDomainSnapshot::Pending { .. } => &[],
+    }
+    .iter()
+    .filter(|entry| entry.subject.model_id() == model_id)
+    .collect::<Vec<_>>();
     let assessed = entries
         .iter()
         .filter_map(|entry| match &entry.state {
@@ -643,11 +648,14 @@ fn preview_failure<S: StoredRecords>(
         PreviewError::Unsupported(_) => ("unsupported_model", false),
         PreviewError::Device(_) => ("device_unavailable", true),
         PreviewError::MemoryObservationUnavailable { .. } => ("memory_observation_unavailable", true),
-        PreviewError::InsufficientMemory(memory) => {
-            return ModelOperationFailure::MemoryShortage(MemoryShortage::Blocked {
-                required_bytes: memory.required,
-                available_bytes: memory.available,
-            });
+        PreviewError::InsufficientMemory { store, memory } => {
+            return ModelOperationFailure::MemoryShortage {
+                store: store.clone(),
+                shortage: MemoryShortage::Blocked {
+                    required_bytes: memory.required,
+                    available_bytes: memory.available,
+                },
+            };
         }
         PreviewError::WeightBound(bound) => return ModelOperationFailure::WeightBound(*bound),
         PreviewError::PricesPending { .. } => {
@@ -670,11 +678,14 @@ fn load_failure<S: StoredRecords>(
 ) -> ModelOperationFailure {
     let retryable = error.retryable();
     let code = match &error {
-        LoadError::InsufficientMemory { memory, .. } => {
-            return ModelOperationFailure::MemoryShortage(MemoryShortage::Blocked {
-                required_bytes: memory.required,
-                available_bytes: memory.available,
-            });
+        LoadError::InsufficientMemory { store, memory, .. } => {
+            return ModelOperationFailure::MemoryShortage {
+                store: store.clone(),
+                shortage: MemoryShortage::Blocked {
+                    required_bytes: memory.required,
+                    available_bytes: memory.available,
+                },
+            };
         }
         LoadError::WeightBound(bound) => return ModelOperationFailure::WeightBound(*bound),
         LoadError::Artifact(_) => "invalid_model_package",
@@ -821,7 +832,125 @@ fn ratio(completed: u64, total: u64) -> f32 {
     (completed as f64 / total as f64).min(1.0) as f32
 }
 
+async fn preview_with_settle<T, F, Fut>(
+    last_release: Option<tokio::time::Instant>,
+    mut run_preview: F,
+) -> Result<T, PreviewError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, PreviewError>>,
+{
+    let settle_until = last_release.map(|released| released + POST_RELEASE_MEMORY_SETTLE);
+    loop {
+        match run_preview().await {
+            Ok(plan) => return Ok(plan),
+            Err(error @ PreviewError::InsufficientMemory { .. }) => {
+                let Some(deadline) = settle_until else {
+                    return Err(error);
+                };
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Err(error);
+                }
+                tokio::time::sleep((deadline - now).min(POST_RELEASE_MEMORY_SETTLE_POLL)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn release_worker_process(
+    worker: &dyn ResidencyWorker,
+    interrupt_immediately: bool,
+    interruption: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(), ModelOperationFailure> {
+    // Shutdown first in every case: the worker ends its open requests with
+    // `ModelUnloaded { Shutdown }` (`model_instance_stopped`), then its process ends. An
+    // interrupted release bounds its answer and post-answer exit by the short bound instead of
+    // the graceful one.
+    worker.shutdown();
+    let mut interrupted = interrupt_immediately;
+    let bound = |interrupted: bool| {
+        if interrupted {
+            INTERRUPTED_ANSWER
+        } else {
+            GRACEFUL_EXIT
+        }
+    };
+    let mut deadline = tokio::time::Instant::now() + bound(interrupted);
+    let mut answered = false;
+    let mut killed = false;
+    loop {
+        match worker.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {
+                if !answered && worker.answered_shutdown() {
+                    answered = true;
+                    // Once the worker answers `Unloaded`, bound how long it may linger in
+                    // post-answer teardown before force-killing it so a wedged cleanup cannot
+                    // hold residency in `Stopping` forever.
+                    deadline = tokio::time::Instant::now() + bound(interrupted);
+                }
+                if killed || tokio::time::Instant::now() < deadline {
+                    tokio::select! {
+                        biased;
+                        changed = interruption.changed() => {
+                            if changed.is_ok() && *interruption.borrow() {
+                                interrupted = true;
+                                deadline = deadline.min(
+                                    tokio::time::Instant::now() + INTERRUPTED_ANSWER,
+                                );
+                            }
+                        }
+                        () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+                    }
+                } else {
+                    let reason = if answered {
+                        "inference worker did not exit after answering its shutdown"
+                    } else {
+                        "inference worker did not answer its shutdown"
+                    };
+                    match worker.terminate("worker_unresponsive", reason) {
+                        Ok(()) => killed = true,
+                        Err(error) => {
+                            return Err(ModelOperationFailure::new(
+                                "worker_retirement_failed",
+                                format!("the inference worker could not be killed: {error}"),
+                                true,
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                if let Err(kill) = worker.terminate(
+                    "worker_monitor_failed",
+                    "failed to observe inference worker during shutdown",
+                ) {
+                    tracing::error!(error = %kill, "the inference worker could not be killed");
+                }
+                return Err(ModelOperationFailure::new(
+                    "worker_monitor_failed",
+                    format!("failed to observe inference worker during shutdown: {error}"),
+                    true,
+                ));
+            }
+        }
+    }
+}
+
 impl EngineResidency {
+    async fn preview_for_load(
+        &self,
+        resolved: &Arc<ResolvedConfiguration>,
+    ) -> Result<LoadPreview, PreviewError> {
+        let last_release = *self.last_release.lock().expect("last release");
+        preview_with_settle(last_release, || {
+            seismic::reset_host_sample_history();
+            preview(&self.environment.catalog, resolved)
+        })
+        .await
+    }
     fn progress(
         &self,
         instance_id: &ModelInstanceId,
@@ -888,12 +1017,13 @@ impl EngineResidency {
             if let Some(assessor) = &environment.assessor {
                 assessor.release_caches();
             }
+            seismic::reset_host_sample_history();
             let resolved = Arc::new(environment.configurations.resolve(&configuration).await?);
             let manifest = resolved.manifest.clone();
             let bundle_key = servable_model_bundle_key_for_bundle(&configuration.bundle);
 
             let ((worker, connection), preview, _device) = run_priced(
-                || preview(&environment.catalog, &resolved.configuration),
+                || self.preview_for_load(&resolved.configuration),
                 || {
                     settle_prices(
                         &environment.device,
@@ -1155,59 +1285,17 @@ impl ModelResidencyDriver for EngineResidency {
         let (interrupt, mut interruption) = tokio::sync::watch::channel(interrupt_immediately);
         let control = ReleaseControl::new(interrupt, Arc::clone(&worker));
         let notifier = self.client.notifier();
+        let last_release = Arc::clone(&self.last_release);
         magnitude_service_utils::owner::spawn("a worker's release", async move {
-            // Shutdown first in every case: the worker ends its open requests with
-            // `ModelUnloaded { Shutdown }` (`model_instance_stopped`), then its process ends. An
-            // interrupted release bounds its answer by the short bound instead of the graceful
-            // one.
-            worker.shutdown();
-            let mut deadline = tokio::time::Instant::now() + if interrupt_immediately { INTERRUPTED_ANSWER } else { GRACEFUL_EXIT };
-            // Once it answered, or once killed, the worker is polled until the kernel reaps it,
-            // however long that takes: the release ends only with its retirement shown, and
-            // nothing waits on it.
-            let mut killed = false;
-            let result = loop {
-                match worker.try_wait() {
-                    Ok(Some(_)) => break Ok(()),
-                    Ok(None) if killed || worker.answered_shutdown() || tokio::time::Instant::now() < deadline => {
-                        tokio::select! {
-                            biased;
-                            changed = interruption.changed() => {
-                                if changed.is_ok() && *interruption.borrow() {
-                                    deadline = deadline.min(tokio::time::Instant::now() + INTERRUPTED_ANSWER);
-                                }
-                            }
-                            () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
-                        }
-                    }
-                    Ok(None) => match worker.terminate(
-                        "worker_unresponsive",
-                        "inference worker did not answer its shutdown",
-                    ) {
-                        Ok(()) => killed = true,
-                        Err(error) => {
-                            break Err(ModelOperationFailure::new(
-                                "worker_retirement_failed",
-                                format!("the inference worker could not be killed: {error}"),
-                                true,
-                            ));
-                        }
-                    },
-                    Err(error) => {
-                        if let Err(kill) = worker.terminate(
-                            "worker_monitor_failed",
-                            "failed to observe inference worker during shutdown",
-                        ) {
-                            tracing::error!(error = %kill, "the inference worker could not be killed");
-                        }
-                        break Err(ModelOperationFailure::new(
-                            "worker_monitor_failed",
-                            format!("failed to observe inference worker during shutdown: {error}"),
-                            true,
-                        ));
-                    }
-                }
-            };
+            let result = release_worker_process(
+                worker.as_ref(),
+                interrupt_immediately,
+                &mut interruption,
+            )
+            .await;
+            if result.is_ok() {
+                *last_release.lock().expect("last release") = Some(tokio::time::Instant::now());
+            }
             notifier.send(ResidencyNotification::ReleaseFinished {
                 instance_id,
                 result,
@@ -1293,7 +1381,7 @@ impl From<ModelOperationFailure> for InventoryError {
 mod tests {
     use super::*;
 
-    const MODEL: &str = "qwen3.5-4b:gguf:q4";
+    const MODEL: &str = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf";
 
     #[derive(Clone)]
     enum TestRecords {
@@ -1532,12 +1620,15 @@ mod tests {
                 let busy = job_holding_vram.load(Ordering::Acquire);
                 async move {
                     if busy {
-                        Err(PreviewError::InsufficientMemory(
-                            magnitude_engine::error::InsufficientMemory {
+                        Err(PreviewError::InsufficientMemory {
+                            store: seismic::StoreIdentity::DeviceMemory(
+                                seismic::PhysicalIdentity::Uuid([7; 16]),
+                            ),
+                            memory: magnitude_engine::error::InsufficientMemory {
                                 required: 10 << 30,
                                 available: 2 << 30,
                             },
-                        ))
+                        })
                     } else {
                         Ok("clean-plan")
                     }
@@ -1612,15 +1703,14 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "revision": 1,
             "environmentId": "environment",
-            "catalog": {
+            "models": {
                 "_tag": "Available",
                 "sourceRevision": 1,
                 "entries": [{
-                    "subject": { "_tag": "Catalog", "modelId": model, "selection": "Effective" },
+                    "subject": { "modelId": model },
                     "state": state,
                 }],
             },
-            "custom": { "_tag": "Pending", "sourceRevision": 0 },
             "measurement": { "_tag": "Unmeasured" },
         }))
         .expect("assessment snapshot")
@@ -1688,28 +1778,6 @@ mod tests {
     }
 
     #[test]
-    fn a_catalog_load_serves_its_effective_selection() {
-        let mut snapshot = snapshot(MODEL, fits(262_144, 131_072));
-        let ModelAssessmentDomainSnapshot::Available { entries, .. } = &mut snapshot.catalog else {
-            unreachable!()
-        };
-        let mut desired = entries[0].clone();
-        desired.subject = ModelAssessmentSubject::Catalog {
-            model_id: model_id(MODEL),
-            selection: CatalogModelSelection::Desired,
-        };
-        if let ModelAssessmentEntryState::Assessed { profiles, .. } = &mut desired.state {
-            profiles[0] = serde_json::from_value(fits(262_144, 32_768)).unwrap();
-        }
-        entries.insert(0, desired);
-        let ServedProfile::Served(served) = served_profile(&snapshot, &model_id(MODEL), &CEILING)
-        else {
-            panic!("expected the served profile");
-        };
-        assert_eq!(served.context_length, 131_072);
-    }
-
-    #[test]
     fn a_load_waits_for_its_assessment() {
         let pending = |snapshot: &ModelAssessmentsSnapshot| {
             matches!(
@@ -1718,7 +1786,7 @@ mod tests {
             )
         };
         assert!(pending(&snapshot_in(MODEL, serde_json::json!({ "_tag": "Assessing" }))));
-        assert!(pending(&snapshot("other:gguf:q4", does_not_fit(262_144, 1))));
+        assert!(pending(&snapshot("hf:test/other/other-q4.gguf", does_not_fit(262_144, 1))));
         // A verdict for another profile only, with no assessment to come, leaves nothing to wait
         // for; nor does a failed one.
         assert!(matches!(
@@ -1966,5 +2034,190 @@ mod tests {
             }),
             None
         );
+    }
+
+    fn test_insufficient_memory() -> PreviewError {
+        PreviewError::InsufficientMemory {
+            store: seismic::StoreIdentity::HostRam,
+            memory: magnitude_engine::error::InsufficientMemory {
+                required: 8 << 30,
+                available: 4 << 30,
+            },
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preview_with_settle_retries_shortage_after_recent_release_and_succeeds() {
+        let released = tokio::time::Instant::now();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let result = preview_with_settle(Some(released), || {
+            let attempts = std::sync::Arc::clone(&attempts);
+            async move {
+                let n = attempts.fetch_add(1, Ordering::AcqRel) + 1;
+                if n < 4 {
+                    Err(test_insufficient_memory())
+                } else {
+                    Ok("planned")
+                }
+            }
+        })
+        .await;
+        assert_eq!(result.expect("succeeds once memory settles"), "planned");
+        assert_eq!(attempts.load(Ordering::Acquire), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preview_with_settle_does_not_retry_without_recent_release_or_on_other_errors() {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let result: Result<(), PreviewError> = preview_with_settle(None, || {
+            let attempts = std::sync::Arc::clone(&attempts);
+            async move {
+                attempts.fetch_add(1, Ordering::AcqRel);
+                Err(test_insufficient_memory())
+            }
+        })
+        .await;
+        assert!(matches!(result, Err(PreviewError::InsufficientMemory { .. })));
+        assert_eq!(attempts.load(Ordering::Acquire), 1);
+
+        let released = tokio::time::Instant::now();
+        tokio::time::advance(POST_RELEASE_MEMORY_SETTLE + std::time::Duration::from_millis(1)).await;
+        let expired_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let expired: Result<(), PreviewError> = preview_with_settle(Some(released), || {
+            let attempts = std::sync::Arc::clone(&expired_attempts);
+            async move {
+                attempts.fetch_add(1, Ordering::AcqRel);
+                Err(test_insufficient_memory())
+            }
+        })
+        .await;
+        assert!(matches!(expired, Err(PreviewError::InsufficientMemory { .. })));
+        assert_eq!(expired_attempts.load(Ordering::Acquire), 1);
+
+        let recent = tokio::time::Instant::now();
+        let other_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let other: Result<(), PreviewError> = preview_with_settle(Some(recent), || {
+            let attempts = std::sync::Arc::clone(&other_attempts);
+            async move {
+                attempts.fetch_add(1, Ordering::AcqRel);
+                Err(PreviewError::Internal {
+                    reason: "bad config".into(),
+                })
+            }
+        })
+        .await;
+        assert!(matches!(other, Err(PreviewError::Internal { .. })));
+        assert_eq!(other_attempts.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preview_with_settle_gives_up_when_shortage_persists_past_window() {
+        let released = tokio::time::Instant::now();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let result: Result<(), PreviewError> = preview_with_settle(Some(released), || {
+            let attempts = std::sync::Arc::clone(&attempts);
+            async move {
+                attempts.fetch_add(1, Ordering::AcqRel);
+                Err(test_insufficient_memory())
+            }
+        })
+        .await;
+        assert!(matches!(result, Err(PreviewError::InsufficientMemory { .. })));
+        assert!(attempts.load(Ordering::Acquire) > 1);
+        assert!(released.elapsed() >= POST_RELEASE_MEMORY_SETTLE);
+    }
+
+    struct HangingShutdownWorker {
+        answered: std::sync::atomic::AtomicBool,
+        exited: std::sync::atomic::AtomicBool,
+        shutdown_calls: AtomicU64,
+        terminate_calls: AtomicU64,
+    }
+
+    impl HangingShutdownWorker {
+        fn new(answered: bool) -> Self {
+            Self {
+                answered: std::sync::atomic::AtomicBool::new(answered),
+                exited: std::sync::atomic::AtomicBool::new(false),
+                shutdown_calls: AtomicU64::new(0),
+                terminate_calls: AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl ResidencyWorker for HangingShutdownWorker {
+        fn pid(&self) -> Option<u32> {
+            None
+        }
+
+        fn try_wait(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            #[cfg(unix)]
+            use std::os::unix::process::ExitStatusExt;
+            #[cfg(windows)]
+            use std::os::windows::process::ExitStatusExt;
+            Ok(self
+                .exited
+                .load(Ordering::Acquire)
+                .then(|| std::process::ExitStatus::from_raw(0)))
+        }
+
+        fn terminate(&self, _code: &str, _reason: &str) -> std::io::Result<()> {
+            self.terminate_calls.fetch_add(1, Ordering::AcqRel);
+            self.exited.store(true, Ordering::Release);
+            Ok(())
+        }
+
+        fn shutdown(&self) {
+            self.shutdown_calls.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn answered_shutdown(&self) -> bool {
+            self.answered.load(Ordering::Acquire)
+        }
+
+        fn loss(&self, error: &dyn std::fmt::Display) -> String {
+            error.to_string()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_worker_process_force_kills_worker_that_hangs_after_answering_shutdown() {
+        let worker = HangingShutdownWorker::new(true);
+        let (_tx, mut rx) = tokio::sync::watch::channel(false);
+        let start = tokio::time::Instant::now();
+        release_worker_process(&worker, false, &mut rx)
+            .await
+            .expect("worker force-killed and retired");
+        assert_eq!(worker.shutdown_calls.load(Ordering::Acquire), 1);
+        assert_eq!(worker.terminate_calls.load(Ordering::Acquire), 1);
+        assert!(start.elapsed() >= GRACEFUL_EXIT);
+
+        // Escalated/interrupted release uses the shorter bound after answering shutdown.
+        let fast_worker = HangingShutdownWorker::new(true);
+        let (_tx2, mut rx2) = tokio::sync::watch::channel(true);
+        let start = tokio::time::Instant::now();
+        release_worker_process(&fast_worker, true, &mut rx2)
+            .await
+            .expect("interrupted worker force-killed promptly");
+        assert_eq!(fast_worker.terminate_calls.load(Ordering::Acquire), 1);
+        assert!(start.elapsed() >= INTERRUPTED_ANSWER);
+        assert!(start.elapsed() < GRACEFUL_EXIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_worker_process_does_not_kill_worker_that_exits_promptly_after_answering() {
+        let worker = Arc::new(HangingShutdownWorker::new(false));
+        let (_tx, mut rx) = tokio::sync::watch::channel(false);
+        let worker_bg = Arc::clone(&worker);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            worker_bg.answered.store(true, Ordering::Release);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            worker_bg.exited.store(true, Ordering::Release);
+        });
+        release_worker_process(worker.as_ref(), false, &mut rx)
+            .await
+            .expect("clean exit");
+        assert_eq!(worker.terminate_calls.load(Ordering::Acquire), 0);
     }
 }

@@ -13,11 +13,12 @@ typedef activation::Act activation_element;
 // The down weight's operand rows (the product rows, or NVFP4 operands): the
 // GEMV row classes form them while staging, the stage launch into the
 // scratch every other form reads.
-constant constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4;
-typedef projection::operands<NVFP4> Operands;
+constant constexpr int OPERAND_RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
+typedef projection::operands<OPERAND_RECIPE> Operands;
 
 #define PROJECTION_ARGUMENTS                                                            \
     device const float *residual [[buffer(SEISMIC_BUFFER_RESIDUAL)]],                   \
+    device const float *inject [[buffer(SEISMIC_BUFFER_INJECT)]],                       \
     device const uchar *product [[buffer(SEISMIC_BUFFER_PRODUCT)]],                     \
     device uchar *staged [[buffer(SEISMIC_BUFFER_SCRATCH_STAGED)]],                     \
     device const uchar *down_weight [[buffer(SEISMIC_BUFFER_DOWN_WEIGHT)]],             \
@@ -40,18 +41,21 @@ typedef projection::operands<NVFP4> Operands;
     device const float *down_bound [[buffer(SEISMIC_BUFFER_DOWN_BOUND)]],               \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
+typedef projection::OutputOf<activation_element, projection::SelectedRows, SEISMIC_DIM_SN,
+    SEISMIC_DIM_IN != 0, (SEISMIC_DIM_IN > SEISMIC_DIM_SN)> output_join;
+
 // `raw` is the product rows; `in` the rows every form past the GEMV reads.
 #define PROJECTION_OPERANDS(group)                                                      \
     const uint m = uint(SEISMIC_DIM_O), n = uint(SEISMIC_DIM_H), k = uint(SEISMIC_DIM_F); \
     const projection::Plain<activation_element, projection::AllRows> raw{product, SEISMIC_PRODUCT_STRIDE_0, \
         SEISMIC_PRODUCT_STRIDE_1, uint(SEISMIC_DIM_F), {}};                             \
-    const projection::Plain<activation_element, projection::AllRows> in = NVFP4         \
+    const projection::Plain<activation_element, projection::AllRows> in = (OPERAND_RECIPE != 0) \
         ? projection::Plain<activation_element, projection::AllRows>{staged, SEISMIC_DIM_F, 1, uint(SEISMIC_DIM_F), {}} \
         : raw;                                                                          \
     const auto out = projection::scaling<(SEISMIC_DIM_DS != 0)>::wrap(                  \
-        projection::Residual<activation_element, projection::SelectedRows>{element::Out<element::F32>(result_cells), \
+        output_join::make(element::Out<element::F32>(result_cells),                     \
             SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, residual, SEISMIC_RESIDUAL_STRIDE_0, \
-            SEISMIC_RESIDUAL_STRIDE_1, {out_rows}},                                     \
+            SEISMIC_RESIDUAL_STRIDE_1, {out_rows}, inject, SEISMIC_INJECT_STRIDE_0, n), \
         projection::scale_factor(down_scale, SEISMIC_DIM_DS, 0, 0), 1.0f);              \
     projection::Weights<packets::W0> w{{down_weight, KERNEL_W0_LAYOUT(SEISMIC_DIM_F), uint(SEISMIC_DIM_F)}}
 
@@ -63,7 +67,7 @@ kernel void dense_output_stage(PROJECTION_ARGUMENTS,
     uint thread_index [[thread_index_in_threadgroup]]) {
     PROJECTION_NORMALIZE_SHARED(maxima);
     PROJECTION_OPERANDS(0u);
-    projection::operands<true>::form<256>(raw, item, staged, uint(SEISMIC_DIM_F), maxima, thread_index);
+    projection::operands<OPERAND_RECIPE>::form<256>(raw, item, staged, uint(SEISMIC_DIM_F), maxima, thread_index);
 }
 #endif
 

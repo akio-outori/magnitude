@@ -8,7 +8,6 @@
 //! granule at a time.
 
 use super::*;
-use crate::memory::supply::Ceiling;
 use seismic::memory::Wiring;
 use std::sync::Mutex as Lock;
 use std::time::{Duration, Instant};
@@ -655,7 +654,7 @@ fn wired_stays_under_the_ceiling() {
     os.wired = Some((40 * GB, 6 * GB));
     os.hot = 4 * GB;
     let mut machine = filled(os, 0);
-    let reserve = Ceiling::execution_reserve_for(40 * GB);
+    let reserve = 0u64;
     let cushion = GRANULE;
     for _ in 0..10 {
         machine.step(300);
@@ -863,7 +862,7 @@ fn wired(machine: &Machine) -> (Option<u64>, Option<u64>) {
 /// (with `wired_rise` applied to growth targets rather than baked into `grant`).
 #[test]
 fn only_wired_memory_is_the_processs_in_the_wire_count() {
-    let reserve = Ceiling::execution_reserve_for(40 * GB);
+    let reserve = 0u64;
     let mut os = Os::new();
     os.wired = Some((40 * GB, 6 * GB));
     os.hot = 4 * GB;
@@ -976,7 +975,7 @@ fn an_exact_count_leaves_no_bytes_unobserved_but_an_accounting_error() {
 /// snapshot.
 #[test]
 fn a_wire_count_short_of_the_processs_is_a_shortfall() {
-    let reserve = Ceiling::execution_reserve_for(40 * GB);
+    let reserve = 0u64;
     let mut os = Os::new();
     os.wired = Some((40 * GB, 0));
     let mut machine = Machine::load(os, 20 * GB, 0);
@@ -1004,7 +1003,7 @@ fn a_wire_count_short_of_the_processs_is_a_shortfall() {
 /// idle for 3 s.
 #[test]
 fn an_idle_span_past_the_residency_lapse_moves_nothing() {
-    let reserve = Ceiling::execution_reserve_for(40 * GB);
+    let reserve = 0u64;
     let mut os = Os::new();
     os.wired = Some((40 * GB, 6 * GB));
     os.hot = 4 * GB;
@@ -1199,15 +1198,17 @@ fn macos_desktop_load_and_background_app_dynamics() {
     let at = machine.at();
     machine.os.grow(at, 13 * GB, Wiring::Wired);
 
-    // Fill bank smoothly into remaining headroom including cold.
+    // Wired Metal elastic bank is unreclaimable host RAM: it must NOT wire into
+    // `cold_reclaimable` when immediate supply (12 GB) is already consumed by
+    // the 13 GB committed load.
     for _ in 0..5 {
-        if machine.bank_bytes() >= 6 * GB {
-            break;
-        }
         machine.step(SNAPSHOT_MS);
     }
-    let bank_before = machine.bank_bytes();
-    assert!(bank_before >= 6 * GB, "bank grows cleanly into cold headroom ({bank_before})");
+    assert_eq!(
+        machine.bank_bytes(),
+        0,
+        "wired Metal bank must not grow into cold_reclaimable when immediate supply is exhausted"
+    );
 
     // Background Electron/Safari lazy decompressions (20 MB/s) + single 160 MB spike + 4 GB exit wakeup!
     for _ in 0..5 {
@@ -1222,13 +1223,17 @@ fn macos_desktop_load_and_background_app_dynamics() {
     assert_eq!(machine.ledger.estimate().cap(), None, "one-shot wakeup never sets B");
 
     // App frees 4 GB while triggering 4 GB of OS decompressions (PID 1441 10:25:04 scenario).
+    // Now real immediate supply exceeds committed + pinned_reserve, so the bank grows cleanly.
     machine.os.harm += (4 * GB) / PAGE;
     machine.os.hot -= 4 * GB;
     machine.step(1000);
     assert_eq!(machine.ledger.estimate().cap(), None, "exogenous release with decompressions never panics");
 
-    // Re-fill bank to new room and confirm ±80 MB GC jitter produces zero resize ping-pong.
-    machine.step(SNAPSHOT_MS);
+    // Re-fill bank into real freed headroom and confirm ±80 MB GC jitter produces zero resize ping-pong.
+    for _ in 0..5 {
+        machine.step(SNAPSHOT_MS);
+    }
+    assert!(machine.bank_bytes() > 0, "bank grows cleanly once real immediate supply is freed");
     let settled_resizes = machine.resizes;
     let settled_bank = machine.bank_bytes();
     for tick in 0..10 {

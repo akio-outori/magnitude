@@ -33,6 +33,7 @@ use std::ops::Range;
 pub struct TargetKernels {
     pub(super) residual_features: Option<NativeKernel<feature_rows::Entry>>,
     pub(super) embedding: HashMap<EmbeddingBinding, NativeKernel<embedding_rows::Entry>>,
+    pub(super) entry_norm: HashMap<seismic::Element, NativeKernel<post_norm_residual::Entry>>,
     pub(super) attention: HashMap<AttentionBinding, AttentionKernels>,
     pub(super) recurrent: HashMap<RecurrentBinding, RecurrentKernels>,
     pub(super) state_space: HashMap<StateSpaceBinding, StateSpaceKernels>,
@@ -468,6 +469,7 @@ pub enum ReadoutHeadKernels {
 /// A progressive head's certified levels and its full exact pass.
 #[derive(Clone, Debug)]
 pub struct ProgressiveReadoutKernels {
+    pub depth: magnitude_family_contracts::ProgressiveCodeDepth,
     pub top: NativeKernel<readout_top_rows::Entry>,
     pub refine: NativeKernel<readout_refine_rows::Entry>,
     pub exact: NativeKernel<readout_exact_rows::Entry>,
@@ -715,6 +717,52 @@ impl<E: Entry> RangedKernels<E> {
             .find(|(range, _)| rows.at_least(range.start))
             .map_or(&self.parts[0].1, |(_, kernel)| kernel)
     }
+
+    /// The kernel of the range a static row count `rows` lies in.
+    ///
+    /// # Panics
+    ///
+    /// If `rows` lies outside every part's half-open range `[start, end)`.
+    pub fn for_static_rows(&self, rows: u64) -> &NativeKernel<E> {
+        self.parts
+            .iter()
+            .find(|(range, _)| range.contains(&rows))
+            .map(|(_, kernel)| kernel)
+            .unwrap_or_else(|| {
+                let covered: Vec<_> = self
+                    .parts
+                    .iter()
+                    .map(|(range, _)| format!("{}..{}", range.start, range.end))
+                    .collect();
+                panic!(
+                    "RangedKernels::for_static_rows: rows={rows} lies outside covered ranges [{}]",
+                    covered.join(", ")
+                );
+            })
+    }
+}
+
+/// Lookup key for a prepared `project_rows` kernel: `(A, W, Y, G, K, N, WS, WB)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ProjectRowsKey {
+    pub activation: seismic::Element,
+    pub weight: seismic::Element,
+    pub output: seismic::Element,
+    pub groups: u64,
+    pub k: u64,
+    pub n: u64,
+    pub scale_extent: u64,
+    pub bound_extent: u64,
+}
+
+/// Lookup key for a prepared `project_segments` kernel (2-way, 3-way, or 4-way
+/// segmented plain projection sharing one entry; unused segments have `n = 0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ProjectSegmentsKey {
+    pub activation: seismic::Element,
+    pub output: seismic::Element,
+    pub k: u64,
+    pub segments: [(seismic::Element, u64, u64, u64); 4],
 }
 
 /// What attends a dense history's decode row classes

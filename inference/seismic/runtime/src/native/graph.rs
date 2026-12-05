@@ -378,35 +378,35 @@ fn validate_stores<R: AsRef<[Option<NativeTensorSpec>]>>(
 }
 
 /// The forms of an operand a carry holds ([`OperandCarry`]): its formed
-/// F32 rows always, under the NVFP4 operand transform where `nvfp4`, and its
-/// Q8 blocks where `quantized`. They are the forms its readers' kernels
-/// take, so only a graph of kernels names them
-/// (`NativeGraphDraft::carry_out`, `carry_in`): its seal writes them into
-/// its producers' emission words and holds its readers to them. A carry's
-/// ports, and every byte a graph reserves for it, are the same in each
-/// ([`operand_carry_ports`]), so a graph built to be sized names none.
+/// F32 rows always, under operand recipe `recipe`, and its Q8 blocks where
+/// `quantized`. They are the forms its readers' kernels take, so only a
+/// graph of kernels names them (`NativeGraphDraft::carry_out`, `carry_in`):
+/// its seal writes them into its producers' emission words and holds its
+/// readers to them. A carry's ports, and every byte a graph reserves for
+/// it, are the same in each ([`operand_carry_ports`]), so a graph built to
+/// be sized names none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OperandForms {
     pub quantized: bool,
-    pub nvfp4: bool,
+    pub recipe: seismic_lang::registry::OperandRecipe,
 }
 
 impl OperandForms {
     /// The emission word (`abi::emitted_word`) of a producer's buffer of
     /// these forms: its rows (`rows`) or its Q8 blocks.
     fn word(self, rows: bool) -> u64 {
-        emission_word(rows, rows || self.quantized, self.nvfp4)
+        emission_word(rows, rows || self.quantized, self.recipe)
     }
 
     /// Whether a reader's buffer of a carry in these forms, its rows
     /// (`rows`) or its Q8 blocks, standing as `at` at its call, reads what
-    /// the carry holds: its rows formed under the same transform, by a
-    /// reader that also reads the carry's Q8 blocks where it holds them
-    /// (`blocks`: whether the reader reads any); its Q8 blocks formed
-    /// exactly where the carry holds them.
+    /// the carry holds: its rows formed under the same recipe, by a reader
+    /// that also reads the carry's Q8 blocks where it holds them (`blocks`:
+    /// whether the reader reads any); its Q8 blocks formed exactly where the
+    /// carry holds them.
     fn read_by(self, rows: bool, at: FormedAt, blocks: bool) -> bool {
         match rows {
-            true => at.formed && at.nvfp4 == self.nvfp4 && (blocks || !self.quantized),
+            true => at.formed && at.recipe == self.recipe && (blocks || !self.quantized),
             false => at.formed == self.quantized,
         }
     }
@@ -414,13 +414,13 @@ impl OperandForms {
 
 /// The emission word of a producer's operand buffer, its rows (`rows`) or
 /// its Q8 blocks, which a consumer reads: 0 where the consumer does not
-/// form it (`formed`); Q8 blocks 1; rows bit 0 to emit, bit 1 where they
-/// take the NVFP4 operand transform (`nvfp4`).
-fn emission_word(rows: bool, formed: bool, nvfp4: bool) -> u64 {
+/// form it (`formed`); Q8 blocks 1; rows bit 0 to emit, bits 1.. for the
+/// operand recipe code (`OperandRecipe::code`).
+fn emission_word(rows: bool, formed: bool, recipe: seismic_lang::registry::OperandRecipe) -> u64 {
     match (formed, rows) {
         (false, _) => 0,
         (true, false) => 1,
-        (true, true) => 1 | (u64::from(nvfp4) << 1),
+        (true, true) => 1 | (recipe.code() << 1),
     }
 }
 
@@ -1019,7 +1019,7 @@ impl NativeGraphDraft {
                     unreachable!("a paired consumer's buffer is a formed operand");
                 };
                 if left_out.contains(&(formation as usize)) {
-                    emitting.push((pair.producer, pair.emitted, emission_word(rows, at.formed, at.nvfp4)));
+                    emitting.push((pair.producer, pair.emitted, emission_word(rows, at.formed, at.recipe)));
                 }
             }
             for &launch in &left_out {
@@ -1042,7 +1042,9 @@ impl NativeGraphDraft {
             })
             .try_fold(GraphCensus::default(), GraphCensus::plus)
             .expect("a graph's launch census fits u64");
-        let recorded = recorded_census(backend, shaped.len(), launches, &self.timelines, &self.marks);
+        let upload_mirror = self.device.mirrors_upload_to_device()
+            && self.ports.iter().any(|port| port.owned_input);
+        let recorded = recorded_census(backend, shaped.len(), launches, &self.timelines, &self.marks, upload_mirror);
         let storage = if let Some(layout) = &self.layout {
             layout
                 .storage_for(&self.ports, &planned, &links, &results, &self.exports, &self.stores)
@@ -1565,6 +1567,7 @@ pub fn recorded_census_of(
     backend: BackendName,
     nodes: &[(usize, usize, usize)],
     timelines: &[TimelineNode],
+    upload_mirror: bool,
 ) -> GraphCensus {
     let launches = nodes
         .iter()
@@ -1577,7 +1580,11 @@ pub fn recorded_census_of(
         .try_fold(GraphCensus::default(), GraphCensus::plus)
         .expect("a graph's launch census fits u64");
     let (graphs, held) = match backend {
-        BackendName::Cuda => (0, timelines.iter().map(|&node| super::cuda::timeline_nodes(node)).sum()),
+        BackendName::Cuda => (
+            0,
+            timelines.iter().map(|&node| super::cuda::timeline_nodes(node)).sum::<u64>()
+                + u64::from(!nodes.is_empty() && upload_mirror),
+        ),
         BackendName::Vulkan | BackendName::Metal | BackendName::Cpu => (timelines.len() as u64, 0),
     };
     GraphCensus { graphs: 1 + graphs, launches: launches.launches + held, ..launches }
@@ -1723,9 +1730,11 @@ pub fn topology_heap_of(
 /// What recording one run of a graph takes on `backend`, given the summed
 /// active-launch census `launches` across its `nodes` nodes:
 /// - On CUDA: one graph when `nodes > 0`, with a node for each active
-///   launch, each span mark inside `(1..nodes)`, and the nodes of each
-///   timeline node inside `(1..nodes)` (`cuda::timeline_nodes`), matching
-///   [`NativeGraphPlan::run_graphs`] exactly.
+///   launch, the leading upload-mirror memcpy node when `upload_mirror`
+///   (`DirectGraphBuilder::upload`), each span mark inside `(1..nodes)`,
+///   and the nodes of each timeline node inside `(1..nodes)`
+///   (`cuda::timeline_nodes`), matching [`NativeGraphPlan::run_graphs`]
+///   exactly.
 /// - On Vulkan, Metal and CPU: one graph plus one per timeline boundary,
 ///   holding only the active launches and their argument bytes.
 fn recorded_census(
@@ -1734,6 +1743,7 @@ fn recorded_census(
     launches: GraphCensus,
     timelines: &[(usize, TimelineNode)],
     marks: &[usize],
+    upload_mirror: bool,
 ) -> GraphCensus {
     match backend {
         BackendName::Cuda => {
@@ -1746,9 +1756,10 @@ fn recorded_census(
                 .iter()
                 .filter(|mark| (1..nodes).contains(mark))
                 .count() as u64;
+            let held_upload = u64::from(nodes > 0 && upload_mirror);
             GraphCensus {
                 graphs: u64::from(nodes > 0),
-                launches: launches.launches + held_marks + held_timelines,
+                launches: launches.launches + held_marks + held_timelines + held_upload,
                 arguments: 0,
                 largest: 0,
             }
@@ -1761,20 +1772,22 @@ fn recorded_census(
 }
 
 /// What recording one run of a CUDA graph takes: one graph when `nodes > 0`,
-/// with a node for each active launch in `node_launches`, each span mark
-/// inside `(1..nodes)`, and the nodes of each timeline node inside `(1..nodes)`
+/// with a node for each active launch in `node_launches`, the leading
+/// upload-mirror memcpy node when `upload_mirror`, each span mark inside
+/// `(1..nodes)`, and the nodes of each timeline node inside `(1..nodes)`
 /// (`cuda::timeline_nodes`), matching [`NativeGraphPlan::run_graphs`] exactly.
 pub fn cuda_recorded_census(
     nodes: usize,
     node_launches: &[u64],
     timelines: &[(usize, TimelineNode)],
     marks: &[usize],
+    upload_mirror: bool,
 ) -> GraphCensus {
     let launches = GraphCensus {
         launches: node_launches.iter().copied().sum::<u64>(),
         ..GraphCensus::default()
     };
-    recorded_census(BackendName::Cuda, nodes, launches, timelines, marks)
+    recorded_census(BackendName::Cuda, nodes, launches, timelines, marks, upload_mirror)
 }
 
 impl NativeGraphMetadataDraft {
@@ -2038,7 +2051,8 @@ impl NativeGraphMetadataDraft {
             .map(|(node, active)| node.shape.launch_census(self.backend, active.count()))
             .try_fold(GraphCensus::default(), GraphCensus::plus)
             .expect("a graph's launch census fits u64");
-        recorded_census(self.backend, self.nodes.len(), launches, &self.timelines, &self.marks)
+        let has_owned_inputs = self.ports.iter().any(|port| port.owned_input);
+        recorded_census(self.backend, self.nodes.len(), launches, &self.timelines, &self.marks, has_owned_inputs)
     }
 
     /// What recording one run of this graph takes when each node makes the
@@ -5175,7 +5189,7 @@ impl NativeGraphPlan {
             && tensor.extents() == extents
             && tensor.strides() == strides
             && len_ok;
-        if !matches || (self.topology.external_writes[port] && tensor.allocation().storage().read_only()) {
+        if !matches || (self.topology.external_writes[port] && tensor.is_read_only()) {
             return Err(WorkflowError::NativePortBinding {
                 port,
                 expected: format!(
@@ -5192,12 +5206,12 @@ impl NativeGraphPlan {
                     tensor.extents(),
                     tensor.strides(),
                     tensor.byte_len(),
-                    if tensor.allocation().storage().read_only() { ", read-only" } else { "" },
+                    if tensor.is_read_only() { ", read-only" } else { "" },
                     if Arc::ptr_eq(tensor.device(), &self.device) { "" } else { ", another device's" },
                 ),
             });
         }
-        if self.port_uses[port].condition && tensor.allocation().storage().host_address().is_none() {
+        if self.port_uses[port].condition && tensor.condition_allocation().storage().host_address().is_none() {
             return Err(WorkflowError::UnaddressedCondition { parameter: format!("port {port}") });
         }
         Ok(())
@@ -5250,10 +5264,23 @@ impl NativeGraphPlan {
                     launches,
                     &self.topology.timelines,
                     &self.topology.marks,
+                    self.mirrors_upload(),
                 )
             }
             BackendName::Vulkan | BackendName::Metal | BackendName::Cpu => self.recorded,
         }
+    }
+
+    /// Whether this plan declares any host-written owned input ports
+    /// (`Region::Upload`). Identical for every plan of a layout.
+    fn has_owned_inputs(&self) -> bool {
+        self.topology.ports.iter().any(|port| port.owned_input)
+    }
+
+    /// Whether runs of this plan mirror `Region::Upload` from pinned host
+    /// memory into device-local VRAM before GPU kernels read it.
+    fn mirrors_upload(&self) -> bool {
+        self.device.mirrors_upload_to_device() && self.has_owned_inputs()
     }
 
     /// The span marks its graphs hold, each the node it precedes, in order
@@ -5289,25 +5316,59 @@ impl NativeGraphPlan {
     /// because the recorded layout DAG assumes distinct external ports do not
     /// alias).
     fn has_cross_port_alias(&self, bindings: &NativeGraphBindings) -> bool {
+        if self.topology.written_external_ports.is_empty() {
+            return false;
+        }
+        // Group written external ports by backing allocation identity in O(W)
+        // with inline singleton buckets (zero per-group Vec allocation in the
+        // common 1-writer-per-allocation case), then scan all bound inputs
+        // once in O(P) and only construct `Reaching` when an input shares a
+        // backing allocation with a written port.
+        enum WriterBucket {
+            One(usize),
+            Many(Vec<usize>),
+        }
+        let mut by_group: std::collections::HashMap<usize, WriterBucket> =
+            std::collections::HashMap::with_capacity(self.topology.written_external_ports.len());
         for &written_port in &self.topology.written_external_ports {
             let Some(written_bound) = bindings.inputs[written_port].as_ref() else {
                 continue;
             };
-            let written_group = written_bound.tensor.allocation().access_identity();
-            let mut written_reaching = None;
-            for (other_port, other_bound) in bindings.inputs.iter().enumerate() {
+            let group = written_bound.tensor.allocation().access_identity();
+            by_group
+                .entry(group)
+                .and_modify(|bucket| match bucket {
+                    WriterBucket::One(first) => *bucket = WriterBucket::Many(vec![*first, written_port]),
+                    WriterBucket::Many(ports) => ports.push(written_port),
+                })
+                .or_insert(WriterBucket::One(written_port));
+        }
+        if by_group.is_empty() {
+            return false;
+        }
+        for (other_port, other_bound) in bindings.inputs.iter().enumerate() {
+            let Some(other_bound) = other_bound.as_ref() else {
+                continue;
+            };
+            let group = other_bound.tensor.allocation().access_identity();
+            let Some(bucket) = by_group.get(&group) else {
+                continue;
+            };
+            let written_slice: &[usize] = match bucket {
+                WriterBucket::One(port) => std::slice::from_ref(port),
+                WriterBucket::Many(ports) => ports.as_slice(),
+            };
+            let mut other_reaching = None;
+            for &written_port in written_slice {
                 if other_port == written_port {
                     continue;
                 }
-                let Some(other_bound) = other_bound.as_ref() else {
-                    continue;
-                };
-                if other_bound.tensor.allocation().access_identity() != written_group {
-                    continue;
-                }
-                let w = written_reaching.get_or_insert_with(|| Reaching::new(&written_bound.tensor));
-                let o = Reaching::new(&other_bound.tensor);
-                if w.meets(0..written_bound.tensor.byte_len(), &o, 0..other_bound.tensor.byte_len()) {
+                let written_bound = bindings.inputs[written_port]
+                    .as_ref()
+                    .expect("written port was bound when grouped");
+                let o = other_reaching.get_or_insert_with(|| Reaching::new(&other_bound.tensor));
+                let w = Reaching::new(&written_bound.tensor);
+                if w.meets(0..written_bound.tensor.byte_len(), o, 0..other_bound.tensor.byte_len()) {
                     return true;
                 }
             }
@@ -5345,7 +5406,7 @@ impl NativeGraphPlan {
         let upload = if self.upload_bytes == 0 {
             None
         } else {
-            Some(charges.allocate_mapped(seismic_topology::Contract::Upload, self.upload_bytes, BUFFER_ALIGNMENT)?)
+            Some(UploadRegion::allocate(charges, self.upload_bytes)?)
         };
         Ok(NativeGraphSlot {
             plan: self.clone(),
@@ -5660,8 +5721,8 @@ impl NativeGraphFamily {
         let first = plans.first().ok_or(WorkflowError::Empty)?;
         assert!(decodes <= launches.len(), "a family's decode launches are among its launches");
         assert!(
-            plans.iter().all(|plan| !plan.launched),
-            "a launched plan's slots hold no graph, so it is never a family's"
+            launches[..decodes].iter().flatten().all(|plan| plan.graphed()),
+            "a family's decode launches always replay graphs"
         );
         if plans
             .iter()
@@ -5676,24 +5737,29 @@ impl NativeGraphFamily {
         assert!(launched.is_subset(&members), "a family's launches run its plans");
         assert_eq!(launched.len(), members.len(), "every plan of a family runs in one of its launches");
 
-        // Group plans by layout first to compute each layout's budget limits
-        // (max pinned runs in any decode launch, max runs in any launch).
-        let mut layout_index = std::collections::HashMap::<u64, usize>::new();
+        // Group plans by `(layout, graphed)` first to compute each layout's
+        // budget limits (max pinned runs in any decode launch, max runs in any
+        // launch). Launched plans (`!plan.graphed()`) stay separate from
+        // graphed plans so `record_layout` never sees a launched plan.
+        let mut layout_index = std::collections::HashMap::<(u64, bool), usize>::new();
         let mut raw_layouts = Vec::<Vec<Arc<NativeGraphPlan>>>::new();
         for plan in plans {
-            let index = *layout_index.entry(plan.shape.layout).or_insert_with(|| {
-                raw_layouts.push(Vec::new());
-                raw_layouts.len() - 1
-            });
+            let index = *layout_index
+                .entry((plan.shape.layout, plan.graphed()))
+                .or_insert_with(|| {
+                    raw_layouts.push(Vec::new());
+                    raw_layouts.len() - 1
+                });
             raw_layouts[index].push(plan.clone());
         }
         let layout_count = raw_layouts.len();
+        let graphed_layout_count = raw_layouts.iter().filter(|plans| plans[0].graphed()).count();
         let mut layout_pinned_limit = vec![0u64; layout_count];
         let mut layout_runs_limit = vec![0u64; layout_count];
         for (launch_idx, runs) in launches.iter().enumerate() {
             let mut counts = vec![0u64; layout_count];
             for plan in runs.iter().filter(|plan| plan.graphed()) {
-                counts[layout_index[&plan.shape.layout]] += 1;
+                counts[layout_index[&(plan.shape.layout, true)]] += 1;
             }
             for (li, count) in counts.into_iter().enumerate() {
                 layout_runs_limit[li] = layout_runs_limit[li].max(count);
@@ -5719,11 +5785,13 @@ impl NativeGraphFamily {
             // part of the form one graph of the layout serves.
             assert!(
                 super::backend_name(&first.device.kind) != BackendName::Cuda
+                    || !layout_plans[0].graphed()
                     || layout_plans.iter().all(|plan| plan.topology.timelines == layout_plans[0].topology.timelines),
                 "a layout's plans hold the same timeline nodes"
             );
 
             struct SubGroup {
+                graphed: bool,
                 plans: Vec<Arc<NativeGraphPlan>>,
                 form: Vec<u64>,
                 counts: Vec<u64>,
@@ -5732,18 +5800,22 @@ impl NativeGraphFamily {
             }
 
             let mut groups = Vec::<SubGroup>::new();
-            let mut by_structure = std::collections::HashMap::<&[u64], usize>::new();
+            let mut by_structure = std::collections::HashMap::<(bool, &[u64]), usize>::new();
             for plan in &layout_plans {
-                let gi = *by_structure.entry(plan.shape.structure.as_slice()).or_insert_with(|| {
-                    groups.push(SubGroup {
-                        plans: Vec::new(),
-                        form: plan.shape.structure.clone(),
-                        counts: vec![0; launches.len()],
-                        pinned_runs: 0,
-                        runs: 0,
+                let graphed = plan.graphed();
+                let gi = *by_structure
+                    .entry((graphed, plan.shape.structure.as_slice()))
+                    .or_insert_with(|| {
+                        groups.push(SubGroup {
+                            graphed,
+                            plans: Vec::new(),
+                            form: plan.shape.structure.clone(),
+                            counts: vec![0; launches.len()],
+                            pinned_runs: 0,
+                            runs: 0,
+                        });
+                        groups.len() - 1
                     });
-                    groups.len() - 1
-                });
                 groups[gi].plans.push(plan.clone());
             }
 
@@ -5778,7 +5850,13 @@ impl NativeGraphFamily {
                     // breaking ties by smallest dead-node bloat.
                     let mut best: Option<(usize, usize, u64, u64)> = None;
                     for a in 0..groups.len() {
+                        if !groups[a].graphed {
+                            continue;
+                        }
                         for b in (a + 1)..groups.len() {
+                            if !groups[b].graphed {
+                                continue;
+                            }
                             let mut merged_pinned = 0u64;
                             let mut merged_runs = 0u64;
                             for (idx, (&ca, &cb)) in groups[a].counts.iter().zip(&groups[b].counts).enumerate() {
@@ -5881,7 +5959,7 @@ impl NativeGraphFamily {
             LaunchGraphs::of(graphed, chained)
         }
         .expect("a family's graph census fits u64");
-        let count = layout_count;
+        let count = graphed_layout_count;
         let layouts = super::LayoutForms::new(layouts.into_iter().flat_map(|graph| {
             let graph = Arc::new(graph);
             graph.plans.iter().map(|plan| (plan.identity, graph.clone())).collect::<Vec<_>>()
@@ -5916,6 +5994,18 @@ impl NativeGraphFamily {
     /// region that holds any of its runs' input.
     pub fn upload_bytes(&self) -> u64 {
         self.upload_bytes
+    }
+
+    /// Whether upload regions on this family's device mirror pinned host storage
+    /// (`Contract::Upload`) into device-local VRAM (`Contract::DeviceOnly`).
+    pub fn mirrors_upload(&self) -> bool {
+        self.device.mirrors_upload_to_device()
+    }
+
+    /// Per-contract runtime footprint of allocating `regions` for one slot of
+    /// this family (`UploadRegionFootprint::of`).
+    pub fn upload_footprint(&self, regions: &[u64]) -> Option<UploadRegionFootprint> {
+        UploadRegionFootprint::of(regions, self.mirrors_upload())
     }
 
     pub fn workspace_bytes(&self) -> u64 {
@@ -6001,7 +6091,7 @@ impl NativeGraphFamily {
         let replays = &self.device.native.cuda_replays;
         for &(layout, count) in &self.decode_layouts {
             let graph = self.graphs.layout(layout);
-            let key = over_placeholders(&graph, |_, runs| super::cuda::run_key(runs)).map_err(TensorError::Execution)?;
+            let key = over_placeholders(&graph, |_, runs, _| super::cuda::run_key(runs)).map_err(TensorError::Execution)?;
             let retained: Arc<dyn std::any::Any + Send + Sync> = Arc::new(graph.plans.clone());
             replays
                 .ensure(&key, count, self.graphs.flights(), self.device.native.graph_budget(), &retained, || opened.service().drain(), || {
@@ -6216,14 +6306,118 @@ impl NativeGraphFamily {
             .collect()
     }
 
-    fn upload_regions(&self, charges: &Charges, regions: &[u64]) -> Result<Vec<Arc<Allocation>>, TensorError> {
-        if self.upload_bytes == 0 {
-            return Ok(Vec::new());
-        }
+    fn upload_regions(&self, charges: &Charges, regions: &[u64]) -> Result<Vec<UploadRegion>, TensorError> {
         regions
             .iter()
-            .map(|&bytes| Ok(charges.allocate_mapped(seismic_topology::Contract::Upload, bytes, BUFFER_ALIGNMENT)?))
+            .copied()
+            .filter(|&bytes| bytes > 0)
+            .map(|bytes| Ok(UploadRegion::allocate(charges, bytes)?))
             .collect()
+    }
+}
+
+/// Runtime byte footprint of allocating graph upload regions across storage
+/// contracts, matching [`UploadRegion::allocate`]: pinned host storage
+/// (`Contract::Upload`) always, plus a device-local VRAM mirror
+/// (`Contract::DeviceOnly`) when `mirrors_upload` is true (discrete CUDA GPUs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UploadRegionFootprint {
+    /// Bytes allocated under `Contract::Upload` (pinned host storage on CUDA).
+    pub upload: u64,
+    /// Bytes allocated under `Contract::DeviceOnly` (VRAM mirror on discrete CUDA; 0 otherwise).
+    pub device: u64,
+}
+
+impl UploadRegionFootprint {
+    /// Exact per-contract runtime footprint of allocating `regions` under
+    /// `mirrors_upload`. Zero-byte entries allocate neither side.
+    pub fn of(regions: &[u64], mirrors_upload: bool) -> Option<Self> {
+        let upload = regions
+            .iter()
+            .copied()
+            .filter(|&bytes| bytes > 0)
+            .try_fold(0u64, u64::checked_add)?;
+        let device = if mirrors_upload { upload } else { 0 };
+        Some(Self { upload, device })
+    }
+
+    /// Total bytes across both contracts (`upload + device`), matching
+    /// `UploadRegion::release`.
+    pub fn checked_total(self) -> Option<u64> {
+        self.upload.checked_add(self.device)
+    }
+}
+
+/// One graph upload region: pinned host storage (`Contract::Upload`) the host
+/// writes in place and reads launch-condition words from, paired on discrete
+/// GPUs with a device-local VRAM mirror (`Contract::DeviceOnly`) that GPU
+/// kernels bind so reads are L1/L2-cached instead of traversing PCIe uncached.
+#[derive(Clone)]
+struct UploadRegion {
+    host: Arc<Allocation>,
+    device: Option<Arc<Allocation>>,
+}
+
+impl UploadRegion {
+    fn allocate(charges: &Charges, bytes: u64) -> Result<Self, ExecutionError> {
+        Self::allocate_with_mirror(charges, bytes, charges.device().mirrors_upload_to_device())
+    }
+
+    fn allocate_with_mirror(charges: &Charges, bytes: u64, mirror: bool) -> Result<Self, ExecutionError> {
+        let host = charges.allocate_mapped(seismic_topology::Contract::Upload, bytes, BUFFER_ALIGNMENT)?;
+        let device = if mirror {
+            Some(charges.allocate(bytes, BUFFER_ALIGNMENT)?)
+        } else {
+            None
+        };
+        Ok(Self { host, device })
+    }
+
+    fn bytes(&self) -> u64 {
+        self.host.bytes()
+    }
+
+    /// Storage GPU kernels bind and hazard-track for `Region::Upload`.
+    fn kernel_allocation(&self) -> &Arc<Allocation> {
+        self.device.as_ref().unwrap_or(&self.host)
+    }
+
+    /// Whether no run or view currently holds either side of this region.
+    fn is_handle_idle(&self) -> bool {
+        Arc::strong_count(&self.host) == 1
+            && self.device.as_ref().is_none_or(|dev| Arc::strong_count(dev) == 1)
+    }
+
+    /// Whether no submitted device work still reads or writes either side of
+    /// this region.
+    fn is_device_idle(&self) -> bool {
+        self.host.device_idle() && self.device.as_ref().is_none_or(|dev| dev.device_idle())
+    }
+
+    /// Whether no run, view, or pending device work currently holds either
+    /// side of this region.
+    fn is_idle(&self) -> bool {
+        self.is_handle_idle() && self.is_device_idle()
+    }
+
+    /// Wait until any pending device work (such as an async H2D mirror copy
+    /// whose returned views were dropped before graph submission) completes.
+    fn wait_device_idle(&self) {
+        self.host.last_device_uses().retire();
+        if let Some(dev) = &self.device {
+            dev.last_device_uses().retire();
+        }
+    }
+
+    fn assert_device_idle(&self) {
+        assert!(
+            self.is_device_idle(),
+            "an upload region no run holds was released by its last run's completion"
+        );
+    }
+
+    fn release(self) -> u64 {
+        released(self.host) + self.device.map_or(0, released)
     }
 }
 
@@ -6340,7 +6534,7 @@ pub struct NativeGraphFamilySlot {
     /// Upload regions, fixed when the slot was created: one for each run its
     /// launch writes input for. Activation takes one no run or view of the
     /// launch holds, idle by construction ([`idle_upload`]).
-    uploads: Vec<Arc<Allocation>>,
+    uploads: Vec<UploadRegion>,
     /// Last upload region index taken by each family plan (indexed by member
     /// ordinal in `family.plans`), kept as a tie-breaker among equal-sized
     /// smallest free regions so optional runs (e.g. `Host` vs `Selected` entry)
@@ -6372,8 +6566,14 @@ impl NativeGraphFamilySlot {
             hold,
             ..
         } = self;
-        let charged: u64 =
-            workspace_records.into_iter().flatten().chain(uploads).chain(scratch).chain(sync).map(released).sum();
+        let charged: u64 = workspace_records
+            .into_iter()
+            .flatten()
+            .chain(scratch)
+            .chain(sync)
+            .map(released)
+            .chain(uploads.into_iter().map(UploadRegion::release))
+            .sum();
         charged + super::SlotGraphs::release(hold)
     }
 
@@ -6470,24 +6670,60 @@ impl NativeGraphFamilySlot {
         let (placed, bytes) = upload_placement(&layouts)?;
         let (index, region) = idle_upload(&self.uploads, bytes, self.preferred_shared_upload)?;
         self.preferred_shared_upload = Some(index);
-        tensors
-            .iter()
-            .zip(placed)
-            .map(|(&(representation, extents, bytes), (offset, canonical))| {
-                let tensor = TensorInner::new_view(
-                    self.family.device.clone(),
-                    region.clone(),
-                    offset,
-                    canonical.byte_len,
-                    representation,
-                    extents.to_vec(),
-                    canonical.strides,
-                );
-                tensor.write_idle(bytes).map_err(WorkflowError::TensorView)?;
-                Ok(Arc::new(tensor))
-            })
-            .collect()
+        write_upload_host(&self.family.device, &region.host, tensors, &placed)?;
+        if let Some(device_alloc) = &region.device {
+            if bytes > 0 {
+                super::submit_upload_mirror(&self.family.device, &region.host, device_alloc, bytes)
+                    .map_err(|error| WorkflowError::TensorView(TensorError::Execution(error)))?;
+            }
+        }
+        Ok(upload_views(&self.family.device, &region, tensors, placed))
     }
+}
+
+fn write_upload_host(
+    device: &Arc<DeviceInner>,
+    host: &Arc<Allocation>,
+    tensors: &[(RepresentationId, &[u64], &[u8])],
+    placed: &[(u64, layout::Layout)],
+) -> Result<(), WorkflowError> {
+    for (&(representation, extents, data), &(offset, ref canonical)) in tensors.iter().zip(placed) {
+        let host_view = TensorInner::new_view(
+            device.clone(),
+            host.clone(),
+            offset,
+            canonical.byte_len,
+            representation,
+            extents.to_vec(),
+            canonical.strides.clone(),
+        );
+        host_view.write_idle(data).map_err(WorkflowError::TensorView)?;
+    }
+    Ok(())
+}
+
+fn upload_views(
+    device: &Arc<DeviceInner>,
+    region: &UploadRegion,
+    tensors: &[(RepresentationId, &[u64], &[u8])],
+    placed: Vec<(u64, layout::Layout)>,
+) -> Vec<Arc<TensorInner>> {
+    tensors
+        .iter()
+        .zip(placed)
+        .map(|(&(representation, extents, _), (offset, canonical))| {
+            Arc::new(TensorInner::new_upload_view(
+                device.clone(),
+                region.kernel_allocation().clone(),
+                region.device.as_ref().map(|_| region.host.clone()),
+                offset,
+                canonical.byte_len,
+                representation,
+                extents.to_vec(),
+                canonical.strides,
+            ))
+        })
+        .collect()
 }
 
 /// The smallest region of `uploads` (a slot's) that holds `bytes` and that
@@ -6508,10 +6744,10 @@ impl NativeGraphFamilySlot {
 /// keeping upload pointers stable across optional runs (such as `Host` vs
 /// `Selected` entry).
 fn idle_upload(
-    uploads: &[Arc<Allocation>],
+    uploads: &[UploadRegion],
     bytes: u64,
     preferred: Option<usize>,
-) -> Result<(usize, Arc<Allocation>), WorkflowError> {
+) -> Result<(usize, UploadRegion), WorkflowError> {
     let holding = || uploads.iter().enumerate().filter(|(_, upload)| upload.bytes() >= bytes);
     if holding().next().is_none() {
         return Err(WorkflowError::UploadRegionTooSmall {
@@ -6519,16 +6755,30 @@ fn idle_upload(
             largest: uploads.iter().map(|upload| upload.bytes()).max().unwrap_or(0),
         });
     }
-    let (first_index, first_region) = holding()
-        .filter(|(_, upload)| Arc::strong_count(upload) == 1)
-        .min_by_key(|(_, upload)| upload.bytes())
-        .expect("a launch's runs take no more upload regions than its slot holds");
-    let min_bytes = first_region.bytes();
-    let (index, region) = preferred
-        .and_then(|idx| uploads.get(idx).map(|upload| (idx, upload)))
-        .filter(|(_, upload)| Arc::strong_count(upload) == 1 && upload.bytes() == min_bytes)
-        .unwrap_or((first_index, first_region));
-    assert!(region.device_idle(), "an upload region no run holds was released by its last run's completion");
+    let select = |ready: fn(&UploadRegion) -> bool| -> Option<(usize, &UploadRegion)> {
+        let (first_index, first_region) = holding()
+            .filter(|(_, upload)| ready(upload))
+            .min_by_key(|(_, upload)| upload.bytes())?;
+        let min_bytes = first_region.bytes();
+        Some(
+            preferred
+                .and_then(|idx| uploads.get(idx).map(|upload| (idx, upload)))
+                .filter(|(_, upload)| ready(upload) && upload.bytes() == min_bytes)
+                .unwrap_or((first_index, first_region)),
+        )
+    };
+    let (index, region) = if let Some(found) = select(UploadRegion::is_idle) {
+        found
+    } else {
+        // Views from a mirrored `slot.upload()` can be dropped before any run
+        // submits while the async H2D mirror copy is still in flight; wait for
+        // that copy to retire rather than panicking on immediate retry.
+        let (index, region) = select(UploadRegion::is_handle_idle)
+            .expect("a launch's runs take no more upload regions than its slot holds");
+        region.wait_device_idle();
+        (index, region)
+    };
+    region.assert_device_idle();
     Ok((index, region.clone()))
 }
 
@@ -6569,8 +6819,8 @@ pub struct NativeGraphSlot {
     workspace_records: Option<Arc<Allocation>>,
     /// Node `sync` scratch: the slot's own, zero whenever a launch starts.
     sync: Option<Arc<Allocation>>,
-    /// Host-written inputs of the next run.
-    upload: Option<Arc<Allocation>>,
+    /// Host-written inputs of the next run (and optional device VRAM mirror).
+    upload: Option<UploadRegion>,
     /// Its runs' graphs in the device's graph budget (its family slot's).
     hold: Arc<super::SlotGraphs>,
 }
@@ -6621,7 +6871,7 @@ impl NativeGraphSlot {
             )));
         };
         let upload = self.upload.as_ref().expect("planned upload region absent");
-        let view = self.plan.port_view(ordinal, upload, offset);
+        let view = self.plan.port_view(ordinal, &upload.host, offset);
         match idle {
             true => view.write_idle(bytes),
             false => view.write_from_host(bytes),
@@ -6647,7 +6897,8 @@ impl NativeGraphSlot {
         let owned = [
             self.workspace.as_ref().map(|allocation| allocation.identity()),
             self.sync.as_ref().map(|allocation| allocation.identity()),
-            self.upload.as_ref().map(|allocation| allocation.identity()),
+            self.upload.as_ref().map(|upload| upload.host.identity()),
+            self.upload.as_ref().and_then(|upload| upload.device.as_ref()).map(|allocation| allocation.identity()),
             exports.arena.as_ref().map(|allocation| allocation.identity()),
         ];
         for (port, spec) in self.plan.topology.ports.iter().enumerate() {
@@ -6659,7 +6910,9 @@ impl NativeGraphSlot {
             ))?.tensor;
             // An external binding never names this run's own storage: the
             // plan placed every graph buffer apart from external tensors.
-            if owned.contains(&Some(tensor.allocation().identity())) {
+            if owned.contains(&Some(tensor.allocation().identity()))
+                || owned.contains(&Some(tensor.condition_allocation().identity()))
+            {
                 return Err(CallError::Workflow(WorkflowError::NativePortMismatch {
                     port,
                 }));
@@ -7105,8 +7358,10 @@ impl ReadyNativeGraphRun<'_> {
             .map(|bound| {
                 bound.as_ref().map(|bound| External {
                     allocation: bound.tensor.allocation().clone(),
+                    condition_allocation: bound.tensor.condition_allocation().clone(),
                     offset: bound.tensor.byte_offset(),
                     records: bound.records.clone(),
+                    slab_hold: bound.tensor.slab_hold().cloned(),
                 })
             })
             .collect::<Vec<_>>();
@@ -7150,7 +7405,17 @@ impl ReadyNativeGraphRun<'_> {
                     self.slot
                         .upload
                         .iter()
-                        .map(|allocation| (allocation.clone(), plan.topology.upload_written)),
+                        .flat_map(|upload| match &upload.device {
+                            Some(device) => [
+                                Some((upload.host.clone(), false)),
+                                Some((device.clone(), true)),
+                            ],
+                            None => [
+                                Some((upload.host.clone(), plan.topology.upload_written)),
+                                None,
+                            ],
+                        })
+                        .flatten(),
                 )
                 .chain(
                     self.exports
@@ -7375,21 +7640,25 @@ impl NativeGraphSequence {
         for (_, operation) in &self.gate_waits {
             operation.timeline.await_at(operation.value);
         }
-        // The work keeps its plans and the timelines it waits on or signals.
-        let retained: Arc<dyn std::any::Any + Send + Sync> = Arc::new((
+        // Static plan retention for replay caches (loaded kernel modules only;
+        // never pins dynamic timelines or per-run storage in `Replay._retained`).
+        let plan_retained: Arc<dyn std::any::Any + Send + Sync> = Arc::new(
             self.runs
                 .iter()
                 .map(|run| run.plan.clone())
                 .collect::<Vec<_>>(),
-            self.runs
-                .iter()
-                .flat_map(|run| run.timelines.iter())
-                .map(|(_, operation)| operation.timeline.clone())
-                .chain(self.gate_waits.iter().map(|(_, op)| op.timeline.clone()))
-                .collect::<Vec<_>>(),
-        ));
-        let nodes = self
-            .runs
+        );
+        // Transfer the runs' storage, timelines, and stamps into the
+        // completion-owned `BindingLease` BEFORE matching/updating/issuing so
+        // they stay alive through proven completion (or quarantine on an
+        // unfenced partial issue) without ever entering replay caches.
+        let runs = Arc::new(self.runs);
+        let mut lease = super::graph_replays::BindingLease::new();
+        lease.push(runs.clone());
+        for (_, op) in &self.gate_waits {
+            lease.push(op.timeline.clone());
+        }
+        let nodes = runs
             .iter()
             .enumerate()
             .flat_map(|(run, queued)| {
@@ -7400,9 +7669,9 @@ impl NativeGraphSequence {
         // that node's dispatch; the runs' dispatches follow one another.
         let mut boundaries = vec![Vec::new(); nodes.len() + 1];
         let mut stamps = vec![Vec::new(); nodes.len() + 1];
-        let mut run_starts = Vec::with_capacity(self.runs.len() + 1);
+        let mut run_starts = Vec::with_capacity(runs.len() + 1);
         let mut first = 0;
-        for run in &self.runs {
+        for run in runs.iter() {
             run_starts.push(first);
             for (position, operation) in &run.timelines {
                 boundaries[first + position].push(operation.clone());
@@ -7414,21 +7683,22 @@ impl NativeGraphSequence {
         }
         run_starts.push(first);
         for (run_idx, operation) in &self.gate_waits {
-            let boundary = run_starts[(*run_idx).min(self.runs.len())];
+            let boundary = run_starts[(*run_idx).min(runs.len())];
             boundaries[boundary].push(operation.clone());
         }
         let list = SequenceList {
-            runs: &self.runs,
+            runs: &runs,
             nodes,
             boundaries,
             stamps,
             access_summary: std::sync::OnceLock::new(),
         };
-        let (mut submission, fence) = if signal {
+        let (submission, fence) = if signal {
             let (sub, fence) = super::submit_signaled_after_transfers(
                 &list,
                 &access,
-                retained,
+                plan_retained,
+                lease,
                 1,
                 observed,
                 self.queue,
@@ -7439,7 +7709,8 @@ impl NativeGraphSequence {
             let sub = super::submit_after_transfers(
                 &list,
                 &access,
-                retained,
+                plan_retained,
+                lease,
                 1,
                 observed,
                 self.queue,
@@ -7447,22 +7718,12 @@ impl NativeGraphSequence {
             )?;
             (sub, None)
         };
-        // The runs own the storage their work reaches; it retires with this
-        // completion, never with the replay caches the plans' retention
-        // reaches, GraphPoint conversion included. The binding leases only
-        // fixed placement until the submission recorded its fences: they
-        // end here, and a slab freed or a region shrunk from now on is
-        // released physically once the work completes (allocation fences).
-        submission._retained = Arc::new(GraphRetention { _runs: self.runs });
+        // The binding leases only fixed placement until the submission
+        // recorded its fences: they end here, and a slab freed or a region
+        // shrunk from now on is released physically once the work completes.
         drop(self.binding_leases);
         Ok((NativeGraphCompletion { submission }, fence))
     }
-}
-
-/// The storage a sequence's runs reach, transferred to its completion
-/// alone. Replay caches must never retain it.
-struct GraphRetention {
-    _runs: Vec<QueuedRun>,
 }
 
 /// One queued run: its plan's sealed nodes over the storage it binds.
@@ -7477,7 +7738,7 @@ struct QueuedRun {
     /// The slot's workspace record table (`NativeGraphSlot::workspace_records`).
     workspace_records: Option<Arc<Allocation>>,
     sync: Option<Arc<Allocation>>,
-    upload: Option<Arc<Allocation>>,
+    upload: Option<UploadRegion>,
     outputs: Option<Arc<Allocation>>,
     /// Its timeline operations, each with the node it precedes; a park's
     /// last at its node.
@@ -7495,13 +7756,126 @@ struct QueuedRun {
     cross_port_alias: bool,
 }
 
+/// Physical ABI binding resolved for one site of a [`QueuedRun`].
+struct ResolvedSite<'s> {
+    allocation: &'s Allocation,
+    offset: u64,
+    abi_bytes: u64,
+    lease: Option<(u64, super::graph_replays::WeakDep)>,
+}
+
+/// Single-owner physical site resolution shared by [`QueuedRun::dispatch`] and
+/// [`QueuedRun::buffer_views`]: derives `(allocation, offset, physical ABI
+/// extent, lease)` together so dispatch and replay-binding metadata never
+/// disagree. Record-port and workspace-record sites bind their address table
+/// with extent `record_table_bytes(count)` (keeping payload reach/lifetime
+/// separate via `Records`); direct views bind their payload allocation with
+/// extent `site_bytes` and carry any pooled `SlabHold`.
+fn resolve_site_binding<'s>(
+    externals: &'s [Option<External>],
+    workspace: &'s Option<Arc<Allocation>>,
+    workspace_records: &'s Option<Arc<Allocation>>,
+    sync: &'s Option<Arc<Allocation>>,
+    upload: &'s Option<UploadRegion>,
+    outputs: &'s Option<Arc<Allocation>>,
+    region: Region,
+    offset: u64,
+    site_bytes: u64,
+    records: SiteRecords,
+) -> ResolvedSite<'s> {
+    let alloc = |slot: &'s Option<Arc<Allocation>>| {
+        &**slot
+            .as_ref()
+            .expect("a planned graph storage region is present")
+    };
+    let external = |port: u32| {
+        externals[port as usize]
+            .as_ref()
+            .expect("attach bound every external port")
+    };
+    match (region, records) {
+        (Region::External(port), SiteRecords::Port(count)) => {
+            let records = external(port)
+                .records
+                .as_ref()
+                .expect("binding a record port forms its records");
+            let entry = offset / records.record;
+            ResolvedSite {
+                allocation: &*records.table,
+                offset: records.table_offset + seismic_lang::registry::record_table_entry(entry),
+                abi_bytes: seismic_lang::registry::record_table_bytes(count)
+                    .expect("sealed record port count fits u64"),
+                lease: None,
+            }
+        }
+        (Region::Workspace, SiteRecords::Workspace { records, table }) => ResolvedSite {
+            allocation: alloc(workspace_records),
+            offset: table,
+            abi_bytes: seismic_lang::registry::record_table_bytes(records.get())
+                .expect("sealed workspace record count fits u64"),
+            lease: None,
+        },
+        (Region::External(port), SiteRecords::None) => {
+            let ext = external(port);
+            ResolvedSite {
+                allocation: &*ext.allocation,
+                offset: ext.offset + offset,
+                abi_bytes: site_bytes,
+                lease: ext.slab_hold.as_ref().map(|hold| {
+                    (
+                        hold.identity(),
+                        Arc::downgrade(hold) as super::graph_replays::WeakDep,
+                    )
+                }),
+            }
+        }
+        (Region::Workspace, SiteRecords::None) => ResolvedSite {
+            allocation: alloc(workspace),
+            offset,
+            abi_bytes: site_bytes,
+            lease: None,
+        },
+        (Region::Sync, SiteRecords::None) => ResolvedSite {
+            allocation: alloc(sync),
+            offset,
+            abi_bytes: site_bytes,
+            lease: None,
+        },
+        (Region::Upload, SiteRecords::None) => ResolvedSite {
+            allocation: &**upload
+                .as_ref()
+                .expect("a planned graph storage region is present")
+                .kernel_allocation(),
+            offset,
+            abi_bytes: site_bytes,
+            lease: None,
+        },
+        (Region::Outputs, SiteRecords::None) => ResolvedSite {
+            allocation: alloc(outputs),
+            offset,
+            abi_bytes: site_bytes,
+            lease: None,
+        },
+        (region, records) => unreachable!("a {records:?} record site in {region:?}"),
+    }
+}
+
 /// The tensor a queued run binds to an external port.
 struct External {
     allocation: Arc<Allocation>,
+    /// Storage the host reads launch conditions (`HostWord::Port`) from: the
+    /// paired pinned host allocation for mirrored uploads, else `allocation`.
+    condition_allocation: Arc<Allocation>,
     /// The view's first byte.
     offset: u64,
     /// Where a record port binds the port, the view's records.
     records: Option<Arc<Records>>,
+    /// Pooled slab lease (`SlabHold`) when the bound view lies inside a shared
+    /// `PoolBlock` allocation. Kept alive inside `QueuedRun` (owned by
+    /// `BindingLease` through submission completion) so the granule cannot be
+    /// reassigned while in flight, and exposed as a `WeakDep` + monotonic
+    /// lease identity to graph replay caches.
+    slab_hold: Option<Arc<crate::pool::SlabHold>>,
 }
 
 impl QueuedRun {
@@ -7529,42 +7903,39 @@ impl QueuedRun {
             .expect("binding a record port forms its records")
     }
 
+    fn resolve_site<'s>(&'s self, region: Region, offset: u64, site_bytes: u64, records: SiteRecords) -> ResolvedSite<'s> {
+        resolve_site_binding(
+            &self.externals,
+            &self.workspace,
+            &self.workspace_records,
+            &self.sync,
+            &self.upload,
+            &self.outputs,
+            region,
+            offset,
+            site_bytes,
+            records,
+        )
+    }
+
     /// Node `node`; the buffers its kernel binds are appended to `buffers`
     /// (`DispatchList::dispatch`).
     fn dispatch<'s>(&'s self, node_idx: usize, buffers: &mut Vec<(&'s Allocation, u64)>) -> Dispatch<'s> {
-        let run = self;
         let node = &self.plan.topology.nodes[node_idx];
         let kernel = &self.plan.kernels[node_idx];
-        let region = |region: &'s Option<Arc<Allocation>>| {
-            &**region
-                .as_ref()
-                .expect("a planned graph storage region is present")
-        };
-        kernel.bind(node.sites.iter().enumerate().map(|(i, site)| {
-            let idx = node.site_base + i;
-            let offset = self.plan.site_offsets[idx];
-            let records = self.plan.site_records[idx];
-            match (site.region, records) {
-                (Region::External(port), SiteRecords::Port(_)) => {
-                    let records = run.records(port);
-                    let entry = offset / records.record;
-                    (
-                        &*records.table,
-                        records.table_offset + seismic_lang::registry::record_table_entry(entry),
-                    )
-                }
-                (Region::Workspace, SiteRecords::Workspace { table, .. }) => (region(&run.workspace_records), table),
-                (Region::External(port), SiteRecords::None) => {
-                    let external = run.external(port);
-                    (&*external.allocation, external.offset + offset)
-                }
-                (Region::Workspace, SiteRecords::None) => (region(&run.workspace), offset),
-                (Region::Sync, SiteRecords::None) => (region(&run.sync), offset),
-                (Region::Upload, SiteRecords::None) => (region(&run.upload), offset),
-                (Region::Outputs, SiteRecords::None) => (region(&run.outputs), offset),
-                (region, records) => unreachable!("a {records:?} record site in {region:?}"),
-            }
-        }), buffers);
+        kernel.bind(
+            node.sites.iter().enumerate().map(|(i, site)| {
+                let idx = node.site_base + i;
+                let resolved = self.resolve_site(
+                    site.region,
+                    self.plan.site_offsets[idx],
+                    self.plan.site_bytes[idx],
+                    self.plan.site_records[idx],
+                );
+                (resolved.allocation, resolved.offset)
+            }),
+            buffers,
+        );
         Dispatch {
             kernel,
             words: self.plan.node_words(node_idx),
@@ -7574,6 +7945,30 @@ impl QueuedRun {
         }
     }
 
+    /// Physical ABI buffer extent and optional suballocation lease
+    /// `(SlabHold::identity(), WeakDep)` for each ABI-bound buffer of `node_idx`.
+    fn buffer_views(
+        &self,
+        node_idx: usize,
+        views: &mut Vec<(u64, Option<(u64, super::graph_replays::WeakDep)>)>,
+    ) {
+        let node = &self.plan.topology.nodes[node_idx];
+        let kernel = &self.plan.kernels[node_idx];
+        kernel.bind(
+            node.sites.iter().enumerate().map(|(i, site)| {
+                let idx = node.site_base + i;
+                let resolved = self.resolve_site(
+                    site.region,
+                    self.plan.site_offsets[idx],
+                    self.plan.site_bytes[idx],
+                    self.plan.site_records[idx],
+                );
+                (resolved.abi_bytes, resolved.lease)
+            }),
+            views,
+        );
+    }
+
     /// The launches, (node, ordinal), whose launch conditions' words, as
     /// the host reads them now, leave them out.
     fn left_out(&self) -> Vec<(usize, usize)> {
@@ -7581,9 +7976,9 @@ impl QueuedRun {
             let (allocation, base) = match condition.word {
                 HostWord::Port(port) => {
                     let external = self.external(port);
-                    (&*external.allocation, external.offset)
+                    (&*external.condition_allocation, external.offset)
                 }
-                HostWord::Upload => (&**self.upload.as_ref().expect("a run reading its upload region holds one"), 0),
+                HostWord::Upload => (&*self.upload.as_ref().expect("a run reading its upload region holds one").host, 0),
             };
             super::condition_holds(allocation, base + condition.offset, condition.encoded)
         };
@@ -7697,8 +8092,8 @@ impl SequenceAccessSummary {
                         }
                     }
                     (Region::Upload, _) => {
-                        if let Some(allocation) = &run.upload {
-                            let g = allocation.access_identity();
+                        if let Some(upload) = &run.upload {
+                            let g = upload.kernel_allocation().access_identity();
                             plain_groups.insert(g);
                             if writes {
                                 written_groups.insert(g);
@@ -7737,20 +8132,42 @@ impl SequenceAccessSummary {
     }
 }
 
+/// The device's [`GraphCost`] and the incoming [`GraphCensus`] of a recorded
+/// CUDA graph for `layout`.
+pub(super) fn layout_graph_cost_and_census(
+    layout: &Arc<super::LayoutGraph>,
+) -> (seismic_compiler::graph_cost::GraphCost, GraphCensus) {
+    let cost = layout
+        .plans
+        .first()
+        .map_or(seismic_compiler::graph_cost::GraphCost::None, |plan| plan.device.graph_cost);
+    let launches = layout
+        .plans
+        .iter()
+        .map(|plan| {
+            (0..plan.topology.nodes.len())
+                .map(|i| plan.node_launches(i).len() as u64)
+                .sum::<u64>()
+        })
+        .max()
+        .unwrap_or(0);
+    (cost, GraphCensus { graphs: 1, launches, arguments: 0, largest: 0 })
+}
+
 /// Record the CUDA graph of a run of `layout`, whose nodes are the
 /// launches its form holds, which its plans make, over placeholder storage
 /// a replay binds to its run's ([`PlaceholderRun`], `cuda::record_run`):
 /// as a run first needs one, with no device work queued
 /// (`graph_replays::Replays::record`). Returns its shape's key with it.
 pub(super) fn record_layout(layout: &Arc<super::LayoutGraph>) -> Result<(Vec<u64>, seismic_cuda::direct::DirectGraph), ExecutionError> {
-    over_placeholders(layout, |device, runs| super::cuda::record_run(device, runs))?
+    over_placeholders(layout, |device, runs, placeholder| super::cuda::record_run(device, runs, placeholder))?
 }
 
-/// `f` of a CUDA device and a run of each of `layout`'s plans over one
-/// placeholder allocation ([`PlaceholderRun`]).
+/// `f` of a CUDA device, a run of each of `layout`'s plans over one
+/// placeholder allocation ([`PlaceholderRun`]), and that placeholder.
 fn over_placeholders<R>(
     layout: &Arc<super::LayoutGraph>,
-    f: impl FnOnce(&seismic_cuda::Device, &[PlaceholderRun<'_>]) -> R,
+    f: impl FnOnce(&seismic_cuda::Device, &[PlaceholderRun<'_>], &Allocation) -> R,
 ) -> Result<R, ExecutionError> {
     let plans = &layout.plans;
     assert!(
@@ -7761,14 +8178,15 @@ fn over_placeholders<R>(
     let crate::backends::OpenedKind::Cuda(opened) = &device.kind else {
         unreachable!("only CUDA records a layout's graph");
     };
-    // The device's own: recording is caused by no holder's allocation, and
-    // runs on whatever thread first submits the layout.
-    let placeholder = Charges::recording(device).allocate_zeroed(BUFFER_ALIGNMENT, BUFFER_ALIGNMENT)?;
+    // Reuse the device's permanent recording placeholder (allocated and
+    // accounted once on `NativeState`), so newly instantiated graphs never
+    // hold an immediately freed device pointer in disabled or upload nodes.
+    let placeholder = device.native.recording_placeholder(device)?;
     let runs = plans
         .iter()
         .map(|plan| PlaceholderRun { plan, placeholder: &placeholder, layout })
         .collect::<Vec<_>>();
-    Ok(f(opened.service(), &runs))
+    Ok(f(opened.service(), &runs, &placeholder))
 }
 
 /// A sealed plan's run over placeholder storage: every buffer it binds at
@@ -7871,6 +8289,7 @@ impl DispatchList for PlaceholderRun<'_> {
             marks: self.plan.held_marks(),
             launched: !self.plan.graphed(),
             holds_timelines: self.plan.holds_timelines(),
+            mirrors_upload: self.plan.mirrors_upload(),
             graph: self.layout.clone(),
         }])
     }
@@ -7983,7 +8402,15 @@ impl DispatchList for SequenceList<'_> {
                 }
                 (Region::Workspace, SiteRecords::None) => (region(&run.workspace), site_offset, site_bytes),
                 (Region::Sync, SiteRecords::None) => (region(&run.sync), site_offset, site_bytes),
-                (Region::Upload, SiteRecords::None) => (region(&run.upload), site_offset, site_bytes),
+                (Region::Upload, SiteRecords::None) => (
+                    run.upload
+                        .as_ref()
+                        .expect("a planned graph storage region is present")
+                        .kernel_allocation()
+                        .identity(),
+                    site_offset,
+                    site_bytes,
+                ),
                 (Region::Outputs, SiteRecords::None) => (region(&run.outputs), site_offset, site_bytes),
                 (region, records) => unreachable!("a {records:?} record site in {region:?}"),
             };
@@ -8020,6 +8447,7 @@ impl DispatchList for SequenceList<'_> {
                         marks: if direct { Vec::new() } else { run.plan.held_marks() },
                         launched: direct,
                         holds_timelines: run.plan.holds_timelines() && !direct,
+                        mirrors_upload: run.plan.mirrors_upload(),
                         graph,
                     }
                 })
@@ -8037,6 +8465,29 @@ impl DispatchList for SequenceList<'_> {
 
     fn stamps(&self, boundary: usize) -> &[Stamp] {
         &self.stamps[boundary]
+    }
+
+    fn upload_mirror(&self, call: usize) -> Option<(&Allocation, &Allocation, u64)> {
+        let (run_idx, node_idx) = self.nodes[call];
+        if node_idx != 0 {
+            return None;
+        }
+        let run = &self.runs[run_idx];
+        if run.plan.upload_bytes == 0 {
+            return None;
+        }
+        let upload = run.upload.as_ref()?;
+        let device = upload.device.as_ref()?;
+        Some((&upload.host, device, run.plan.upload_bytes))
+    }
+
+    fn buffer_views(
+        &self,
+        index: usize,
+        views: &mut Vec<(u64, Option<(u64, super::graph_replays::WeakDep)>)>,
+    ) {
+        let (run, node) = self.nodes[index];
+        self.runs[run].buffer_views(node, views);
     }
 }
 
@@ -8240,6 +8691,127 @@ mod layout_certificate_tests {
             GraphCensus { graphs: 1, launches: 4, arguments: 0, largest: 0 }
         );
     }
+
+    /// On discrete CUDA (`mirrors_upload`), `DirectGraphBuilder::upload()`
+    /// emits a leading `cuGraphAddMemcpyNode` and counts it in
+    /// `DirectGraph::census().launches`. Both planner (`cuda_recorded_census` /
+    /// `NativeGraphMetadataDraft`) and runtime (`recorded_census` /
+    /// `NativeGraphPlan::run_graphs`) must include that node so `GraphBudget`
+    /// never under-budgets `GraphReplays::fit_with` across mirrored graphs.
+    #[test]
+    fn cuda_mirrored_upload_census_matches_direct_graph_and_budget() {
+        let f32s = seismic_lang::registry::representation("f32").unwrap();
+        let shape = SealedNodeShape {
+            buffers: 2,
+            arguments: 2,
+            words: 0,
+            launches: 1,
+            conditions: 0,
+            parks: false,
+        };
+        let build = |owned_input: bool| {
+            let mut draft = NativeGraphMetadataDraft::new(BackendName::Cuda);
+            let input = draft.port(f32s, &[4], owned_input, owned_input).unwrap();
+            let mut args = EncodedWorkflowArgs::new();
+            args.push_result_tensor(input.reference);
+            let mut pending = draft
+                .enqueue(
+                    "mirrored",
+                    args,
+                    vec![Some((f32s, vec![4]))],
+                    vec![Some((f32s, vec![4]))],
+                    Vec::new(),
+                    None,
+                    shape.clone(),
+                    Some(NodeLaunches::Mask(0b1)),
+                )
+                .unwrap();
+            draft.export(pending.take()).unwrap();
+            draft
+        };
+
+        // Empty graph (0 nodes) records no graph and no upload-mirror node.
+        assert_eq!(
+            cuda_recorded_census(0, &[], &[], &[], true),
+            GraphCensus { graphs: 0, launches: 0, arguments: 0, largest: 0 }
+        );
+        assert_eq!(
+            recorded_census_of(BackendName::Cuda, &[], &[], true),
+            GraphCensus { graphs: 1, launches: 0, arguments: 0, largest: 0 }
+        );
+
+        // Non-mirrored (owned_input = false): 1 kernel launch, 0 upload-mirror nodes.
+        let unmirrored = build(false).seal().unwrap();
+        assert_eq!(
+            unmirrored.recorded,
+            GraphCensus { graphs: 1, launches: 1, arguments: 0, largest: 0 }
+        );
+        assert_eq!(
+            cuda_recorded_census(1, &[1], &[], &[], false),
+            unmirrored.recorded
+        );
+
+        // Mirrored (owned_input = true): 1 kernel launch + 1 leading upload-mirror memcpy node.
+        let mirrored = build(true).seal().unwrap();
+        assert_eq!(
+            mirrored.recorded,
+            GraphCensus { graphs: 1, launches: 2, arguments: 0, largest: 0 }
+        );
+        assert_eq!(
+            cuda_recorded_census(1, &[1], &[], &[], true),
+            mirrored.recorded
+        );
+        let group = ValidatedMetadataDraft::certify_group([build(true), build(true)]).unwrap();
+        assert_eq!(group.storage_bytes().recorded, mirrored.recorded);
+
+        // Simulate 14 discrete-CUDA mirrored graphs (matching the +14 launch
+        // overshoot observed in rtx3090 cross-model A/B before this fix):
+        // planner budget (`LaunchGraphs::of`) and runtime `DirectGraphBuilder`
+        // (`upload()` count_launch + 1 kernel launch per graph) must agree.
+        const MIRRORED_GRAPHS: u64 = 14;
+        let planned_graphs = LaunchGraphs::of(
+            [LaunchedGraph {
+                graph: mirrored.recorded,
+                pinned_runs: MIRRORED_GRAPHS,
+                runs: MIRRORED_GRAPHS,
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        let budget = planned_graphs.held(1).unwrap();
+        let direct_graph_census = GraphCensus::graph(
+            GraphCensus::launch(0) // DirectGraphBuilder::upload()
+                .plus(GraphCensus::launch(0)) // DirectGraphBuilder::launch()
+                .unwrap(),
+        )
+        .unwrap();
+        let recorded_held = direct_graph_census.times(MIRRORED_GRAPHS).unwrap();
+        assert_eq!(recorded_held, budget);
+        assert!(
+            recorded_held.within(budget),
+            "recorded mirrored graphs {recorded_held:?} must fit within planned budget {budget:?}"
+        );
+
+        // Non-CUDA backends ignore upload_mirror (they do not insert a CUDA memcpy node).
+        assert_eq!(
+            recorded_census(
+                BackendName::Vulkan,
+                1,
+                GraphCensus::launch(argument_bytes(BackendName::Vulkan, 2, 0)),
+                &[],
+                &[],
+                true,
+            ),
+            recorded_census(
+                BackendName::Vulkan,
+                1,
+                GraphCensus::launch(argument_bytes(BackendName::Vulkan, 2, 0)),
+                &[],
+                &[],
+                false,
+            ),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -8315,7 +8887,7 @@ mod operand_pairing_tests {
     }
 
     fn at(pairs: bool, formed: bool) -> Option<FormedAt> {
-        Some(FormedAt { pairs, formed, nvfp4: false })
+        Some(FormedAt { pairs, formed, recipe: seismic_lang::registry::OperandRecipe::Rounded })
     }
 
     /// A producer of node 0 emitting both forms of its result's operand
@@ -8665,28 +9237,39 @@ mod operand_pairing_tests {
     }
 
     /// A reader's kernel reads a carry only in the forms the carry holds:
-    /// its rows formed under the carry's transform, its Q8 blocks formed
+    /// its rows formed under the carry's recipe, its Q8 blocks formed
     /// exactly where the carry holds them, and never rows alone of a carry
     /// of Q8 blocks.
     #[test]
     fn a_carry_is_read_in_the_forms_it_holds() {
-        let at = |formed, nvfp4| FormedAt { pairs: true, formed, nvfp4 };
-        let rows_only = OperandForms { quantized: false, nvfp4: false };
-        let quantized = OperandForms { quantized: true, nvfp4: false };
-        let transformed = OperandForms { quantized: false, nvfp4: true };
+        use seismic_lang::registry::OperandRecipe;
+        let at = |formed, recipe| FormedAt { pairs: true, formed, recipe };
+        let rows_only = OperandForms { quantized: false, recipe: OperandRecipe::Rounded };
+        let quantized = OperandForms { quantized: true, recipe: OperandRecipe::Rounded };
+        let nvfp4 = OperandForms { quantized: false, recipe: OperandRecipe::Nvfp4Rows };
+        let fouroversix = OperandForms { quantized: false, recipe: OperandRecipe::Nvfp4FourOverSixMae };
+        let mxfp8 = OperandForms { quantized: false, recipe: OperandRecipe::Mxfp8Rows };
         for blocks in [false, true] {
-            assert!(rows_only.read_by(true, at(true, false), blocks));
-            assert!(!rows_only.read_by(true, at(false, false), blocks), "its rows are always formed");
-            assert!(!rows_only.read_by(true, at(true, true), blocks));
-            assert!(transformed.read_by(true, at(true, true), blocks));
-            assert!(!transformed.read_by(true, at(true, false), blocks));
+            assert!(rows_only.read_by(true, at(true, OperandRecipe::Rounded), blocks));
+            assert!(!rows_only.read_by(true, at(false, OperandRecipe::Rounded), blocks), "its rows are always formed");
+            assert!(!rows_only.read_by(true, at(true, OperandRecipe::Nvfp4Rows), blocks));
+            assert!(nvfp4.read_by(true, at(true, OperandRecipe::Nvfp4Rows), blocks));
+            assert!(!nvfp4.read_by(true, at(true, OperandRecipe::Rounded), blocks));
+            assert!(!nvfp4.read_by(true, at(true, OperandRecipe::Nvfp4FourOverSixMae), blocks));
+            assert!(fouroversix.read_by(true, at(true, OperandRecipe::Nvfp4FourOverSixMae), blocks));
+            assert!(!fouroversix.read_by(true, at(true, OperandRecipe::Mxfp8Rows), blocks));
+            assert!(mxfp8.read_by(true, at(true, OperandRecipe::Mxfp8Rows), blocks));
         }
-        assert!(quantized.read_by(true, at(true, false), true));
-        assert!(!quantized.read_by(true, at(true, false), false), "a reader of rows alone leaves its blocks unread");
-        assert!(quantized.read_by(false, at(true, false), true));
-        assert!(!quantized.read_by(false, at(false, false), true));
-        assert!(rows_only.read_by(false, at(false, false), true));
-        assert!(!rows_only.read_by(false, at(true, false), true));
+        assert_eq!(emission_word(true, true, OperandRecipe::Rounded), 1);
+        assert_eq!(emission_word(true, true, OperandRecipe::Nvfp4Rows), 3);
+        assert_eq!(emission_word(true, true, OperandRecipe::Nvfp4FourOverSixMae), 5);
+        assert_eq!(emission_word(true, true, OperandRecipe::Mxfp8Rows), 7);
+        assert!(quantized.read_by(true, at(true, OperandRecipe::Rounded), true));
+        assert!(!quantized.read_by(true, at(true, OperandRecipe::Rounded), false), "a reader of rows alone leaves its blocks unread");
+        assert!(quantized.read_by(false, at(true, OperandRecipe::Rounded), true));
+        assert!(!quantized.read_by(false, at(false, OperandRecipe::Rounded), true));
+        assert!(rows_only.read_by(false, at(false, OperandRecipe::Rounded), true));
+        assert!(!rows_only.read_by(false, at(true, OperandRecipe::Rounded), true));
     }
 
     /// A producer's operand formed under a norm stands for a consumer's only
@@ -9329,8 +9912,9 @@ mod upload_region_tests {
             .unwrap()
             .open_backend(seismic_lang::registry::BackendName::Cpu)
             .unwrap();
+        let charges = crate::memory::Charges::tally(&device);
         let uploads = [64, 256]
-            .map(|bytes| crate::memory::Charges::tally(&device).allocate_mapped(seismic_topology::Contract::Upload, bytes, BUFFER_ALIGNMENT).unwrap())
+            .map(|bytes| UploadRegion::allocate(&charges, bytes).unwrap())
             .to_vec();
         assert!(matches!(
             idle_upload(&uploads, 512, None),
@@ -9356,8 +9940,9 @@ mod upload_region_tests {
             .unwrap()
             .open_backend(seismic_lang::registry::BackendName::Cpu)
             .unwrap();
+        let charges = crate::memory::Charges::tally(&device);
         let uploads = [64, 64, 64, 256]
-            .map(|bytes| crate::memory::Charges::tally(&device).allocate_mapped(seismic_topology::Contract::Upload, bytes, BUFFER_ALIGNMENT).unwrap())
+            .map(|bytes| UploadRegion::allocate(&charges, bytes).unwrap())
             .to_vec();
         // Step 1 (`Host` entry): entry takes 0, block0 takes 1, block1 takes 2.
         let (e_idx, e_reg) = idle_upload(&uploads, 32, None).unwrap();
@@ -9385,9 +9970,622 @@ mod upload_region_tests {
             .unwrap()
             .open_backend(seismic_lang::registry::BackendName::Cpu)
             .unwrap();
-        let uploads = vec![crate::memory::Charges::tally(&device).allocate_mapped(seismic_topology::Contract::Upload, 64, BUFFER_ALIGNMENT).unwrap()];
+        let charges = crate::memory::Charges::tally(&device);
+        let uploads = vec![UploadRegion::allocate(&charges, 64).unwrap()];
         let _taken = idle_upload(&uploads, 10, None).unwrap();
         let _ = idle_upload(&uploads, 10, None);
+    }
+
+    /// Unified/CPU devices skip allocating a separate device mirror, whereas
+    /// mirrored upload regions allocate a distinct device allocation whose
+    /// refcount participates in `idle_upload` and whose charged bytes are
+    /// released together with the host buffer.
+    #[test]
+    fn upload_region_mirror_allocation_idle_tracking_and_release() {
+        let device = crate::devices::Devices::discover(&[])
+            .unwrap()
+            .open_backend(seismic_lang::registry::BackendName::Cpu)
+            .unwrap();
+        assert!(!device.mirrors_upload_to_device());
+        let charges = crate::memory::Charges::tally(&device);
+
+        // Unified/CPU path: no mirror allocation.
+        let unified = UploadRegion::allocate(&charges, 128).unwrap();
+        assert!(unified.device.is_none());
+        assert_eq!(unified.kernel_allocation().identity(), unified.host.identity());
+        assert!(unified.is_idle());
+        let host_charged = unified.host.charged_bytes();
+        assert_eq!(unified.release(), host_charged);
+
+        // Mirrored path: separate device allocation bound by kernels, tracked
+        // by `is_idle` (holding only a clone of `device` keeps the region busy,
+        // as in `NativeGraphFamilySlot::upload`), and freed on `release`.
+        let mirrored = UploadRegion::allocate_with_mirror(&charges, 128, true).unwrap();
+        let dev = mirrored.device.as_ref().expect("mirrored region allocates device storage");
+        assert_ne!(dev.identity(), mirrored.host.identity());
+        assert_eq!(mirrored.kernel_allocation().identity(), dev.identity());
+        assert!(mirrored.is_idle());
+
+        let held_dev = dev.clone();
+        assert!(!mirrored.is_idle(), "region must stay busy while external tensor holds device mirror");
+        drop(held_dev);
+        assert!(mirrored.is_idle());
+
+        let expected_charged = mirrored.host.charged_bytes() + dev.charged_bytes();
+        assert_eq!(mirrored.release(), expected_charged);
+    }
+
+    /// Binding a mirrored `slot.upload` view as an external condition avoids
+    /// `UnaddressedCondition` even when kernels bind non-host-addressed VRAM
+    /// (`host_address() == None`), while `HostWord::Port` reads the written
+    /// condition word from the paired pinned host allocation.
+    #[test]
+    fn ordinary_slot_upload_to_external_condition_reads_host_word_when_mirrored() {
+        use seismic_lang::checked::{Encoded, NativeImplementation, SourceFile, SourceSet, check_source_with};
+        use seismic_lang::registry::BackendName;
+
+        struct NoHostDeviceOnlyStorage;
+        impl crate::driver::Storage for NoHostDeviceOnlyStorage {
+            fn read(&self, _: u64, _: &mut [u8]) -> Result<(), ExecutionError> {
+                Ok(())
+            }
+            fn write(&self, _: u64, _: &[u8]) -> Result<(), ExecutionError> {
+                Ok(())
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn host_address(&self) -> Option<std::ptr::NonNull<u8>> {
+                None
+            }
+        }
+
+        static KERNELS: crate::native::CpuNativeKernels = crate::native::CpuNativeKernels {
+            digest: "mirrored-upload-external-condition",
+            elements: &[],
+            launches: &[crate::native::CpuLaunchVariants {
+                kernel: "fill",
+                variants: &crate::native::cpu::UNRUN_VARIANTS,
+            }],
+        };
+
+        let device = crate::devices::Devices::discover(&[])
+            .unwrap()
+            .open_backend(BackendName::Cpu)
+            .unwrap();
+        let charges = crate::memory::Charges::tally(&device);
+        let module = check_source_with(
+            SourceSet::new(vec![SourceFile {
+                path: "policy.seismic".into(),
+                text: "fn fill(policy: &tensor[3] i32, x: &mut tensor[4] f32):\n    return\n\nnative fill for cpu from \"fill.rs\":\n    launch fill:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n".into(),
+            }]),
+            &mut |_entry: &str, _native: &NativeImplementation| {
+                Ok::<_, std::convert::Infallible>(Some(std::borrow::Cow::Borrowed("")))
+            },
+        )
+        .expect("policy source checks");
+        let entry = module.entry_named("fill").expect("fill entry");
+        let kernel = Arc::new(NativePreparedAny {
+            inner: crate::native::NativePrepared::prepare(
+                &device,
+                &module,
+                entry,
+                seismic_lang::entry::ElementBindings::default(),
+                super::super::NativeSpecialization::new(),
+                Some(&KERNELS),
+            )
+            .expect("fill prepares"),
+        });
+
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let f32s = seismic_lang::registry::dense(seismic_lang::types::DType::F32);
+        let mut draft = NativeGraphDraft::new(&device);
+        let policy_port = draft.port(i32s, &[3]).unwrap();
+        let x_port = draft.port(f32s, &[4]).unwrap();
+        let make_args = || {
+            let mut args = EncodedWorkflowArgs::new();
+            args.push_result_tensor(policy_port.reference);
+            args.push_result_tensor(x_port.reference);
+            args
+        };
+        draft
+            .enqueue_under(
+                &kernel,
+                make_args(),
+                NodeCondition {
+                    port: policy_port,
+                    index: 0,
+                    encoded: Encoded::WhileSet,
+                },
+            )
+            .unwrap();
+        draft
+            .enqueue_under(
+                &kernel,
+                make_args(),
+                NodeCondition {
+                    port: policy_port,
+                    index: 2,
+                    encoded: Encoded::WhileClear,
+                },
+            )
+            .unwrap();
+        let plan = Arc::new(draft.seal().expect("graph with port conditions seals"));
+        let family = Arc::new(NativeGraphFamily::new(&[plan.clone()], 0).expect("family"));
+
+        // Model discrete CUDA's mirrored `UploadRegion`: pinned host allocation
+        // with `host_address().is_some()` paired with device-only VRAM storage
+        // (`host_address().is_none()`).
+        let region_bytes = 256u64;
+        let device_path = device.info().paths(seismic_topology::Contract::DeviceOnly)[0];
+        let alloc_mirrored_region = || -> (UploadRegion, u64) {
+            let host = charges
+                .allocate_mapped(seismic_topology::Contract::Upload, region_bytes, BUFFER_ALIGNMENT)
+                .unwrap();
+            let dev = crate::driver::Allocation::new_in(
+                crate::driver::fresh_allocation_identity(),
+                region_bytes,
+                device_path,
+                Box::new(NoHostDeviceOnlyStorage),
+                None,
+            );
+            let dev_id = dev.identity();
+            (UploadRegion { host, device: Some(dev) }, dev_id)
+        };
+
+        let x_bytes = vec![0u8; 4 * 4];
+        let x_tensor = Arc::new(TensorInner::from_host(&charges, f32s, &[4], &x_bytes).unwrap());
+
+        let policy_bytes = |words: [i32; 3]| -> Vec<u8> {
+            words.iter().flat_map(|w| w.to_ne_bytes()).collect()
+        };
+
+        // Negative control: an unmirrored view of `device_alloc` (the old
+        // `kernel_allocation()`-only `slot.upload` behavior) hits
+        // `UnaddressedCondition` when bound to a conditioned external port.
+        let (placed_check, _) = upload_placement(&[(i32s, &[3])]).unwrap();
+        let (offset_check, canonical_check) = &placed_check[0];
+        let (unmirrored_region, _) = alloc_mirrored_region();
+        let unmirrored_view = Arc::new(TensorInner::new_view(
+            device.clone(),
+            unmirrored_region.kernel_allocation().clone(),
+            *offset_check,
+            canonical_check.byte_len,
+            i32s,
+            vec![3],
+            canonical_check.strides.clone(),
+        ));
+        assert!(matches!(
+            plan.bindings().set(&charges, policy_port, unmirrored_view),
+            Err(WorkflowError::UnaddressedCondition { .. })
+        ));
+
+        // Positive path: `write_upload_host` + `upload_views` (the exact view
+        // construction of `NativeGraphFamilySlot::upload`) preserves the paired
+        // host allocation for condition reading across binding and slicing,
+        // while keeping `device_alloc` as the kernel-bound storage.
+        let make_slot = |words: [i32; 3]| -> (NativeGraphFamilySlot, Arc<TensorInner>, u64) {
+            let (region, dev_id) = alloc_mirrored_region();
+            let mut slot = family.new_slot(&charges, &[]).unwrap();
+            slot.uploads = vec![region];
+            let bytes = policy_bytes(words);
+            let tensors = [(i32s, &[3u64][..], bytes.as_slice())];
+            let (placed, _) = upload_placement(&[(i32s, &[3])]).unwrap();
+            let (_, taken) = idle_upload(&slot.uploads, 12, None).unwrap();
+            write_upload_host(&device, &taken.host, &tensors, &placed).unwrap();
+            let views = upload_views(&device, &taken, &tensors, placed);
+            let view = views.into_iter().next().unwrap();
+            (slot, view, dev_id)
+        };
+
+        // Case 1: policy[0] = 1 (WhileSet holds), policy[2] = 0 (WhileClear holds).
+        let (mut slot, policy_active, dev_id) = make_slot([1, 0, 0]);
+        assert!(policy_active.allocation().storage().host_address().is_none());
+        assert!(policy_active.condition_allocation().storage().host_address().is_some());
+        assert!(
+            policy_active
+                .slice_leading(0, 3)
+                .unwrap()
+                .condition_allocation()
+                .storage()
+                .host_address()
+                .is_some()
+        );
+        let mut bindings = plan.bindings();
+        bindings.set(&charges, policy_port, policy_active).unwrap();
+        bindings.set(&charges, x_port, x_tensor.clone()).unwrap();
+        let mut active = slot.activate(&plan).unwrap();
+        let ready = active.attach(bindings, plan.new_outputs(&charges).unwrap()).unwrap();
+        let mut sequence = NativeGraphSequence::new(&device, super::super::NativeQueue::Compute);
+        let _outputs = ready.queue(&mut sequence).unwrap();
+        assert_eq!(sequence.runs.len(), 1);
+        let run = &sequence.runs[0];
+        assert!(run.encodes(0, 0), "host condition word [1, 0, 0] must keep node 0 active");
+        assert!(run.encodes(1, 0), "host condition word [1, 0, 0] must keep node 1 active");
+        let mut buffers = Vec::new();
+        let _dispatch = run.dispatch(0, &mut buffers);
+        assert_eq!(
+            buffers[0].0.identity(),
+            dev_id,
+            "GPU kernel must bind the VRAM mirror, not the host allocation"
+        );
+        drop(sequence);
+
+        // Case 2: policy[0] = 0 (WhileSet fails) -> HostWord::Port omits node 0, keeps node 1.
+        let (mut slot_off, policy_while_set_false, _) = make_slot([0, 0, 0]);
+        let mut bindings = plan.bindings();
+        bindings.set(&charges, policy_port, policy_while_set_false).unwrap();
+        bindings.set(&charges, x_port, x_tensor.clone()).unwrap();
+        let mut active_off = slot_off.activate(&plan).unwrap();
+        let ready = active_off
+            .attach(bindings, plan.new_outputs(&charges).unwrap())
+            .unwrap();
+        let mut sequence = NativeGraphSequence::new(&device, super::super::NativeQueue::Compute);
+        let _ = ready.queue(&mut sequence).unwrap();
+        assert!(!sequence.runs[0].encodes(0, 0), "host condition word [0, 0, 0] must gate off WhileSet");
+        assert!(sequence.runs[0].encodes(1, 0), "host condition word [0, 0, 0] must keep WhileClear active");
+        drop(sequence);
+
+        // Case 3: policy[2] = 1 (WhileClear fails) -> keeps node 0, omits node 1.
+        let (mut slot_unless, policy_unless_false, _) = make_slot([1, 0, 1]);
+        let mut bindings = plan.bindings();
+        bindings.set(&charges, policy_port, policy_unless_false).unwrap();
+        bindings.set(&charges, x_port, x_tensor).unwrap();
+        let mut active_unless = slot_unless.activate(&plan).unwrap();
+        let ready = active_unless
+            .attach(bindings, plan.new_outputs(&charges).unwrap())
+            .unwrap();
+        let mut sequence = NativeGraphSequence::new(&device, super::super::NativeQueue::Compute);
+        let _ = ready.queue(&mut sequence).unwrap();
+        assert!(sequence.runs[0].encodes(0, 0), "host condition word [1, 0, 1] must keep WhileSet active");
+        assert!(!sequence.runs[0].encodes(1, 0), "host condition word [1, 0, 1] must gate off WhileClear");
+    }
+
+    /// Enforces immutable-upload ownership ("written once") on `slot.upload`
+    /// views (both mirrored discrete CUDA and unmirrored UMA): in-place host
+    /// rewrites (`write_from_host`, `write_chunks`, `write_shared`), GPU write
+    /// ports, and transfer writes/signals are refused so `host_mirror` cannot
+    /// diverge from `allocation`, while legally releasing and re-uploading into
+    /// the reused `UploadRegion` transitions a nonzero->zero condition cleanly.
+    #[test]
+    fn slot_upload_views_enforce_immutable_ownership_and_coherent_nonzero_to_zero_reuse() {
+        use seismic_lang::checked::{Encoded, NativeImplementation, SourceFile, SourceSet, check_source_with};
+        use seismic_lang::registry::BackendName;
+
+        struct NoHostDeviceOnlyStorage;
+        impl crate::driver::Storage for NoHostDeviceOnlyStorage {
+            fn read(&self, _: u64, _: &mut [u8]) -> Result<(), ExecutionError> {
+                Ok(())
+            }
+            fn write(&self, _: u64, _: &[u8]) -> Result<(), ExecutionError> {
+                Ok(())
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn host_address(&self) -> Option<std::ptr::NonNull<u8>> {
+                None
+            }
+        }
+
+        static KERNELS: crate::native::CpuNativeKernels = crate::native::CpuNativeKernels {
+            digest: "slot-upload-immutable-discriminator",
+            elements: &[],
+            launches: &[crate::native::CpuLaunchVariants {
+                kernel: "rewrite",
+                variants: &crate::native::cpu::UNRUN_VARIANTS,
+            }],
+        };
+
+        let device = crate::devices::Devices::discover(&[])
+            .unwrap()
+            .open_backend(BackendName::Cpu)
+            .unwrap();
+        let charges = crate::memory::Charges::tally(&device);
+        let module = check_source_with(
+            SourceSet::new(vec![SourceFile {
+                path: "rewrite.seismic".into(),
+                text: "fn rewrite(policy: &tensor[3] i32, out: &mut tensor[3] i32):\n    return\n\nnative rewrite for cpu from \"rewrite.rs\":\n    launch rewrite:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n".into(),
+            }]),
+            &mut |_entry: &str, _native: &NativeImplementation| {
+                Ok::<_, std::convert::Infallible>(Some(std::borrow::Cow::Borrowed("")))
+            },
+        )
+        .expect("rewrite source checks");
+        let entry = module.entry_named("rewrite").expect("rewrite entry");
+        let kernel = Arc::new(NativePreparedAny {
+            inner: crate::native::NativePrepared::prepare(
+                &device,
+                &module,
+                entry,
+                seismic_lang::entry::ElementBindings::default(),
+                super::super::NativeSpecialization::new(),
+                Some(&KERNELS),
+            )
+            .expect("rewrite prepares"),
+        });
+
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let mut draft = NativeGraphDraft::new(&device);
+        let policy_port = draft.port(i32s, &[3]).unwrap();
+        let out_port = draft.port(i32s, &[3]).unwrap();
+        let mut args = EncodedWorkflowArgs::new();
+        args.push_result_tensor(policy_port.reference);
+        args.push_result_tensor(out_port.reference);
+        draft
+            .enqueue_under(
+                &kernel,
+                args,
+                NodeCondition {
+                    port: policy_port,
+                    index: 0,
+                    encoded: Encoded::WhileSet,
+                },
+            )
+            .unwrap();
+        let plan = Arc::new(draft.seal().expect("graph seals"));
+        let family = Arc::new(NativeGraphFamily::new(&[plan.clone()], 0).expect("family"));
+
+        let encode = |words: [i32; 3]| -> Vec<u8> {
+            words.iter().flat_map(|w| w.to_ne_bytes()).collect()
+        };
+        let nonzero = encode([1, 0, 0]);
+        let zero = encode([0, 0, 0]);
+
+        let out_backing = Arc::new(TensorInner::from_host(&charges, i32s, &[3], &zero).unwrap());
+        let src_backing = Arc::new(TensorInner::from_host(&charges, i32s, &[3], &zero).unwrap());
+
+        let assert_immutable = |view: &Arc<TensorInner>| {
+            assert!(view.is_read_only());
+            assert!(view.host_address().is_none());
+            assert!(matches!(
+                view.write_from_host(&zero),
+                Err(TensorError::HostRegion(_))
+            ));
+            assert!(matches!(
+                view.write_chunks(|_| Ok(())),
+                Err(TensorError::HostRegion(_))
+            ));
+            assert!(matches!(
+                unsafe { view.write_shared(0, &zero) },
+                Err(TensorError::HostRegion(_))
+            ));
+            assert!(matches!(
+                view.store_release(0, 0),
+                Err(TensorError::HostRegion(_))
+            ));
+            assert!(matches!(
+                view.store_release_u64(0, 0),
+                Err(TensorError::HostRegion(_))
+            ));
+            assert!(matches!(
+                view.update_release_u64(0, |_| Some(0)),
+                Err(TensorError::HostRegion(_))
+            ));
+            assert!(matches!(
+                view.shared_words(),
+                Err(TensorError::HostRegion(_))
+            ));
+            // Derived slice preserves immutability too.
+            let sliced = view.slice_leading(0, 3).unwrap();
+            assert!(sliced.is_read_only());
+            assert!(matches!(
+                sliced.write_from_host(&zero),
+                Err(TensorError::HostRegion(_))
+            ));
+            // Refused on GPU-written external ports (`&mut out_port`).
+            assert!(matches!(
+                plan.bindings().set(&charges, out_port, view.clone()),
+                Err(WorkflowError::NativePortBinding { .. })
+            ));
+            // Refused as transfer destination or signal word.
+            assert!(matches!(
+                super::super::transfer::TransferInner::new(&device)
+                    .unwrap()
+                    .copy(&[super::super::transfer::TransferItem::Run(
+                        super::super::transfer::TransferRun {
+                            source: &src_backing,
+                            source_offset: 0,
+                            destination: view,
+                            destination_offset: 0,
+                            bytes: 12,
+                        },
+                    )]),
+                Err(super::super::transfer::TransferError::Run(_))
+            ));
+            assert!(matches!(
+                super::super::transfer::TransferInner::new(&device)
+                    .unwrap()
+                    .copy(&[super::super::transfer::TransferItem::Signal {
+                        word: view,
+                        offset: 0,
+                        value: 0,
+                    }]),
+                Err(super::super::transfer::TransferError::Run(_))
+            ));
+        };
+
+        // 1. Unmirrored UMA `slot.upload()` path: refuses every mutation path,
+        //    and transitions cleanly nonzero -> zero on legal reuse of the slot.
+        let mut uma_slot = family.new_slot(&charges, &[256]).unwrap();
+        let uma_nonzero = uma_slot
+            .upload(&[(i32s, &[3], nonzero.as_slice())])
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_immutable(&uma_nonzero);
+        let mut bindings = plan.bindings();
+        bindings.set(&charges, policy_port, uma_nonzero).unwrap();
+        bindings.set(&charges, out_port, out_backing.clone()).unwrap();
+        let mut active = uma_slot.activate(&plan).unwrap();
+        let ready = active.attach(bindings, plan.new_outputs(&charges).unwrap()).unwrap();
+        let mut seq = NativeGraphSequence::new(&device, super::super::NativeQueue::Compute);
+        let _ = ready.queue(&mut seq).unwrap();
+        assert!(seq.runs[0].encodes(0, 0), "UMA initial [1, 0, 0] must encode");
+        drop(seq);
+
+        let uma_zero = uma_slot
+            .upload(&[(i32s, &[3], zero.as_slice())])
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_immutable(&uma_zero);
+        let mut bindings = plan.bindings();
+        bindings.set(&charges, policy_port, uma_zero).unwrap();
+        bindings.set(&charges, out_port, out_backing.clone()).unwrap();
+        let mut active = uma_slot.activate(&plan).unwrap();
+        let ready = active.attach(bindings, plan.new_outputs(&charges).unwrap()).unwrap();
+        let mut seq = NativeGraphSequence::new(&device, super::super::NativeQueue::Compute);
+        let _ = ready.queue(&mut seq).unwrap();
+        assert!(!seq.runs[0].encodes(0, 0), "UMA reused [0, 0, 0] must gate off WhileSet");
+        drop(seq);
+
+        // 2. Mirrored discrete CUDA `UploadRegion` path: same immutability
+        //    guarantees plus coherent nonzero -> zero transition across legal
+        //    region reuse.
+        let region_bytes = 256u64;
+        let device_path = device.info().paths(seismic_topology::Contract::DeviceOnly)[0];
+        let mirrored_region = UploadRegion {
+            host: charges
+                .allocate_mapped(seismic_topology::Contract::Upload, region_bytes, BUFFER_ALIGNMENT)
+                .unwrap(),
+            device: Some(crate::driver::Allocation::new_in(
+                crate::driver::fresh_allocation_identity(),
+                region_bytes,
+                device_path,
+                Box::new(NoHostDeviceOnlyStorage),
+                None,
+            )),
+        };
+        let mut mirrored_slot = family.new_slot(&charges, &[]).unwrap();
+        mirrored_slot.uploads = vec![mirrored_region];
+
+        // Phase A: upload nonzero [1, 0, 0], verify all writes/outputs fail,
+        // and verify condition encodes active.
+        let view_nonzero = {
+            let tensors = [(i32s, &[3u64][..], nonzero.as_slice())];
+            let (placed, _) = upload_placement(&[(i32s, &[3])]).unwrap();
+            let (_, taken) = idle_upload(&mirrored_slot.uploads, 12, None).unwrap();
+            write_upload_host(&device, &taken.host, &tensors, &placed).unwrap();
+            upload_views(&device, &taken, &tensors, placed)
+                .into_iter()
+                .next()
+                .unwrap()
+        };
+        assert_immutable(&view_nonzero);
+        let mut bindings = plan.bindings();
+        bindings.set(&charges, policy_port, view_nonzero).unwrap();
+        bindings.set(&charges, out_port, out_backing.clone()).unwrap();
+        let mut active = mirrored_slot.activate(&plan).unwrap();
+        let ready = active.attach(bindings, plan.new_outputs(&charges).unwrap()).unwrap();
+        let mut seq = NativeGraphSequence::new(&device, super::super::NativeQueue::Compute);
+        let _ = ready.queue(&mut seq).unwrap();
+        assert!(seq.runs[0].encodes(0, 0), "mirrored [1, 0, 0] must encode");
+        drop(seq);
+
+        // Phase B: legally re-upload zero [0, 0, 0] into the now-idle region
+        // (simulating the legal reuse path); nonzero -> zero flips cleanly.
+        let view_zero = {
+            let tensors = [(i32s, &[3u64][..], zero.as_slice())];
+            let (placed, _) = upload_placement(&[(i32s, &[3])]).unwrap();
+            let (_, taken) = idle_upload(&mirrored_slot.uploads, 12, None).unwrap();
+            write_upload_host(&device, &taken.host, &tensors, &placed).unwrap();
+            upload_views(&device, &taken, &tensors, placed)
+                .into_iter()
+                .next()
+                .unwrap()
+        };
+        assert_immutable(&view_zero);
+        let mut bindings = plan.bindings();
+        bindings.set(&charges, policy_port, view_zero).unwrap();
+        bindings.set(&charges, out_port, out_backing).unwrap();
+        let mut active = mirrored_slot.activate(&plan).unwrap();
+        let ready = active.attach(bindings, plan.new_outputs(&charges).unwrap()).unwrap();
+        let mut seq = NativeGraphSequence::new(&device, super::super::NativeQueue::Compute);
+        let _ = ready.queue(&mut seq).unwrap();
+        assert!(
+            !seq.runs[0].encodes(0, 0),
+            "mirrored reused [0, 0, 0] must transition condition nonzero -> zero"
+        );
+    }
+
+    /// Dropping mirrored `slot.upload()` views while the async H2D mirror copy
+    /// is still in flight returns handle counts to 1 before `device_idle()` is
+    /// true. An immediate retry must prefer any region that is both handle-idle
+    /// and device-idle, and if all handle-idle regions have pending H2D work,
+    /// wait for one to finish rather than panicking in `assert_device_idle`.
+    #[test]
+    fn upload_region_drop_while_h2d_in_flight_prefers_idle_or_waits_without_panic() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct PendingH2D {
+            done: Arc<AtomicBool>,
+            retired: Arc<AtomicBool>,
+        }
+        impl crate::completion::DeviceCompletion for PendingH2D {
+            fn completed(&self) -> Result<bool, ExecutionError> {
+                Ok(self.done.load(Ordering::SeqCst))
+            }
+            fn ended(&self) -> Result<(), ExecutionError> {
+                self.retired.store(true, Ordering::SeqCst);
+                self.done.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let device = crate::devices::Devices::discover(&[])
+            .unwrap()
+            .open_backend(seismic_lang::registry::BackendName::Cpu)
+            .unwrap();
+        let charges = crate::memory::Charges::tally(&device);
+
+        // 1. With a spare free region: region 0 has an in-flight H2D copy even
+        //    after views are dropped (`is_handle_idle() == true`, `is_idle() == false`),
+        //    so `idle_upload` skips region 0 (even when preferred) and picks region 1
+        //    without retiring region 0.
+        let r0 = UploadRegion::allocate_with_mirror(&charges, 128, true).unwrap();
+        let r1 = UploadRegion::allocate_with_mirror(&charges, 128, true).unwrap();
+        let done0 = Arc::new(AtomicBool::new(false));
+        let retired0 = Arc::new(AtomicBool::new(false));
+        let fence0: Arc<dyn crate::completion::DeviceCompletion> = Arc::new(PendingH2D {
+            done: done0.clone(),
+            retired: retired0.clone(),
+        });
+        let queue = crate::driver::DeviceQueue::Native(super::super::NativeQueue::Compute);
+        r0.host.record_device_use(queue, fence0.clone(), false);
+        r0.device.as_ref().unwrap().record_device_use(queue, fence0, true);
+        assert!(r0.is_handle_idle());
+        assert!(!r0.is_device_idle());
+        assert!(!r0.is_idle());
+        assert!(r1.is_idle());
+
+        let uploads = [r0, r1];
+        let (picked_idx, picked_region) = idle_upload(&uploads, 64, Some(0)).unwrap();
+        assert_eq!(picked_idx, 1, "must prefer device-idle spare region over busy preferred region");
+        assert!(!retired0.load(Ordering::SeqCst), "must not block on region 0 when region 1 is free");
+        drop(picked_region);
+
+        // 2. When ALL handle-idle regions have pending H2D work (e.g. single-region
+        //    slot or all regions in flight): `idle_upload` waits for the pending
+        //    H2D work to retire and returns the region ready for `write_idle`.
+        let done1 = Arc::new(AtomicBool::new(false));
+        let retired1 = Arc::new(AtomicBool::new(false));
+        let fence1: Arc<dyn crate::completion::DeviceCompletion> = Arc::new(PendingH2D {
+            done: done1.clone(),
+            retired: retired1.clone(),
+        });
+        uploads[1].host.record_device_use(queue, fence1.clone(), false);
+        uploads[1].device.as_ref().unwrap().record_device_use(queue, fence1, true);
+        assert!(!uploads[0].is_idle() && !uploads[1].is_idle());
+
+        let (waited_idx, waited_region) = idle_upload(&uploads, 64, Some(0)).unwrap();
+        assert_eq!(waited_idx, 0);
+        assert!(retired0.load(Ordering::SeqCst), "must retire pending H2D work before reuse");
+        assert!(waited_region.is_device_idle());
+        drop(waited_region);
+        done1.store(true, Ordering::SeqCst);
     }
 }
 
@@ -9472,5 +10670,114 @@ mod condition_tests {
             draft.seal(),
             Err(CallError::Workflow(WorkflowError::ConditionWord { node: 0 }))
         ));
+    }
+}
+
+#[cfg(test)]
+mod site_resolution_tests {
+    use super::*;
+
+    /// Record-port and workspace-record sites bind their address table with
+    /// physical ABI extent `record_table_bytes(count)` at the exact table
+    /// offset (not the payload `site_bytes`), while direct external views bind
+    /// their payload allocation with extent `site_bytes` and retain any pooled
+    /// `SlabHold` lease.
+    #[test]
+    fn resolve_site_uses_record_table_bytes_at_nonzero_offset_and_keeps_payload_lease_separate() {
+        let device = crate::devices::Devices::discover(&[])
+            .expect("device discovery")
+            .open_backend(BackendName::Cpu)
+            .expect("CPU device");
+        let payload_alloc = Charges::recording(&device).allocate_zeroed(16_384, BUFFER_ALIGNMENT).unwrap();
+        let table_alloc = Charges::recording(&device).allocate_zeroed(256, BUFFER_ALIGNMENT).unwrap();
+        let workspace_records = Charges::recording(&device).allocate_zeroed(256, BUFFER_ALIGNMENT).unwrap();
+        let hold = crate::pool::SlabHold::new_for_test(7, 3);
+        let records = Arc::new(Records {
+            table: table_alloc.clone(),
+            table_offset: 24,
+            count: 4,
+            record: 4096,
+            storage: Some((payload_alloc.clone(), 0)),
+        });
+
+        let externals = vec![
+            Some(External {
+                allocation: payload_alloc.clone(),
+                condition_allocation: payload_alloc.clone(),
+                offset: 0,
+                records: Some(records),
+                slab_hold: Some(hold.clone()),
+            }),
+            Some(External {
+                allocation: payload_alloc.clone(),
+                condition_allocation: payload_alloc.clone(),
+                offset: 512,
+                records: None,
+                slab_hold: Some(hold.clone()),
+            }),
+        ];
+        let ws_rec = Some(workspace_records.clone());
+        let resolve = |region, offset, site_bytes, site_records| {
+            resolve_site_binding(
+                &externals,
+                &None,
+                &ws_rec,
+                &None,
+                &None,
+                &None,
+                region,
+                offset,
+                site_bytes,
+                site_records,
+            )
+        };
+
+        // 1) External record port: 2 x 4 KiB records (8192 payload bytes) at
+        //    site offset 4096 (entry 1) on a table starting at nonzero offset 24
+        //    -> physical ABI slice is `table_alloc` at offset 24 + 8 = 32 with
+        //    extent `record_table_bytes(2) == 16`, NOT 8192, and no payload lease.
+        let resolved_port = resolve(
+            Region::External(0),
+            4096,
+            8192,
+            SiteRecords::Port(2),
+        );
+        assert_eq!(resolved_port.allocation.identity(), table_alloc.identity());
+        assert_eq!(resolved_port.offset, 24 + seismic_lang::registry::record_table_entry(1));
+        assert_eq!(resolved_port.abi_bytes, seismic_lang::registry::record_table_bytes(2).unwrap());
+        assert_eq!(resolved_port.abi_bytes, 16);
+        assert!(resolved_port.lease.is_none());
+
+        // 2) Workspace record site: 3 records at table offset 16 -> physical
+        //    ABI extent is `record_table_bytes(3) == 24`, NOT payload 12288.
+        let resolved_ws = resolve(
+            Region::Workspace,
+            0,
+            12_288,
+            SiteRecords::Workspace {
+                records: NonZeroU64::new(3).unwrap(),
+                table: 16,
+            },
+        );
+        assert_eq!(resolved_ws.allocation.identity(), workspace_records.identity());
+        assert_eq!(resolved_ws.offset, 16);
+        assert_eq!(resolved_ws.abi_bytes, seismic_lang::registry::record_table_bytes(3).unwrap());
+        assert_eq!(resolved_ws.abi_bytes, 24);
+        assert!(resolved_ws.lease.is_none());
+
+        // 3) Direct pooled external view: payload offset 512 + 64 = 576,
+        //    physical ABI extent 256, carrying the live `SlabHold` lease.
+        let resolved_direct = resolve(
+            Region::External(1),
+            64,
+            256,
+            SiteRecords::None,
+        );
+        assert_eq!(resolved_direct.allocation.identity(), payload_alloc.identity());
+        assert_eq!(resolved_direct.offset, 576);
+        assert_eq!(resolved_direct.abi_bytes, 256);
+        let (lease_id, lease_dep) = resolved_direct.lease.expect("direct pooled view carries SlabHold lease");
+        assert_eq!(lease_id, hold.identity());
+        assert_eq!(lease_dep.strong_count(), 3, "hold + two externals keep SlabHold live");
     }
 }

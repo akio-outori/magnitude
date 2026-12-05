@@ -43,6 +43,7 @@ pub struct AttestedPrograms {
 pub(crate) struct AttestedTarget {
     pub residual_features: Option<NativeKernel<feature_rows::Entry>>,
     pub embedding: NativeKernel<embedding_rows::Entry>,
+    pub entry_norm: Option<NativeKernel<post_norm_residual::Entry>>,
     pub blocks: Vec<AttestedTargetBlock>,
     pub readout: ReadoutKernels,
     pub features: Option<NativeKernel<readout_features_rows::Entry>>,
@@ -57,6 +58,16 @@ pub(crate) struct AttestedTarget {
     pub taps: Option<TapKernels>,
     /// The per-layer entry, when the model has per-layer inputs.
     pub per_layer: Option<PerLayerEntryKernels>,
+    /// The tuned `attention_rel_bias` kernel for `ResidualForm::BlockAttention`
+    /// decoders (`PreparedBlockAttnRes`).
+    pub attention_rel_bias: Option<NativeKernel<magnitude_kernels::attention_rel_bias::Entry>>,
+    /// The tuned ranged `project_rows` kernels for `ResidualForm::BlockAttention`
+    /// decoders (`PreparedBlockAttnRes`).
+    pub block_attn_res_projects: HashMap<ProjectRowsKey, RangedKernels<project_rows::Entry>>,
+    /// The tuned ranged `project_segments` kernels for `ResidualForm::BlockAttention`
+    /// decoders (`PreparedBlockAttnRes`).
+    pub block_attn_res_segments:
+        HashMap<ProjectSegmentsKey, RangedKernels<magnitude_kernels::project_segments::Entry>>,
 }
 
 #[derive(Clone)]
@@ -208,6 +219,7 @@ fn output_scale(
 #[derive(Clone)]
 pub(crate) enum AttestedMixer {
     Attention(AttentionKernels),
+    BlockAttention,
     Recurrent(RecurrentKernels),
     StateSpace(StateSpaceKernels),
     ShortConv(ShortConvKernels),
@@ -290,7 +302,12 @@ pub(crate) struct AttestedDraft {
     pub blocks: Vec<DraftBlockKernels>,
     pub streams: Option<super::draft::AttestedDraftStreams>,
     pub embedding: NativeKernel<embedding_rows::Entry>,
+    pub entry_norm: Option<NativeKernel<post_norm_residual::Entry>>,
     pub head: ProjectionKernels,
+    /// Output-norm feature extraction and 2-bit shortlist readout kernels when
+    /// shortlist drafting is planned for this separate draft.
+    pub shortlist_features: Option<NativeKernel<readout_features_rows::Entry>>,
+    pub shortlist: Option<super::ShortlistReadoutKernels>,
     /// Token selection over the readout vocabulary.
     pub shape: NativeKernel<shape_rows::Entry>,
     pub sample: NativeKernel<sample_rows::Entry>,
@@ -723,6 +740,47 @@ impl AttestedPrograms {
             .collect()
     }
 
+    /// Each streamed layer's attested `routed_round` kernel, used for
+    /// non-spinning GPU-side prefill conversion on discrete CUDA (`Placer::Tier`).
+    pub(crate) fn expert_bank_rounds(
+        &self,
+        plan: &crate::ExpertBankPlan,
+    ) -> Result<Vec<seismic::NativeKernel<magnitude_kernels::routed_round::Entry>>, String> {
+        plan.layers()
+            .iter()
+            .map(|layer| {
+                let (scope, index) = (layer.scope, layer.sublayer());
+                match scope {
+                    WeightScope::DraftSublayer(_) => match &self.drafter {
+                        Some(AttestedDrafter::Draft(draft)) => draft
+                            .blocks
+                            .get(index.block as usize)
+                            .and_then(|block| block.bank.as_ref())
+                            .map(|bank| bank.round.clone())
+                            .ok_or_else(|| format!("{scope:?} has no bank entries")),
+                        _ => Err(format!("{scope:?} has no draft program")),
+                    },
+                    WeightScope::HeadSublayer(_) => match &self.drafter {
+                        Some(AttestedDrafter::Head(head)) => head
+                            .blocks
+                            .get(index.block as usize)
+                            .and_then(|block| block.bank.as_ref())
+                            .map(|bank| bank.round.clone())
+                            .ok_or_else(|| format!("{scope:?} has no bank entries")),
+                        _ => Err(format!("{scope:?} has no head program")),
+                    },
+                    _ => self
+                        .target
+                        .blocks
+                        .get(index.block as usize)
+                        .and_then(|block| block.bank.as_ref())
+                        .map(|bank| bank.round.clone())
+                        .ok_or_else(|| format!("{scope:?} has no bank entries")),
+                }
+            })
+            .collect()
+    }
+
     /// The target's graphs, prepared for `pass`: the pass the load's plan
     /// holds, which its in-process figure is priced at.
     pub fn prepare_target_graphs(
@@ -835,6 +893,7 @@ impl AttestedPrograms {
             tuning,
             room,
             selection_limits,
+            method,
             graph_demand: crate::programs::invocation_demand::GraphInvocationDemand::new(
                 method,
                 super::tuning::workload::terms(
@@ -879,36 +938,8 @@ impl AttestedPrograms {
         .map_err(|failure| CatalogError::native(charges.device().backend(), failure))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_for(
-        path: ExecutionPath,
-        planned_device: &PlannedDevice,
-        topology: &ProgramPlan,
-        load: &crate::ModelLoadPlan,
-        limits: TuningLimits,
-        selection_limits: crate::ResourceLimits,
-        method: crate::PlannedMethod,
-        charges: &seismic::Charges,
-        tuning: TuningContext<'_>,
-        unprepared: super::tuning::UnpreparedUnits,
-    ) -> Result<Self, CatalogFailure> {
-        let definition = tuning.definition;
-        let mut prepared = NativePreparationCache::prepare_programs(
-            Self::preparation_inputs(
-                path,
-                planned_device,
-                topology,
-                load,
-                limits,
-                selection_limits,
-                method,
-                charges,
-                tuning,
-                None,
-            )?,
-            unprepared,
-        )?;
-        let tuned = std::mem::take(&mut prepared.tuned);
+    #[inline(never)]
+    fn qualification_report(topology: &ProgramPlan, is_block_attn_res: bool) -> QualificationReport {
         let mut cases = Vec::new();
         let mut include = |case| {
             if !cases.contains(&case) {
@@ -923,12 +954,13 @@ impl AttestedPrograms {
         }
         include(QualificationCase::TargetEmbedding);
         for block in topology.target().blocks() {
-            include(match block.mixer() {
-                MixerProgramSlot::Attention(_) => QualificationCase::TargetAttention,
-                MixerProgramSlot::Recurrent(_) => QualificationCase::TargetRecurrent,
-                MixerProgramSlot::StateSpace(_) => QualificationCase::TargetStateSpace,
-                MixerProgramSlot::ShortConv(_) => QualificationCase::TargetShortConv,
-            });
+            match block.mixer() {
+                MixerProgramSlot::Attention(_) if is_block_attn_res => {}
+                MixerProgramSlot::Attention(_) => include(QualificationCase::TargetAttention),
+                MixerProgramSlot::Recurrent(_) => include(QualificationCase::TargetRecurrent),
+                MixerProgramSlot::StateSpace(_) => include(QualificationCase::TargetStateSpace),
+                MixerProgramSlot::ShortConv(_) => include(QualificationCase::TargetShortConv),
+            }
             match block.feed_forward() {
                 Some(FeedForwardProgramSlot::Dense(_)) => include(QualificationCase::TargetDense),
                 Some(FeedForwardProgramSlot::Routed(_)) => include(QualificationCase::TargetRouted),
@@ -950,7 +982,70 @@ impl AttestedPrograms {
         if topology.vision().is_some() {
             include(QualificationCase::Vision);
         }
-        let report = QualificationReport { cases };
+        QualificationReport { cases }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn prepare_programs_boxed(
+        path: ExecutionPath,
+        planned_device: &PlannedDevice,
+        topology: &ProgramPlan,
+        load: &crate::ModelLoadPlan,
+        limits: TuningLimits,
+        selection_limits: crate::ResourceLimits,
+        method: crate::PlannedMethod,
+        charges: &seismic::Charges,
+        tuning: TuningContext<'_>,
+        unprepared: super::tuning::UnpreparedUnits,
+    ) -> Result<Box<NativePreparationCache>, CatalogFailure> {
+        let inputs = Self::preparation_inputs(
+            path,
+            planned_device,
+            topology,
+            load,
+            limits,
+            selection_limits,
+            method,
+            charges,
+            tuning,
+            None,
+        )?;
+        Ok(Box::new(NativePreparationCache::prepare_programs(inputs, unprepared)?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_for(
+        path: ExecutionPath,
+        planned_device: &PlannedDevice,
+        topology: &ProgramPlan,
+        load: &crate::ModelLoadPlan,
+        limits: TuningLimits,
+        selection_limits: crate::ResourceLimits,
+        method: crate::PlannedMethod,
+        charges: &seismic::Charges,
+        tuning: TuningContext<'_>,
+        unprepared: super::tuning::UnpreparedUnits,
+    ) -> Result<Self, CatalogFailure> {
+        let definition = tuning.definition;
+        let mut prepared = Self::prepare_programs_boxed(
+            path,
+            planned_device,
+            topology,
+            load,
+            limits,
+            selection_limits,
+            method,
+            charges,
+            tuning,
+            unprepared,
+        )?;
+        let tuned = std::mem::take(&mut prepared.tuned);
+        let is_block_attn_res = matches!(
+            definition.decoder.residual,
+            magnitude_family_contracts::ResidualForm::BlockAttention { .. }
+        );
+        let report = Self::qualification_report(topology, is_block_attn_res);
         let target_plan = topology.target();
         check_rotary_divisors(load, tuning)?;
         // The decoder blocks of `slots`, whose sublayers' weights `scope`
@@ -987,6 +1082,9 @@ impl AttestedPrograms {
                     })
                     .transpose()?;
                 let mixer = match block.mixer() {
+                    MixerProgramSlot::Attention(_) if is_block_attn_res => {
+                        AttestedMixer::BlockAttention
+                    }
                     MixerProgramSlot::Attention(binding) => AttestedMixer::Attention(
                         prepared
                             .target
@@ -1101,6 +1199,10 @@ impl AttestedPrograms {
             Ok(blocks)
         };
         let blocks = attest_blocks(target_plan.blocks(), WeightScope::TargetSublayer)?;
+        let entry_norm = target_plan
+            .entry_norm()
+            .map(|nw| slot(&prepared.target.entry_norm, nw, "post_norm_residual"))
+            .transpose()?;
         let target = AttestedTarget {
             residual_features: prepared.target.residual_features.clone(),
             embedding: slot(
@@ -1108,6 +1210,7 @@ impl AttestedPrograms {
                 target_plan.embedding(),
                 "embedding_rows",
             )?,
+            entry_norm,
             blocks,
             readout: prepared
                 .target
@@ -1132,6 +1235,7 @@ impl AttestedPrograms {
             token_copy: prepared.glue.selection_notice.clone(),
             taps: target_plan
                 .taps()
+                .filter(|t| t.linear_fusion)
                 .map(|taps| {
                     prepared
                         .target
@@ -1151,6 +1255,31 @@ impl AttestedPrograms {
                         .ok_or_else(|| missing("per_layer_entry_stages", binding))
                 })
                 .transpose()?,
+            attention_rel_bias: if is_block_attn_res
+                && target_plan
+                    .blocks()
+                    .iter()
+                    .any(|b| matches!(b.mixer(), MixerProgramSlot::Attention(_)))
+            {
+                Some(
+                    prepared
+                        .attention_rel_bias
+                        .clone()
+                        .ok_or_else(|| missing("attention_rel_bias", "block_attn_res"))?,
+                )
+            } else {
+                None
+            },
+            block_attn_res_projects: if is_block_attn_res {
+                prepared.block_attn_res_projects.clone()
+            } else {
+                HashMap::new()
+            },
+            block_attn_res_segments: if is_block_attn_res {
+                prepared.block_attn_res_segments.clone()
+            } else {
+                HashMap::new()
+            },
         };
         let drafter = match (topology.drafter(), prepared.drafter.as_ref()) {
             (None, None) => None,
@@ -1424,10 +1553,37 @@ impl AttestedPrograms {
                         .embedding
                         .clone()
                         .ok_or_else(|| missing("embedding_rows", draft_plan.embedding()))?,
+                    entry_norm: draft_plan
+                        .entry_norm()
+                        .map(|nw| {
+                            handles
+                                .entry_norm
+                                .clone()
+                                .ok_or_else(|| missing("post_norm_residual", nw))
+                        })
+                        .transpose()?,
                     head: handles
                         .head
                         .clone()
                         .ok_or_else(|| missing("readout_head_rows", "draft"))?,
+                    shortlist_features: draft_plan
+                        .shortlist()
+                        .map(|weight| {
+                            handles
+                                .shortlist_features
+                                .clone()
+                                .ok_or_else(|| missing("readout_features_rows", weight))
+                        })
+                        .transpose()?,
+                    shortlist: draft_plan
+                        .shortlist()
+                        .map(|weight| {
+                            handles
+                                .shortlist
+                                .clone()
+                                .ok_or_else(|| missing("draft_shortlist_readout", weight))
+                        })
+                        .transpose()?,
                     shape: handles
                         .shape
                         .clone()
@@ -1931,25 +2087,25 @@ impl AttestedPrograms {
 
     /// Release import-only kernels (`import_dense`, `repack_weight`,
     /// `packing_bound`) no longer needed after target weight import completes.
-    /// When lazy components (`head` or `vision`) remain to be bound, retains
-    /// only the slots required by their non-target weights.
-    pub fn release_target_imports(&self, load: &crate::ModelLoadPlan, keep_lazy_components: bool) {
+    /// Retains the exact import slots required by any component declared in
+    /// `reloadable` (e.g. an evictable drafter or vision encoder) so future
+    /// unload/reload cycles cannot lose their prepared import programs.
+    pub fn release_target_imports(
+        &self,
+        load: &crate::ModelLoadPlan,
+        reloadable: ReloadableComponents,
+    ) {
         let mut imports = self.imports.borrow_mut();
-        if !keep_lazy_components {
+        if !reloadable.any() {
             *imports = Vec::new();
             return;
         }
-        let needed: std::collections::HashSet<ImportProgramSlot> = load
-            .weights()
-            .filter(|weight| {
-                !matches!(
-                    weight.role.scope,
-                    WeightScope::Target
-                        | WeightScope::TargetSublayer(_)
-                        | WeightScope::TargetBranch { .. }
-                )
-            })
-            .map(ImportProgramSlot::of)
+        let head_weights = if reloadable.drafter { load.head().unwrap_or(&[]) } else { &[] };
+        let vision_weights = if reloadable.vision { load.vision().unwrap_or(&[]) } else { &[] };
+        let needed: std::collections::HashSet<ImportProgramSlot> = head_weights
+            .iter()
+            .chain(vision_weights.iter())
+            .filter_map(ImportProgramSlot::required_for)
             .collect();
         imports.retain(|(slot, _)| needed.contains(slot));
         if imports.is_empty() {
@@ -2020,6 +2176,30 @@ impl AttestedPrograms {
     /// because no record was stored for them.
     pub fn unprepared(&self) -> usize {
         self.unprepared
+    }
+}
+
+/// Optional model components whose weights may be evicted and reloaded over
+/// the lifetime of a load (`CacheKind::Drafter` / `CacheKind::Vision`).
+///
+/// Passing this typed value to [`AttestedPrograms::release_target_imports`]
+/// retains import program slots for any declared reloadable component via
+/// [`ImportProgramSlot::required_for`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReloadableComponents {
+    /// Draft head or standalone drafter component (`CacheKind::Drafter`).
+    pub drafter: bool,
+    /// Vision projector component (`CacheKind::Vision`).
+    pub vision: bool,
+}
+
+impl ReloadableComponents {
+    /// No reloadable components: all import program slots may be released.
+    pub const NONE: Self = Self { drafter: false, vision: false };
+
+    /// Whether any reloadable component requires retaining its import slots.
+    pub const fn any(self) -> bool {
+        self.drafter || self.vision
     }
 }
 

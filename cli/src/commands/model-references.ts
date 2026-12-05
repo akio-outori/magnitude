@@ -1,13 +1,11 @@
 import { homedir } from "node:os"
 import { isAbsolute, join, resolve } from "node:path"
 import {
-  CatalogFormModelIdSchema,
-  CustomFormModelIdSchema,
+  ExploreGroupIdSchema,
   HuggingFaceRepositoryIdSchema,
   ModelIdSchema,
-  type CatalogFormModelId,
-  type CustomFormModelId,
   type DrafterReference,
+  type ExploreGroupId,
   type HuggingFaceRepositoryId,
   type ModelId,
 } from "@magnitudedev/sdk"
@@ -19,28 +17,31 @@ export class ModelCommandError extends Data.TaggedError("ModelCommandError")<{
 
 const fail = (message: string) => Effect.fail(new ModelCommandError({ message }))
 
-export const decodeCatalogId = (input: string): Effect.Effect<CatalogFormModelId, ModelCommandError> =>
-  Schema.decodeUnknown(CatalogFormModelIdSchema)(input).pipe(
-    Effect.mapError(() => new ModelCommandError({ message: `Invalid model ID: ${input}` })),
-  )
+const isModelId = Schema.is(ModelIdSchema)
+
+/** Whether a string looks like a legacy `<base>:<variant>` alias rather than a canonical ID or repo reference. */
+export const isLegacyModelAlias = (input: string): boolean => {
+  if (input.length === 0 || input.startsWith("hf:") || input.startsWith("local:")) return false
+  if (input.includes("/") || input.includes("\\") || /\s/.test(input)) return false
+  const parts = input.split(":")
+  return (parts.length === 2 || parts.length === 3) && parts.every((part) => part.length > 0)
+}
 
 export const decodeModelId = (input: string): Effect.Effect<ModelId, ModelCommandError> =>
   Schema.decodeUnknown(ModelIdSchema)(input).pipe(
     Effect.mapError(() => new ModelCommandError({ message: `Invalid model ID: ${input}` })),
   )
 
-const isCatalogId = Schema.is(CatalogFormModelIdSchema)
-const isCustomId = Schema.is(CustomFormModelIdSchema)
+export type ModelIdReference =
+  | { readonly _tag: "Canonical"; readonly modelId: ModelId }
+  | { readonly _tag: "Legacy"; readonly alias: string }
 
-/** A custom model ID; a catalog ID gets `catalogRefusal` so the person learns why instead of a syntax error. */
-export const decodeCustomModelId = (
-  input: string,
-  catalogRefusal: (modelId: CatalogFormModelId) => string,
-): Effect.Effect<CustomFormModelId, ModelCommandError> => isCatalogId(input)
-  ? fail(catalogRefusal(input))
-  : Schema.decodeUnknown(CustomFormModelIdSchema)(input).pipe(
-      Effect.mapError(() => new ModelCommandError({ message: `Invalid model ID: ${input}` })),
-    )
+/** Accepts canonical `hf:` / `local:` IDs and boundary-only legacy `<base>:<variant>` aliases. */
+export const parseModelIdReference = (input: string): Effect.Effect<ModelIdReference, ModelCommandError> => {
+  if (isModelId(input)) return Effect.succeed({ _tag: "Canonical", modelId: input })
+  if (isLegacyModelAlias(input)) return Effect.succeed({ _tag: "Legacy", alias: input })
+  return fail(`Invalid model ID: ${input}`)
+}
 
 const HUGGING_FACE_HOSTS = new Set(["huggingface.co", "www.huggingface.co", "hf.co"])
 
@@ -96,17 +97,27 @@ export const parseHuggingFaceReference = (input: string): Option.Option<HuggingF
 export const huggingFaceFileOfModelId = (modelId: string): Option.Option<string> =>
   /^hf:[^/]+\/[^/]+\/.+\.gguf$/i.test(modelId) ? Option.some(modelId.slice("hf:".length)) : Option.none()
 
+export const MODEL_REFERENCE_MESSAGE = "Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]"
+
+/** Whether a string can name an Explore model group without its quant (such as `lfm3-1.7b`). */
+export const isExploreGroupReference = (input: string): boolean =>
+  Schema.is(ExploreGroupIdSchema)(input) && !/\s/.test(input) && !isLocalPathReference(input)
+
 export type PullReference =
-  | { readonly _tag: "Catalog"; readonly modelId: CatalogFormModelId }
-  | { readonly _tag: "Custom"; readonly modelId: CustomFormModelId }
+  | { readonly _tag: "Model"; readonly modelId: ModelId }
+  | { readonly _tag: "Legacy"; readonly alias: string }
+  | { readonly _tag: "ExploreGroup"; readonly groupId: ExploreGroupId }
   | { readonly _tag: "HuggingFace"; readonly reference: HuggingFaceReference }
 
 export const parsePullReference = (input: string): Effect.Effect<PullReference, ModelCommandError> => {
-  if (isCatalogId(input)) return Effect.succeed({ _tag: "Catalog", modelId: input })
-  if (isCustomId(input)) return Effect.succeed({ _tag: "Custom", modelId: input })
+  if (input.length === 0 || isLocalPathReference(input)) return fail(`${MODEL_REFERENCE_MESSAGE}: ${input}`)
+  if (isModelId(input)) return Effect.succeed({ _tag: "Model", modelId: input })
+  if (isLegacyModelAlias(input)) return Effect.succeed({ _tag: "Legacy", alias: input })
   return Option.match(parseHuggingFaceReference(input), {
-    onNone: () => fail(`Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]: ${input}`),
     onSome: (reference) => Effect.succeed({ _tag: "HuggingFace" as const, reference }),
+    onNone: () => isExploreGroupReference(input)
+      ? Effect.succeed({ _tag: "ExploreGroup" as const, groupId: input as ExploreGroupId })
+      : fail(`${MODEL_REFERENCE_MESSAGE}: ${input}`),
   })
 }
 
@@ -119,13 +130,16 @@ export const isLocalPathReference = (input: string): boolean =>
   || input.startsWith("\\")
   || /^[A-Za-z]:[\\/]/.test(input)
   || input.startsWith(".\\")
-  || (input.toLowerCase().endsWith(".gguf") && input.split("/").length <= 2 && !/^https?:\/\//i.test(input))
+  || input.startsWith("..\\")
+  || (input.toLowerCase().endsWith(".gguf") && input.split("/").length <= 2 && !input.includes(":"))
 
 /** Paths are sent to the service absolute, since it does not share this process's working directory. */
 export const absolutePath = (input: string, cwd = process.cwd()): string =>
-  input === "~" || input.startsWith("~/")
-    ? join(homedir(), input.slice(1))
-    : isAbsolute(input) ? input : resolve(cwd, input)
+  input === "~"
+    ? homedir()
+    : input.startsWith("~/") || input.startsWith("~\\")
+      ? join(homedir(), input.slice(2))
+      : isAbsolute(input) ? input : resolve(cwd, input)
 
 export const BUILT_IN_DRAFTER = "built-in"
 
@@ -135,18 +149,17 @@ export type DrafterArgument =
   | { readonly _tag: "Reference"; readonly reference: DrafterReference }
   | { readonly _tag: "Lookup"; readonly reference: string }
 
-/** `auto`, `none`, `built-in`, a catalog model ID, or any Hugging Face or local drafter the service resolves. */
+/** `auto`, `none`, `built-in`, or any Hugging Face or local drafter the service resolves. */
 export const parseDrafterArgument = (
   input: string,
   cwd = process.cwd(),
 ): Effect.Effect<DrafterArgument, ModelCommandError> => {
   const value = input.trim()
-  if (value.length === 0) return fail("Drafter must be auto, none, built-in, a model ID, a Hugging Face reference, or a GGUF path")
+  if (value.length === 0) return fail("Drafter must be auto, none, built-in, a Hugging Face reference, or a GGUF path")
   const lower = value.toLowerCase()
   if (lower === "auto") return Effect.succeed({ _tag: "Auto" })
   if (lower === "none") return Effect.succeed({ _tag: "None" })
   if (lower === BUILT_IN_DRAFTER) return Effect.succeed({ _tag: "Reference", reference: { _tag: "Embedded" } })
-  if (isCatalogId(value)) return Effect.succeed({ _tag: "Reference", reference: { _tag: "Catalog", modelId: value } })
   return Effect.succeed({
     _tag: "Lookup",
     reference: isLocalPathReference(value) ? absolutePath(value, cwd) : value,
@@ -156,7 +169,6 @@ export const parseDrafterArgument = (
 /** The argument that selects this drafter again with `--drafter` or `models drafter`. */
 export const drafterReferenceArgument = (reference: DrafterReference): string => {
   switch (reference._tag) {
-    case "Catalog": return reference.modelId
     case "Embedded": return BUILT_IN_DRAFTER
     case "HuggingFace": return `${reference.repository}/${reference.path}`
     case "Local": return reference.path

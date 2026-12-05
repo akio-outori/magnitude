@@ -49,6 +49,41 @@ pub fn drafted(
     (directory, definition, domain, bindings)
 }
 
+/// [`drafted`] with lookahead and prompt chaining enabled at `context` rows
+/// and `chain_capacity`, so real primed prompt chains (including closing
+/// front head launches) execute end-to-end with an enabled head component.
+#[cfg(test)]
+pub(crate) fn drafted_chaining(
+    test: &str,
+    context: u64,
+    chain_capacity: usize,
+) -> (
+    std::path::PathBuf,
+    Rc<ModelDefinition>,
+    Box<ExecutorDomain>,
+    crate::StateBindings,
+) {
+    let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+    let mut mtp = crate::planning::fixtures::with_mtp_head(crate::planning::fixtures::fixture_definition());
+    mtp.decoder.context_limit = context;
+    let (directory, definition, package) =
+        fixture_with(test, mtp, crate::planning::fixtures::fixture_manifest);
+    let method = PlannedMethod::Mtp { greedy_proposals: 2, sampled_proposals: 2, widths: crate::DraftWidths::Adaptive };
+    let (domain, bindings, _, _) = load_read(&LoadRequest {
+        catalog: &catalog,
+        definition: &definition,
+        package: &package,
+        backend: seismic::BackendName::Cpu,
+        limits: limits(4, true, chain_capacity, 0),
+        banked: Banked::Resident,
+        method,
+        codec: KvCodec::Dense,
+        machine: Machine::Still,
+        pass: None,
+    });
+    (directory, definition, domain, bindings)
+}
+
 /// A plain load of the planning fixture's decoder at `context` rows on the
 /// CPU, its memory read as the fixture's alone (`Machine::Still`): what an
 /// owner's tests of a request writing toward a long context decode on. The
@@ -410,6 +445,7 @@ pub(crate) fn fixture_stored(
 pub(crate) fn limits(rows: usize, lookahead: bool, chain_capacity: usize, logits: usize) -> ResourceLimits {
     ResourceLimits {
         max_launch_rows: rows,
+        max_prefill_rows: rows,
         max_launch_slots: 2,
         max_selected_rows: 2,
         max_drafting_slots: 2,
@@ -799,7 +835,7 @@ fn bind_domain(
     // As the engine's load records them: the arena it allocated, the
     // target's weights, each charged to its claim as it was made.
     let mut recorded = crate::memory::ledger::Recorded::default();
-    let scratch = crate::memory::ClaimDemand { device: execution.resources().bytes().scratch, ..Default::default() };
+    let scratch = execution.resources().scratch_demand().unwrap();
     let resources = crate::domain::fixtures::fixture_charged(
         &device,
         &ledgers,

@@ -895,7 +895,7 @@ impl OpenedKind {
                 device.allocate_block(kind, bytes, access.clone(), |service| service.allocate_block(kind, bytes, entry, fill))
             }
             #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(device) => device.allocate_block(kind, bytes, entries(kind), access.clone(), fill),
+            Self::Vulkan(device) => device.allocate_block(&[kind], bytes, entries(kind), access.clone(), fill),
         };
         allocate_across_kinds(&ids, allocate)
     }

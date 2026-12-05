@@ -1,12 +1,13 @@
 import { useState } from "react"
 import { Option } from "effect"
 import { Result, useAtomSet } from "@effect-atom/atom-react"
-import type { CatalogFormModelId, CustomLocalModel } from "@magnitudedev/sdk"
+import type { HuggingFaceFormModelId } from "@magnitudedev/sdk"
 import { deriveHardwareRoles, formatStorageSize, useLocalInferenceHardware, useLocalModelMutations, useLocalModels } from "@magnitudedev/client-common"
 import { useSession } from "../../session"
 import { useServiceObservation } from "../../service-view"
 import { discoveredModel, onThisComputer, unrunnableFile } from "./data"
 import { machineView } from "./machine"
+import { ModelStorageInline } from "./model-storage-picker"
 import { Onboarding, preparationLabels, type PreparationStep } from "./onboarding"
 import { recordOnboardingCompleted } from "./onboarding-record"
 import { recommendationsSettled, recommendedForYourMachine, useRecommendations } from "./recommendations"
@@ -22,7 +23,7 @@ export function OnboardingScreen() {
   const memory = Result.isSuccess(hardware) ? deriveHardwareRoles(hardware.value).servingMemory : "Device"
   const recommendations = useRecommendations(usOnly, memory)
   const local = Result.isSuccess(models) ? models.value : null
-  const found = (local?.models ?? []).filter((model): model is CustomLocalModel => model._tag === "Custom" && model.origin._tag === "Found")
+  const found = (local?.models ?? []).filter((model) => Option.exists(model.origin, origin => origin._tag === "Found"))
   const owned = new Set((local?.models ?? []).filter(onThisComputer).map(model => String(model.modelId)))
   const offered = recommendedForYourMachine(recommendations.offered, owned)
   const observation = useServiceObservation()
@@ -44,8 +45,9 @@ export function OnboardingScreen() {
   const steps: readonly PreparationStep[] | null = active === -1 ? null
     : progress.map((step, index) => ({ label: step.label, subtitle: step.subtitle, detail: step.detail, fraction: step.fraction, state: step.done ? "done" : index === active ? "active" : "pending" }))
   const measuring = steps !== null
+  const machine = Result.isSuccess(hardware) ? machineView(hardware.value) : null
   return <Onboarding
-    machine={Result.isSuccess(hardware) ? machineView(hardware.value) : null}
+    machine={machine}
     preparation={steps}
     discovered={found.flatMap(model => { const view = discoveredModel(model); return view ? [view] : [] })}
     unrunnable={(local?.unsupported ?? []).map(unrunnableFile)}
@@ -56,7 +58,8 @@ export function OnboardingScreen() {
     usOnly={usOnly}
     setUsOnly={setUsOnly}
     owned={owned}
-    onDownload={(_, quant) => { install(quant.key as CatalogFormModelId); recordOnboardingCompleted(true); complete(Option.some(quant.key as CatalogFormModelId)) }}
-    onUse={quant => { recordOnboardingCompleted(true); complete(Option.some(quant.key as CatalogFormModelId)) }}
+    storage={<ModelStorageInline freeDiskBytes={machine?.freeDiskBytes ?? null} />}
+    onDownload={(_, quant) => { install(quant.key as HuggingFaceFormModelId); recordOnboardingCompleted(true); complete(Option.some(quant.key as HuggingFaceFormModelId)) }}
+    onUse={quant => { recordOnboardingCompleted(true); complete(Option.some(quant.key as HuggingFaceFormModelId)) }}
     onFinish={() => { recordOnboardingCompleted(true); complete(Option.none()) }} />
 }

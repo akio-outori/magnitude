@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, reason = "a test starts threads of its own")]
+
 use magnitude_templates::{
     build_info, Event, Relaxation, RelaxationReason, RelaxationSubject, Request, SpecialTokens,
     Template, TerminalCause, ToolChoice,
@@ -551,4 +553,87 @@ fn preserve_policy_covers_all_template_toggle_names_and_thinking_transitions() {
     assert!(!render(clear_tmpl, two_turns.clone(), json!({"clear_thinking": true})).contains("<think>R1</think>"));
     assert!(render(&drop_tmpl, two_turns.clone(), json!({})).contains("<think>R1</think>"));
     assert!(!render(&drop_tmpl, two_turns, json!({"drop_thinking": true})).contains("<think>R1</think>"));
+}
+
+#[test]
+fn concurrent_filter_statement_and_utf8_case_filters_are_thread_safe() {
+    use std::sync::{Arc, Barrier};
+
+    let source = "{% for m in messages %}{% filter upper %}{{ m.role }}{% endfilter %}: {% filter trim %}{{ m.content }}{% endfilter %}\n{% endfor %}";
+    let template = Arc::new(Template::new(source, &Default::default()).unwrap());
+    let threads = 8;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let template = Arc::clone(&template);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..64 {
+                let req = Request::new(
+                    vec![json!({"role": "user", "content": "  héllo 世界  "})],
+                    0,
+                );
+                let prompt = template.prepare(&req).unwrap().description().prompt.clone();
+                assert_eq!(prompt, "USER: héllo 世界");
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("concurrent filter_statement thread panicked");
+    }
+}
+
+#[test]
+fn qwen4_compact_think_tool_calls_and_continuation() {
+    const QWEN4: &str = include_str!("assets/qwen4-35b-a3b.jinja");
+    let template = Template::new(QWEN4, &Default::default()).unwrap();
+
+    // Default thinking on: compact "<|im_start|>assistant\n<think>" without newline after <think>.
+    let mut req = Request::new(vec![json!({"role": "user", "content": "Hello"})], 0);
+    req.tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }
+        }
+    })];
+    let prep = template.prepare(&req).unwrap();
+    let desc = prep.description();
+    assert_eq!(desc.generation_prefix, "<|im_start|>assistant\n<think>");
+    assert_eq!(desc.thinking_ends, vec!["</think>", "<tool_call>"]);
+
+    // Parse compact reasoning + content + tool call.
+    let output = "Checking weather</think>Sure!<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    let mut stream = prep.stream(4096).unwrap();
+    let mut transcript = Transcript::default();
+    transcript.accept(stream.feed(output.as_bytes()).unwrap());
+    transcript.accept(stream.finish(TerminalCause::Natural).unwrap());
+    assert_eq!(transcript.reasoning, "Checking weather");
+    assert_eq!(transcript.content, "Sure!");
+    assert_eq!(transcript.calls.len(), 1);
+    assert_eq!(transcript.calls[0].0, "get_weather");
+    assert_eq!(transcript.calls[0].2, r#"{"city":"Paris"}"#);
+    assert!(transcript.calls[0].3);
+
+    // Thinking off: compact "<|im_start|>assistant\n<think></think>", content only.
+    let mut off = req.clone();
+    off.template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let off_prep = template.prepare(&off).unwrap();
+    assert_eq!(
+        off_prep.description().generation_prefix,
+        "<|im_start|>assistant\n<think></think>"
+    );
+    let mut off_stream = off_prep.stream(4096).unwrap();
+    let mut off_transcript = Transcript::default();
+    off_transcript.accept(off_stream.feed(b"Hello, world!").unwrap());
+    off_transcript.accept(off_stream.finish(TerminalCause::Natural).unwrap());
+    assert_eq!(off_transcript.reasoning, "");
+    assert_eq!(off_transcript.content, "Hello, world!");
 }

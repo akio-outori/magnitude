@@ -40,7 +40,7 @@ use super::interest::Stands;
 use super::watcher::Step;
 use super::yielding::Yielding;
 use super::DEPTHS;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, MutexGuard};
 
 /// What a read logged into the ranking is evidence of: a decode step's
@@ -97,6 +97,9 @@ pub struct Rows {
     pub(super) experts: usize,
     pub(super) choices: usize,
     pub(super) depths: Vec<u8>,
+    /// Number of token rows contributing to this sample (`depths.len()` for
+    /// per-row `Rows::of`; `sum(count) / choices` for `Rows::union`).
+    pub(super) contributing_rows: f64,
     pub(super) verifies: bool,
     pub(super) priors: Vec<f32>,
     pub(super) chosen: Vec<bool>,
@@ -137,7 +140,15 @@ impl Rows {
                 }
             }
         }
-        Self { experts, choices, depths: depths.to_vec(), verifies: false, priors, chosen }
+        Self {
+            experts,
+            choices,
+            contributing_rows: depths.len() as f64,
+            depths: depths.to_vec(),
+            verifies: false,
+            priors,
+            chosen,
+        }
     }
 
     /// A prompt group's union of `experts` experts, whose keys are unknown:
@@ -146,6 +157,11 @@ impl Rows {
     /// own rate of choosing it.
     pub fn union(experts: usize, choices: usize, routed: &[(usize, u32)]) -> Self {
         let total = routed.iter().map(|&(_, count)| f64::from(count)).sum::<f64>();
+        let contributing_rows = if choices > 0 && total > 0.0 {
+            (total / choices as f64).max(1.0)
+        } else {
+            1.0
+        };
         let mut priors = vec![0.0f32; experts];
         let mut chosen = vec![false; experts];
         for &(expert, count) in routed {
@@ -154,7 +170,20 @@ impl Rows {
                 priors[expert] = (choices as f64 * f64::from(count) / total).min(1.0) as f32;
             }
         }
-        Self { experts, choices, depths: vec![0], verifies: false, priors, chosen }
+        Self {
+            experts,
+            choices,
+            depths: vec![0],
+            contributing_rows,
+            verifies: false,
+            priors,
+            chosen,
+        }
+    }
+
+    /// Effective number of token rows that contributed to this sample (at least 1).
+    pub(super) fn contributing_rows(&self) -> f64 {
+        self.contributing_rows.max(1.0)
     }
 
     pub(super) fn experts(&self) -> usize {
@@ -308,6 +337,46 @@ impl Expected {
     pub fn sooner(self) -> f64 {
         self.s
     }
+
+    /// Scale expected uses by `visits` (the physical stack's logical visit
+    /// frequency per decode step, `>= 1`) so looped stacks earn capacity
+    /// proportional to marginal expected uses per charged byte.
+    pub fn scaled(self, visits: usize) -> Self {
+        assert!(visits >= 1, "visit count must be positive");
+        if visits == 1 {
+            return self;
+        }
+        let scale = visits as f64;
+        Self::new(self.n * scale, self.s * scale)
+    }
+
+    /// Normalize expected uses by `footprint` (record byte size or granule
+    /// count) so pooled eviction ranks by hits-per-byte
+    /// (`expert-streaming.md` §5 & §7).
+    pub fn normalized(self, footprint: u64) -> Self {
+        assert!(footprint > 0, "record footprint must be positive");
+        if footprint == 1 {
+            return self;
+        }
+        let inv = 1.0 / footprint as f64;
+        Self::new(self.n * inv, self.s * inv)
+    }
+
+    /// Add an intra-step (same-step, lead 0) expected use `same_step` ∈ [0, 1]
+    /// from an earlier visit of the same physical stack in the current step.
+    pub(super) fn with_same_step(self, same_step: f64, horizon: horizon::Horizon, a_bar: f64) -> Self {
+        if same_step == 0.0 {
+            return self;
+        }
+        assert!(same_step.is_finite() && (0.0..=1.0).contains(&same_step), "invalid same-step probability {same_step}");
+        match horizon {
+            horizon::Horizon::Tokens(tau) => {
+                let m = (tau.get() / a_bar).floor();
+                Self::new(self.n + same_step, self.s + (m + 1.0) * same_step)
+            }
+            horizon::Horizon::Unbounded => Self::new(self.n, self.s + same_step),
+        }
+    }
 }
 
 impl Eq for Expected {}
@@ -403,11 +472,24 @@ pub(super) fn lead_probs(
     rates: &StandRates,
     epoch: u64,
 ) -> [f64; DEPTHS] {
+    lead_probs_for(calibration, expert, rates, epoch, Tier::COMPUTE)
+}
+
+/// [`lead_probs`] parameterized by `tier` so host-tier rankings fall back to
+/// the host-tier (`V + H`) history calibration table when a separate host tier
+/// exists.
+pub(super) fn lead_probs_for(
+    calibration: &Calibration,
+    expert: usize,
+    rates: &StandRates,
+    epoch: u64,
+    tier: Tier,
+) -> [f64; DEPTHS] {
     let form = calibration.latest_form().unwrap_or(calibration::Form::Front);
     let d = calibration.latest_front_depth();
     assert!(d < DEPTHS, "front depth {d} must be below DEPTHS ({DEPTHS})");
     if d == 0 {
-        return std::array::from_fn(|index| calibration.route_prob(form, index + 1, 0, expert, epoch));
+        return std::array::from_fn(|index| calibration.route_prob_for(form, index + 1, 0, expert, epoch, tier));
     }
     let mut sigma = [1.0f64; DEPTHS];
     let mut fall_weight = [0.0f64; DEPTHS - 1];
@@ -430,7 +512,7 @@ pub(super) fn lead_probs(
             let e_g = if g <= d {
                 f64::from(u8::from(calibration.row_chose(g, expert)))
             } else {
-                calibration.route_prob(form, g - d, d, expert, epoch)
+                calibration.route_prob_for(form, g - d, d, expert, epoch, tier)
             };
             p += sigma[m] * e_g;
         }
@@ -500,9 +582,56 @@ pub(super) fn expected_for(
     epoch: u64,
     override_lead: Option<(usize, f64)>,
 ) -> Expected {
-    let probs = lead_probs(calibration, expert, rates, epoch);
-    let p_inf = calibration.history_prob(expert, epoch);
-    expected_from(probs, p_inf, horizon, a_bar, override_lead)
+    expected_for_visits(calibration, expert, rates, horizon, a_bar, epoch, 1, override_lead, Tier::COMPUTE)
+}
+
+/// [`expected_for`] evaluated using `tier`'s measured history half-life and
+/// calibration table (`Tier::COMPUTE` at VRAM capacity `V`, `Tier::HOST` at
+/// combined `V + H` capacity).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn expected_for_tier(
+    calibration: &Calibration,
+    expert: usize,
+    rates: &StandRates,
+    horizon: horizon::Horizon,
+    a_bar: f64,
+    epoch: u64,
+    override_lead: Option<(usize, f64)>,
+    tier: Tier,
+) -> Expected {
+    expected_for_visits(calibration, expert, rates, horizon, a_bar, epoch, 1, override_lead, tier)
+}
+
+/// Compute [`Expected`] for a physical stack visited `visits >= 1` times per
+/// decode step using `tier`'s measured history half-life and calibration table.
+/// A single-visit `override_lead = Some((g, p))` replaces ONE of the `visits`
+/// visits at step lead `g` with `p`, leaving the remaining `visits - 1` visits
+/// at their baseline probability `old` (`(v - 1)*old + p`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn expected_for_visits(
+    calibration: &Calibration,
+    expert: usize,
+    rates: &StandRates,
+    horizon: horizon::Horizon,
+    a_bar: f64,
+    epoch: u64,
+    visits: usize,
+    override_lead: Option<(usize, f64)>,
+    tier: Tier,
+) -> Expected {
+    let probs = lead_probs_for(calibration, expert, rates, epoch, tier);
+    let p_inf = calibration.history_prob_for(expert, epoch, tier);
+    if visits <= 1 {
+        return expected_from(probs, p_inf, horizon, a_bar, override_lead);
+    }
+    let adjusted_override = override_lead.map(|(lead, p)| {
+        assert!(lead >= 1, "lead must be at least 1");
+        assert!(p.is_finite() && (0.0..=1.0).contains(&p), "invalid override probability {p}");
+        let old = if lead <= DEPTHS { probs[lead - 1] } else { p_inf };
+        let eff = (((visits - 1) as f64) * old + p) / (visits as f64);
+        (lead, eff)
+    });
+    expected_from(probs, p_inf, horizon, a_bar, adjusted_override).scaled(visits)
 }
 
 /// An expert's place in its group's order, least first.
@@ -678,8 +807,29 @@ pub struct Reuse {
     /// Each layer's group, and each group's member layers.
     groups: Vec<usize>,
     members: Vec<usize>,
+    /// Each physical stack's record footprint (byte size or granule count,
+    /// always `> 0`) for hits-per-byte normalized pooled eviction.
+    footprints: Vec<u64>,
+    /// Each physical stack's logical visit frequency per decode step (`>= 1`).
+    visit_counts: Vec<usize>,
+    /// Last decode visit logged per physical stack (`(step, visit_ord, experts)`),
+    /// used to observe ordered visit-pair carryover (`Pass 1 -> Pass 2`,
+    /// `Pass 2 -> Pass 3`) from exact routed experts.
+    last_visit_read: Vec<(Step, usize, Vec<usize>)>,
+    /// Per physical stack, empirical `(hits, seen)` EWMA for each ordered
+    /// adjacent visit transition `from_ord -> from_ord + 1` within a step
+    /// (`len = visit_counts[stack].saturating_sub(1)`).
+    cross_pass_pairs: Vec<Vec<(f64, f64)>>,
+    /// Active intra-step cross-pass foresight per physical stack: experts
+    /// routed at an earlier visit of the stack in `step` with calibrated
+    /// probability `p` of reuse at `dest_visit` in the same step.
+    intra_step: Vec<HashMap<usize, (Step, usize, f64)>>,
     /// The pools of what is read.
     pools: Pools,
+    /// Per-group host-tier record count (`0` on single-store / UMA banks).
+    /// Used together with `pools.records[group]` to measure the combined
+    /// `V + H` working-set half-life for `Tier::HOST` eviction.
+    host_records: Vec<usize>,
     /// Shared time owner (clock, per-(group, tier) turnovers, epochs).
     time: horizon::Time,
     /// Cached tier-0 Move horizon per group for the latest logged step:
@@ -727,6 +877,7 @@ pub struct Ranking(Arc<Yielding<Reuse>>);
 pub struct Ranker<'a> {
     reuse: &'a Reuse,
     group: usize,
+    tier: Tier,
     horizon: horizon::Horizon,
     a_bar: f64,
     epoch: u64,
@@ -741,8 +892,28 @@ impl<'a> Ranker<'a> {
     }
 
     /// [`Reuse::expected`] for `layer` with an optional `(step, p)` lead
-    /// probability override (e.g. `p = 1.0` for unlogged future/prompt reads
-    /// or `p >= 0.70` for high-confidence `Source::Token` predictions).
+    /// probability floor: raises the expert's probability at `step`'s lead to
+    /// at least `p` (`old.max(p)`) without ever penalizing an expert whose
+    /// routing/history probability already exceeds `p`.
+    pub fn expected_with_floor(&self, layer: usize, expert: usize, read: Option<(Step, f64)>) -> Expected {
+        debug_assert_eq!(
+            self.reuse.groups[layer], self.group,
+            "ranker for group {} called on layer {layer} of group {}",
+            self.group, self.reuse.groups[layer],
+        );
+        let calibration = &self.reuse.layers[layer];
+        let probs = lead_probs_for(calibration, expert, &self.rates, self.epoch, self.tier);
+        let p_inf = calibration.history_prob_for(expert, self.epoch, self.tier);
+        let override_lead = read.and_then(|(step, p)| {
+            let lead = self.reuse.lead_of(layer, step)?;
+            let old = if lead <= DEPTHS { probs[lead - 1] } else { p_inf };
+            Some((lead, old.max(p)))
+        });
+        expected_from(probs, p_inf, self.horizon, self.a_bar, override_lead)
+    }
+
+    /// [`Reuse::expected`] for `layer` with an optional `(step, p)` lead
+    /// probability override (e.g. `p = 1.0` for unlogged future/prompt reads).
     pub fn expected_with_override(&self, layer: usize, expert: usize, read: Option<(Step, f64)>) -> Expected {
         debug_assert_eq!(
             self.reuse.groups[layer], self.group,
@@ -750,15 +921,53 @@ impl<'a> Ranker<'a> {
             self.group, self.reuse.groups[layer],
         );
         let override_lead = read.and_then(|(step, p)| self.reuse.lead_of(layer, step).map(|lead| (lead, p)));
-        expected_for(
+        expected_for_visits(
             &self.reuse.layers[layer],
             expert,
             &self.rates,
             self.horizon,
             self.a_bar,
             self.epoch,
+            self.reuse.visit_counts[layer],
             override_lead,
+            self.tier,
         )
+        .with_same_step(self.reuse.same_step(layer, expert), self.horizon, self.a_bar)
+    }
+
+    /// Prompt-aware expected uses for `layer`'s `expert` during an in-flight
+    /// Expected uses of `layer`'s `expert` during an in-flight chunked
+    /// prompt group that has recency-weighted routing mass `weight` out of
+    /// `layer_weight` total recency mass at `layer` across `sample_total`
+    /// unweighted choices. Uses the same Bayesian blend
+    /// (`w * prompt_rate + (1 - w) * prior_rate`) as [`Reuse::rank_union`] and
+    /// [`Reuse::seed_held_rank`], evaluated on this ranker's `(horizon, a_bar)`
+    /// scale so experts across seen and unseen layers of the group compare
+    /// directly without flat `p = 1.0` ties.
+    pub fn prompt_expected(
+        &self,
+        layer: usize,
+        expert: usize,
+        weight: f64,
+        layer_weight: f64,
+        sample_total: f64,
+    ) -> Expected {
+        debug_assert_eq!(
+            self.reuse.groups[layer], self.group,
+            "ranker for group {} called on layer {layer} of group {}",
+            self.group, self.reuse.groups[layer],
+        );
+        let calibration = &self.reuse.layers[layer];
+        let active = calibration.active() as f64;
+        let w = Reuse::prompt_seed_weight(sample_total, active, self.horizon, calibration.decode_count());
+        let prompt_rate = if layer_weight > 0.0 {
+            (active * weight / layer_weight).min(1.0)
+        } else {
+            0.0
+        };
+        let prior_rate = calibration.history_prob_for(expert, self.epoch, self.tier);
+        let p_inf = (w * prompt_rate + (1.0 - w) * prior_rate).clamp(0.0, 1.0);
+        expected_from([p_inf; DEPTHS], p_inf, self.horizon, self.a_bar, None)
     }
 
     /// The step that last read `layer`'s `expert` in the logged history, if any.
@@ -767,20 +976,41 @@ impl<'a> Ranker<'a> {
         self.reuse.layers[layer].last_read(expert)
     }
 
+    /// The record footprint (byte size or granule count) of `layer`.
+    #[inline]
+    pub fn footprint(&self, layer: usize) -> u64 {
+        self.reuse.footprints[layer]
+    }
+
+    /// Footprint-normalized rank for `(layer, expert)` with explicit `unlogged`
+    /// future-read override and `last` recency hint.
+    #[inline]
+    pub fn rank_at(&self, layer: usize, expert: usize, unlogged: Option<Unlogged>, last: Option<Step>) -> Rank {
+        self.rank_at_with_override(layer, expert, unlogged.map(|u| (u.step, 1.0)), last)
+    }
+
+    /// Footprint-normalized rank for `(layer, expert)` with an optional
+    /// `(step, p)` lead probability override and `last` recency hint.
+    #[inline]
+    pub fn rank_at_with_override(&self, layer: usize, expert: usize, override_read: Option<(Step, f64)>, last: Option<Step>) -> Rank {
+        let expected = self.expected_with_override(layer, expert, override_read).normalized(self.reuse.footprints[layer]);
+        Rank::new(expected, self.reuse.layers[layer].last_read(expert).max(last))
+    }
+
     /// [`Reuse::rank`] for `layer` (a member of this ranker's group)
-    /// using the snapshotted `(horizon, a_bar, epoch, rates)`.
+    /// using the snapshotted `(horizon, a_bar, epoch, rates)`, normalized by
+    /// the layer's record footprint (hits-per-byte).
     pub fn rank(&self, layer: usize, expert: usize, read: Option<Unlogged>) -> Rank {
-        let expected = self.expected(layer, expert, read);
-        let last = self.reuse.layers[layer].last_read(expert).max(read.map(|read| read.step));
-        Rank::new(expected, last)
+        self.rank_at(layer, expert, read, read.map(|read| read.step))
     }
 }
 
 impl Reuse {
     /// No read logged of layers of `experts` experts each, in bank groups
-    /// `groups`, whose pools hold `records` records each, timed by `time`.
+    /// `groups`, whose pools hold `records` records each, timed by `time`,
+    /// with uniform record footprint 1.
     pub fn new(experts: &[usize], groups: &[usize], records: &[usize], time: horizon::Time) -> Self {
-        Self::with_depth(experts, groups, records, time, DEPTHS)
+        Self::with_footprints_and_depth(experts, groups, records, &vec![1; experts.len()], time, DEPTHS)
     }
 
     /// [`Self::new`] sized to `max_depths` (`1..=DEPTHS`).
@@ -791,7 +1021,33 @@ impl Reuse {
         time: horizon::Time,
         max_depths: usize,
     ) -> Self {
+        Self::with_footprints_and_depth(experts, groups, records, &vec![1; experts.len()], time, max_depths)
+    }
+
+    /// [`Self::new`] with per-stack record `footprints` (byte size or granule
+    /// count, each `> 0`) for hits-per-byte normalized pooled eviction.
+    pub fn with_footprints(
+        experts: &[usize],
+        groups: &[usize],
+        records: &[usize],
+        footprints: &[u64],
+        time: horizon::Time,
+    ) -> Self {
+        Self::with_footprints_and_depth(experts, groups, records, footprints, time, DEPTHS)
+    }
+
+    /// [`Self::new`] with per-stack record `footprints` and `max_depths` (`1..=DEPTHS`).
+    pub fn with_footprints_and_depth(
+        experts: &[usize],
+        groups: &[usize],
+        records: &[usize],
+        footprints: &[u64],
+        time: horizon::Time,
+        max_depths: usize,
+    ) -> Self {
         assert_eq!(experts.len(), groups.len(), "each layer has its group");
+        assert_eq!(experts.len(), footprints.len(), "each layer has its footprint");
+        assert!(footprints.iter().all(|&f| f > 0), "every record footprint must be positive");
         let max_depths = max_depths.clamp(1, DEPTHS);
         let mut members = vec![0; records.len()];
         groups.iter().for_each(|&group| members[group] += 1);
@@ -817,7 +1073,13 @@ impl Reuse {
             history,
             groups: groups.to_vec(),
             members,
+            footprints: footprints.to_vec(),
+            visit_counts: vec![1; experts.len()],
+            last_visit_read: vec![(0, 0, Vec::new()); experts.len()],
+            cross_pass_pairs: vec![Vec::new(); experts.len()],
+            intra_step: vec![HashMap::new(); experts.len()],
             pools: Pools::new(experts, records),
+            host_records: vec![0; records.len()],
             time,
             step_horizon: vec![None; records.len()],
             stands,
@@ -847,6 +1109,136 @@ impl Reuse {
         max_depths: usize,
     ) -> Ranking {
         Ranking(Arc::new(Yielding::new(Self::with_depth(experts, groups, records, time, max_depths))))
+    }
+
+    /// [`Self::with_footprints`], shared.
+    pub fn ranking_with_footprints(
+        experts: &[usize],
+        groups: &[usize],
+        records: &[usize],
+        footprints: &[u64],
+        time: horizon::Time,
+    ) -> Ranking {
+        Self::ranking_with_footprints_and_depth(experts, groups, records, footprints, time, DEPTHS)
+    }
+
+    /// [`Self::with_footprints_and_depth`], shared.
+    pub fn ranking_with_footprints_and_depth(
+        experts: &[usize],
+        groups: &[usize],
+        records: &[usize],
+        footprints: &[u64],
+        time: horizon::Time,
+        max_depths: usize,
+    ) -> Ranking {
+        Ranking(Arc::new(Yielding::new(Self::with_footprints_and_depth(
+            experts,
+            groups,
+            records,
+            footprints,
+            time,
+            max_depths,
+        ))))
+    }
+
+    /// The record footprint (byte size or granule count) of `layer`.
+    pub fn footprint(&self, layer: usize) -> u64 {
+        self.footprints[layer]
+    }
+
+    /// Configure each physical stack's logical visit frequency per decode step
+    /// (`>= 1`), resizing per-stack ordered visit-pair carryover trackers and
+    /// immediately reranking groups if any reads have already been logged.
+    pub fn set_visit_counts(&mut self, visit_counts: &[usize]) {
+        assert_eq!(visit_counts.len(), self.layers.len(), "each physical stack has its visit count");
+        assert!(visit_counts.iter().all(|&v| v >= 1), "every visit count must be positive");
+        if self.visit_counts == visit_counts {
+            return;
+        }
+        self.visit_counts = visit_counts.to_vec();
+        for (stack, &visits) in visit_counts.iter().enumerate() {
+            self.cross_pass_pairs[stack].resize(visits.saturating_sub(1), (0.0, 0.0));
+        }
+        if self.reads > 0 {
+            let rates = front_rates(&self.stands);
+            for layer in 0..self.layers.len() {
+                let group = self.groups[layer];
+                let (horizon, a_bar, epoch) = self.horizon_of(group, Tier::COMPUTE, Reader::Move);
+                let calibration = &self.layers[layer];
+                let footprint = self.footprints[layer];
+                let visits = self.visit_counts[layer];
+                self.ranks[layer] = (0..calibration.experts())
+                    .map(|expert| {
+                        let expected = expected_for_visits(calibration, expert, &rates, horizon, a_bar, epoch, visits, None, Tier::COMPUTE)
+                            .with_same_step(self.same_step(layer, expert), horizon, a_bar)
+                            .normalized(footprint);
+                        Rank::new(expected, calibration.last_read(expert))
+                    })
+                    .collect();
+                self.dirty[layer] = true;
+            }
+            self.finish_batch();
+        }
+    }
+
+    /// Logical visit frequency per decode step for physical stack `layer`.
+    pub fn visit_count(&self, layer: usize) -> usize {
+        self.visit_counts[layer]
+    }
+
+    /// Empirical ordered-visit-pair carryover probability for `stack`'s
+    /// transition `from_ord -> from_ord + 1` (e.g. `0` for `Pass 1 -> Pass 2`,
+    /// `1` for `Pass 2 -> Pass 3`), or `None` before any transition has been
+    /// observed.
+    pub fn cross_pass_rate(&self, stack: usize, from_ord: usize) -> Option<f64> {
+        let &(hits, seen) = self.cross_pass_pairs.get(stack)?.get(from_ord)?;
+        (seen > 0.0).then(|| (hits / seen).clamp(0.0, 1.0))
+    }
+
+    /// Register intra-step cross-pass foresight for `(stack, expert)` in
+    /// `step` targeting `dest_visit` with calibrated probability `p` of reuse
+    /// at that subsequent visit within the same step, preventing self-eviction
+    /// between visits.
+    pub fn set_intra_step(&mut self, stack: usize, expert: usize, step: Step, dest_visit: usize, p: f64) {
+        assert!(p.is_finite() && (0.0..=1.0).contains(&p), "invalid cross-pass probability {p}");
+        if p == 0.0 || self.layers[stack].latest_step().is_some_and(|latest| step <= latest) {
+            return;
+        }
+        let entry = self.intra_step[stack].entry(expert).or_insert((step, dest_visit, p));
+        if (step, dest_visit) > (entry.0, entry.1) || ((step, dest_visit) == (entry.0, entry.1) && p > entry.2) {
+            *entry = (step, dest_visit, p);
+        }
+    }
+
+    /// Clear expired intra-step cross-pass foresight for `stack` through
+    /// `(through_step, through_visit)` once that visit has passed.
+    pub fn clear_intra_step(&mut self, stack: usize, through_step: Step, through_visit: usize) {
+        if !self.intra_step[stack].is_empty() {
+            self.intra_step[stack].retain(|_, &mut (step, dest_visit, _)| (step, dest_visit) > (through_step, through_visit));
+        }
+    }
+
+    /// Expire intra-step cross-pass foresight across all stacks for any step
+    /// where `expired(step)` holds (e.g. ended or aborted steps).
+    pub fn expire_intra_step(&mut self, mut expired: impl FnMut(Step) -> bool) {
+        for map in &mut self.intra_step {
+            if !map.is_empty() {
+                map.retain(|_, &mut (step, _, _)| !expired(step));
+            }
+        }
+    }
+
+    /// Active intra-step cross-pass probability for `(stack, expert)`, or 0.0
+    /// if none or if its step has already been logged/passed.
+    fn same_step(&self, stack: usize, expert: usize) -> f64 {
+        if self.intra_step[stack].is_empty() {
+            return 0.0;
+        }
+        let latest = self.layers[stack].latest_step();
+        self.intra_step[stack]
+            .get(&expert)
+            .filter(|&&(step, _, _)| latest.is_none_or(|l| step > l))
+            .map_or(0.0, |&(_, _, p)| p)
     }
 
     /// The ranking `ranking` holds now, held ahead of its feed.
@@ -958,6 +1350,35 @@ impl Reuse {
         let choices = usize::try_from(read.choices).expect("choices fits usize");
         match kind.evidence() {
             Evidence::Decode => {
+                // Observe ordered visit-pair carryover (`Pass 1 -> Pass 2`,
+                // `Pass 2 -> Pass 3`) for shared physical stacks when
+                // successive visits of the same decode step are logged.
+                if self.visit_counts[layer] > 1 {
+                    let (prev_step, prev_ord, ref prev_experts) = self.last_visit_read[layer];
+                    if prev_step == read.sequence && !prev_experts.is_empty() {
+                        let pair_idx = prev_ord;
+                        if let Some(pair) = self.cross_pass_pairs[layer].get_mut(pair_idx) {
+                            let (mut i, mut j, mut hits) = (0usize, 0usize, 0usize);
+                            while i < prev_experts.len() && j < read.experts.len() {
+                                match prev_experts[i].cmp(&read.experts[j]) {
+                                    std::cmp::Ordering::Equal => {
+                                        hits += 1;
+                                        i += 1;
+                                        j += 1;
+                                    }
+                                    std::cmp::Ordering::Less => i += 1,
+                                    std::cmp::Ordering::Greater => j += 1,
+                                }
+                            }
+                            const DECAY: f64 = 0.95;
+                            pair.0 = pair.0 * DECAY + hits as f64;
+                            pair.1 = pair.1 * DECAY + prev_experts.len() as f64;
+                        }
+                        self.last_visit_read[layer] = (read.sequence, prev_ord + 1, read.experts.clone());
+                    } else if read.sequence > prev_step {
+                        self.last_visit_read[layer] = (read.sequence, 0, read.experts.clone());
+                    }
+                }
                 let active = rows.as_deref().map_or(choices, |r| r.choices);
                 if active > 0 {
                     self.layers[layer].set_active(active);
@@ -968,13 +1389,14 @@ impl Reuse {
                     calibration::Form::Front
                 };
                 let slots = self.history_slots(layer, group);
+                let host_slots = self.history_host_slots(layer, group, slots);
                 if let Some(rows) = rows.as_deref().filter(|r| r.verifies() && r.row_count() > 1) {
                     for row in 0..rows.row_count() {
                         let row_experts = rows.row_experts(row);
-                        self.history.read_decode(layer, read.sequence, &row_experts, slots);
+                        self.history.read_decode_tiered(layer, read.sequence, &row_experts, slots, host_slots);
                     }
                 } else {
-                    self.history.read_decode(layer, read.sequence, &read.experts, slots);
+                    self.history.read_decode_tiered(layer, read.sequence, &read.experts, slots, host_slots);
                 }
                 self.layers[layer].log_decode(
                     read.sequence,
@@ -997,12 +1419,21 @@ impl Reuse {
                 }
             }
         }
+        // Prune any intra-step credits from steps at or before `read.sequence`
+        // so stale credits from aborted or un-cleared steps never leak.
+        if !self.intra_step[layer].is_empty() {
+            self.intra_step[layer].retain(|_, &mut (step, _, _)| step > read.sequence);
+        }
         // Release time lock already happened above; safe to read stands now.
         let rates = front_rates(&self.stands);
         let calibration = &self.layers[layer];
+        let footprint = self.footprints[layer];
+        let visits = self.visit_counts[layer];
         let ranks: Vec<Rank> = (0..calibration.experts())
             .map(|expert| {
-                let expected = expected_for(calibration, expert, &rates, horizon, a_bar, epoch, None);
+                let expected = expected_for_visits(calibration, expert, &rates, horizon, a_bar, epoch, visits, None, Tier::COMPUTE)
+                    .with_same_step(self.same_step(layer, expert), horizon, a_bar)
+                    .normalized(footprint);
                 Rank::new(expected, calibration.last_read(expert))
             })
             .collect();
@@ -1024,12 +1455,21 @@ impl Reuse {
     }
 
     /// Record that `step`'s front row `first_fall` (1-based, `1..DEPTHS`) was
-    /// the first guessed row to fall at `layer`: counts its `fell` table
-    /// against the outcomes following `step` (design §3.4).
+    /// the first guessed row to fall at physical stack `layer`: counts its
+    /// `fell` table against the outcomes following `step` (design §3.4).
     pub fn fell(&mut self, layer: usize, step: Step, first_fall: usize) {
         let group = self.groups[layer];
         let epoch = self.time.lock().group_epoch(group);
         self.layers[layer].record_fell(step, first_fall, epoch);
+    }
+
+    /// Record that `step`'s front row `first_fall` fell across every physical
+    /// stack tracked by this ranking (safe for looped models where visit count
+    /// exceeds physical stack count).
+    pub fn fell_all(&mut self, step: Step, first_fall: usize) {
+        for stack in 0..self.layers.len() {
+            self.fell(stack, step, first_fall);
+        }
     }
 
     /// Rebuild `self.order[group]` and `self.top` once for every dirty layer
@@ -1095,6 +1535,29 @@ impl Reuse {
         self.top_count[layer].max(self.layers[layer].active()).min(cap)
     }
 
+    /// Combined `V + H` per-layer slot budget for `Tier::HOST`'s Mattson stack.
+    /// Returns `compute_slots` when the group has no separate host tier
+    /// (`host_records[group] == 0`), keeping UMA / single-store banks free of
+    /// any second stack.
+    #[inline]
+    fn history_host_slots(&self, layer: usize, group: usize, compute_slots: usize) -> usize {
+        let host_group = self.host_records[group];
+        if host_group == 0 {
+            return compute_slots;
+        }
+        let host_per_layer = host_group / self.members[group].max(1);
+        compute_slots
+            .saturating_add(host_per_layer)
+            .min(self.layers[layer].experts())
+    }
+
+    /// Record `group`'s live host-tier record count (`0` on single-store banks)
+    /// so `History` measures the optimal decay half-life at combined `V + H`
+    /// capacity for `Tier::HOST` eviction.
+    pub fn set_host_records(&mut self, group: usize, records: usize) {
+        self.host_records[group] = records;
+    }
+
     /// What the bank is asked to hold of group `group`: its most ranked as
     /// many as its pool's records, of those any use is expected of. Each
     /// change is noted.
@@ -1137,6 +1600,17 @@ impl Reuse {
     /// Whether the ranking has logged a read of `layer`.
     pub fn has_read(&self, layer: usize) -> bool {
         self.layers[layer].latest_step().is_some()
+    }
+
+    /// Observed incremental counterfactual VRAM reuse at `layer`'s live VRAM
+    /// Mattson stack (`History::compute_saved_reads`), qualified by current
+    /// promotable VRAM capacity (`history_slots(layer, group) > 0`).
+    pub fn compute_saved_reads(&self, layer: usize) -> f64 {
+        let group = self.groups[layer];
+        if self.history_slots(layer, group) == 0 {
+            return 0.0;
+        }
+        self.history.compute_saved_reads(layer)
     }
 
     /// Group `group`'s ranked `(rank, layer, expert)` entries in ascending rank
@@ -1204,6 +1678,7 @@ impl Reuse {
             let times = self.time.lock();
             (0..self.order.len()).map(|group| times.group_epoch(group)).collect()
         };
+        let tier = if self.history.has_host_tier() { Tier::HOST } else { Tier::COMPUTE };
         let scan_limit = limit.saturating_mul(4).max(32);
         let mut best = Vec::with_capacity(scan_limit.min(256));
         for (group, group_order) in self.order.iter().enumerate() {
@@ -1219,7 +1694,7 @@ impl Reuse {
                 if !accept(layer, expert) {
                     continue;
                 }
-                let p_next = lead_probs(&self.layers[layer], expert, &rates, epoch)[0];
+                let p_next = lead_probs_for(&self.layers[layer], expert, &rates, epoch, tier)[0];
                 if p_next > 0.0 {
                     best.push(NextCandidate { layer, expert, p_next, rank });
                     taken += 1;
@@ -1278,7 +1753,7 @@ impl Reuse {
     pub fn ranker(&self, group: usize, tier: Tier, reader: Reader) -> Ranker<'_> {
         let (horizon, a_bar, epoch) = self.horizon_of(group, tier, reader);
         let rates = front_rates(&self.stands);
-        Ranker { reuse: self, group, horizon, a_bar, epoch, rates }
+        Ranker { reuse: self, group, tier, horizon, a_bar, epoch, rates }
     }
 
     /// `N` and `S` of `layer`'s `expert` at `tier`'s `τ` for `reader`
@@ -1291,7 +1766,8 @@ impl Reuse {
         let (horizon, a_bar, epoch) = self.horizon_of(group, tier, reader);
         let rates = front_rates(&self.stands);
         let override_lead = read.and_then(|read| self.lead_of(layer, read.step)).map(|lead| (lead, 1.0));
-        expected_for(&self.layers[layer], expert, &rates, horizon, a_bar, epoch, override_lead)
+        expected_for_visits(&self.layers[layer], expert, &rates, horizon, a_bar, epoch, self.visit_counts[layer], override_lead, tier)
+            .with_same_step(self.same_step(layer, expert), horizon, a_bar)
     }
 
     /// [`Self::expected`] at `tier`'s move `τ` (`Reader::Move`: admission is
@@ -1304,40 +1780,66 @@ impl Reuse {
         let (horizon, a_bar, epoch) = self.horizon_of(group, tier, Reader::Move);
         let rates = front_rates(&self.stands);
         let override_lead = self.lead_of(layer, lead).map(|g| (g, p));
-        expected_for(&self.layers[layer], expert, &rates, horizon, a_bar, epoch, override_lead)
+        expected_for_visits(&self.layers[layer], expert, &rates, horizon, a_bar, epoch, self.visit_counts[layer], override_lead, tier)
+            .with_same_step(self.same_step(layer, expert), horizon, a_bar)
     }
 
     /// `layer`'s `expert`'s rank ([`Rank`]) at `tier`'s `τ` for `reader`,
     /// certainly used at a read the log has yet to bring (`read`: a
-    /// landing's step, or a running prompt group's), and its last read.
+    /// landing's step, or a running prompt group's), and its last read,
+    /// normalized by `layer`'s record footprint (hits-per-byte).
     pub fn rank(&self, layer: usize, expert: usize, tier: Tier, reader: Reader, read: Option<Unlogged>) -> Rank {
-        let expected = self.expected(layer, expert, tier, reader, read);
+        let expected = self.expected(layer, expert, tier, reader, read).normalized(self.footprints[layer]);
         let last = self.layers[layer].last_read(expert).max(read.map(|read| read.step));
         Rank::new(expected, last)
     }
 
     /// A candidate's rank from its expectation ([`Self::expected_with`]),
-    /// beside its last read: what a victim test compares with the victim's
-    /// [`Self::rank`].
+    /// normalized by `layer`'s record footprint, beside its last read: what a
+    /// victim test compares with the victim's [`Self::rank`].
     pub fn rank_of(&self, layer: usize, expert: usize, expected: Expected) -> Rank {
-        Rank::new(expected, self.layers[layer].last_read(expert))
+        Rank::new(expected.normalized(self.footprints[layer]), self.layers[layer].last_read(expert))
     }
 
-    /// Maximum weight of the current prompt's empirical routing rate vs prior
-    /// decode history when seeding a warm bank (`calibration.has_decode()`).
-    const PROMPT_SEED_MAX_WEIGHT: f64 = 0.85;
-    /// Prior pseudo-count in tokens for Bayesian prompt-vs-decode blending:
-    /// tiny 1–2 token prompts preserve warm decode holdings while multi-token
-    /// prefills converge smoothly to `PROMPT_SEED_MAX_WEIGHT`.
-    const PROMPT_SEED_PRIOR_TOKENS: f64 = 8.0;
-
+    /// Exact sample-count weight of the current prompt's empirical routing rate
+    /// against prior decode history: `prompt_tokens / (prompt_tokens + prior_tokens)`,
+    /// where `prior_tokens` is the bank's effective decode window `tau_0` bounded
+    /// by actual observed decode samples (`decode_count`) so a high-hit-rate bank
+    /// with a huge turnover horizon cannot inflate a short prior request's sample
+    /// weight. Tiny 1-token prompts preserve warm decode holdings while long
+    /// prompts converge smoothly to `1.0`.
     #[inline]
-    fn prompt_seed_weight(routed_total: f64, active: f64) -> f64 {
+    fn prompt_seed_weight(
+        routed_total: f64,
+        active: f64,
+        horizon: horizon::Horizon,
+        decode_count: u64,
+    ) -> f64 {
         if routed_total <= 0.0 || active <= 0.0 {
             return 0.0;
         }
         let prompt_tokens = routed_total / active;
-        Self::PROMPT_SEED_MAX_WEIGHT * (prompt_tokens / (prompt_tokens + Self::PROMPT_SEED_PRIOR_TOKENS))
+        let prior_tokens = match horizon {
+            horizon::Horizon::Tokens(tau) => {
+                let tau = tau.get().max(0.0);
+                if decode_count > 0 {
+                    tau.min(decode_count as f64)
+                } else {
+                    tau
+                }
+            }
+            horizon::Horizon::Unbounded => decode_count.max(1) as f64,
+        };
+        prompt_tokens / (prompt_tokens + prior_tokens)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_prompt_seed_weight(
+        routed_total: f64,
+        active: f64,
+        horizon: horizon::Horizon,
+    ) -> f64 {
+        Self::prompt_seed_weight(routed_total, active, horizon, 0)
     }
 
     /// Whether `layer`'s `in_top` pool reflects a *previous* request's decode
@@ -1355,28 +1857,27 @@ impl Reuse {
     /// (`Rows::union`); when entering a new request's prefill on a warm bank
     /// from a previous request (`has_stale_decode_pool`), blends the current
     /// prompt's empirical routing rate with prior decode history weighted by
-    /// prompt token count (`prompt_tokens / (prompt_tokens + 8)`, capped at
-    /// `0.85`) so multi-token prefills replace stale previous-request experts
-    /// while shared universal experts stay highest and 1-token prompts do not
-    /// thrash warm decode holdings.
+    /// actual sample counts (`prompt_tokens / (prompt_tokens + tau_0)`).
     pub fn rank_union(&self, layer: usize, routed: &[(usize, u32, Step)]) -> Vec<Rank> {
         if routed.is_empty() {
             return Vec::new();
         }
         let group = self.groups[layer];
+        let footprint = self.footprints[layer];
+        let visits = self.visit_counts[layer];
         let calibration = &self.layers[layer];
         let (horizon, a_bar, epoch) = self.horizon_of(group, Tier::COMPUTE, Reader::Move);
         if calibration.has_stale_decode_pool() {
             let total: f64 = routed.iter().map(|&(_, count, _)| f64::from(count)).sum();
             let active = calibration.active() as f64;
-            let w = Self::prompt_seed_weight(total, active);
+            let w = Self::prompt_seed_weight(total, active, horizon, calibration.decode_count());
             return routed
                 .iter()
                 .map(|&(expert, count, last)| {
                     let prompt_rate = if total > 0.0 { (active * f64::from(count) / total).min(1.0) } else { 0.0 };
                     let prior_rate = calibration.history_prob(expert, epoch);
                     let p_inf = (w * prompt_rate + (1.0 - w) * prior_rate).clamp(0.0, 1.0);
-                    let expected = expected_from([p_inf; DEPTHS], p_inf, horizon, a_bar, None);
+                    let expected = expected_from([p_inf; DEPTHS], p_inf, horizon, a_bar, None).scaled(visits).normalized(footprint);
                     let last = calibration.last_read(expert).max(Some(last));
                     Rank::new(expected, last)
                 })
@@ -1388,7 +1889,7 @@ impl Reuse {
             .zip(probs_all)
             .map(|(&(expert, _, last), probs)| {
                 let p_inf = calibration.history_prob(expert, epoch);
-                let expected = expected_from(probs, p_inf, horizon, a_bar, None);
+                let expected = expected_from(probs, p_inf, horizon, a_bar, None).scaled(visits).normalized(footprint);
                 let last = calibration.last_read(expert).max(Some(last));
                 Rank::new(expected, last)
             })
@@ -1416,11 +1917,18 @@ impl Reuse {
         last: Option<Step>,
     ) -> Rank {
         let calibration = &self.layers[owner];
+        let footprint = self.footprints[owner];
+        let visits = self.visit_counts[owner];
         if !calibration.has_stale_decode_pool() {
-            return Rank::new(ranker.expected(owner, expert, None), last);
+            return Rank::new(ranker.expected(owner, expert, None).normalized(footprint), last);
         }
-        let w = Self::prompt_seed_weight(routed_total, self.layers[seed_layer].active() as f64);
-        let prior_rate = calibration.history_prob(expert, ranker.epoch);
+        let w = Self::prompt_seed_weight(
+            routed_total,
+            self.layers[seed_layer].active() as f64,
+            ranker.horizon,
+            calibration.decode_count(),
+        );
+        let prior_rate = calibration.history_prob_for(expert, ranker.epoch, ranker.tier);
         let p_inf = if owner == seed_layer {
             let count = routed
                 .iter()
@@ -1437,7 +1945,7 @@ impl Reuse {
         } else {
             ((1.0 - w) * prior_rate).clamp(0.0, 1.0)
         };
-        let expected = expected_from([p_inf; DEPTHS], p_inf, ranker.horizon, ranker.a_bar, None);
+        let expected = expected_from([p_inf; DEPTHS], p_inf, ranker.horizon, ranker.a_bar, None).scaled(visits).normalized(footprint);
         Rank::new(expected, last)
     }
 
@@ -2220,6 +2728,143 @@ pub(super) mod tests {
         assert_eq!(reuse.last(0, 3), None);
     }
 
+    /// Heterogeneous record sizes (e.g., 1-granule NVFP4 vs 2-granule MXFP8)
+    /// sharing a pooled cache rank eviction by hits-per-byte: an NVFP4 expert
+    /// used 75% of steps in 1 granule must outrank an MXFP8 expert used 90% of
+    /// steps in 2 granules (0.75/1 > 0.90/2), even though raw expected uses are
+    /// higher for MXFP8.
+    #[test]
+    fn heterogeneous_footprints_rank_eviction_by_hits_per_byte() {
+        let time = time_for(&[8]);
+        let footprints = [1u64, 2u64]; // stack 0 = 1 granule (NVFP4), stack 1 = 2 granules (MXFP8)
+        let mut reuse = Reuse::with_footprints(&[8, 8], &[0, 0], &[8], &footprints, time.clone());
+        // Stack 0 expert 0 used 75% of steps; stack 1 expert 0 used 90% of steps.
+        // End on step 41 where both choose expert 0 so calibration has full history
+        // and lead-1 evidence for both stacks.
+        for step in 1..=41 {
+            register_front(&time, step);
+            let s0 = if step % 4 != 0 { vec![0] } else { vec![(step as usize % 7) + 1] };
+            let s1 = if step % 10 != 0 { vec![0] } else { vec![(step as usize % 7) + 1] };
+            reuse.read(&RoutedRead { sequence: step, layer: 0, experts: s0, choices: 1 }, None, Evidence::Decode);
+            reuse.read(&RoutedRead { sequence: step, layer: 1, experts: s1, choices: 1 }, None, Evidence::Decode);
+            time.lock().moved(0, Tier::COMPUTE);
+        }
+        let exp0 = reuse.expected(0, 0, Tier::COMPUTE, Reader::Move, None);
+        let exp1 = reuse.expected(1, 0, Tier::COMPUTE, Reader::Move, None);
+        assert!(exp0.uses() > 0.0, "NVFP4 expected uses must be positive");
+        assert!(exp1.uses() > exp0.uses(), "raw expected uses of MXFP8 ({}) > NVFP4 ({})", exp1.uses(), exp0.uses());
+        let rank0 = reuse.rank(0, 0, Tier::COMPUTE, Reader::Move, None);
+        let rank1 = reuse.rank(1, 0, Tier::COMPUTE, Reader::Move, None);
+        assert!(
+            rank0 > rank1,
+            "NVFP4 hits-per-granule ({:?}) must outrank MXFP8 hits-per-granule ({:?})",
+            rank0,
+            rank1
+        );
+    }
+
+    /// Intra-step cross-pass foresight boosts an active expert of a shared
+    /// physical stack before its subsequent visit in the same step, preventing
+    /// self-eviction by intermediate layers, and clears cleanly once the later
+    /// visit passes.
+    #[test]
+    fn intra_step_cross_pass_foresight_protects_active_experts() {
+        let time = time_for(&[4]);
+        let mut reuse = Reuse::new(&[8, 8], &[0, 0], &[4], time.clone());
+        for step in 1..=10 {
+            register_front(&time, step);
+            reuse.read(&RoutedRead { sequence: step, layer: 0, experts: vec![0], choices: 1 }, None, Evidence::Decode);
+            reuse.read(&RoutedRead { sequence: step, layer: 1, experts: vec![0], choices: 1 }, None, Evidence::Decode);
+            time.lock().moved(0, Tier::COMPUTE);
+        }
+        let base_rank = reuse.rank(0, 3, Tier::COMPUTE, Reader::Move, None);
+        let peer_rank = reuse.rank(1, 3, Tier::COMPUTE, Reader::Move, None);
+        assert_eq!(base_rank, peer_rank);
+
+        reuse.set_intra_step(0, 3, 11, 2, 0.85);
+        let boosted_rank = reuse.rank(0, 3, Tier::COMPUTE, Reader::Move, None);
+        assert!(boosted_rank > peer_rank, "cross-pass foresight must boost active expert rank");
+
+        // Clearing an earlier visit (visit 1 < dest_visit 2) preserves the credit.
+        reuse.clear_intra_step(0, 11, 1);
+        assert_eq!(reuse.rank(0, 3, Tier::COMPUTE, Reader::Move, None), boosted_rank);
+
+        // Clearing at dest_visit 2 consumes the credit cleanly.
+        reuse.clear_intra_step(0, 11, 2);
+        let cleared_rank = reuse.rank(0, 3, Tier::COMPUTE, Reader::Move, None);
+        assert_eq!(cleared_rank, base_rank, "clearing after dest_visit restores baseline rank");
+
+        // Stale credit from an aborted step whose last alias never ran expires
+        // both via `expire_intra_step` and automatically once a later step logs.
+        reuse.set_intra_step(0, 3, 12, 4, 0.9);
+        assert!(reuse.rank(0, 3, Tier::COMPUTE, Reader::Move, None) > base_rank);
+        reuse.expire_intra_step(|s| s == 12);
+        assert_eq!(reuse.rank(0, 3, Tier::COMPUTE, Reader::Move, None), base_rank);
+
+        reuse.set_intra_step(0, 3, 12, 4, 0.9);
+        register_front(&time, 13);
+        reuse.read(&RoutedRead { sequence: 13, layer: 0, experts: vec![0], choices: 1 }, None, Evidence::Decode);
+        assert_eq!(
+            reuse.same_step(0, 3),
+            0.0,
+            "stale intra_step credit from skipped step 12 must not leak after step 13 logs"
+        );
+    }
+
+    /// Visit-frequency weighting scales expected uses by each physical stack's
+    /// logical visits per decode step: a 3x-visited looped stack with 40%
+    /// per-visit reuse earns 1.2 uses/step and outranks a 1x-visited entry
+    /// stack with 80% per-visit reuse (0.8 uses/step) at equal footprint.
+    #[test]
+    fn visit_frequency_weights_pooled_demand_proportionally() {
+        let time = time_for(&[8]);
+        let mut reuse = Reuse::new(&[8, 8], &[0, 0], &[8], time.clone());
+        reuse.set_visit_counts(&[1, 3]);
+        for step in 1..=40 {
+            register_front(&time, step);
+            // Stack 0 (1x): expert 0 used 80% of steps.
+            let s0 = if step % 5 != 0 { vec![0] } else { vec![(step as usize % 7) + 1] };
+            reuse.read(&RoutedRead { sequence: step, layer: 0, experts: s0, choices: 1 }, None, Evidence::Decode);
+            // Stack 1 (3x): expert 0 used 40% of visits (still 1.2 uses/step > 0.8).
+            for visit_ord in 0..3usize {
+                let tick = (step as usize - 1) * 3 + visit_ord;
+                let s1 = if tick % 5 < 2 { vec![0] } else { vec![(tick % 7) + 1] };
+                reuse.read(&RoutedRead { sequence: step, layer: 1, experts: s1, choices: 1 }, None, Evidence::Decode);
+            }
+            time.lock().moved(0, Tier::COMPUTE);
+        }
+        let rank_entry = reuse.rank(0, 0, Tier::COMPUTE, Reader::Move, None);
+        let rank_looped = reuse.rank(1, 0, Tier::COMPUTE, Reader::Move, None);
+        assert!(
+            rank_looped > rank_entry,
+            "3x-visited looped core ({rank_looped:?}) must outrank 1x entry stack ({rank_entry:?})"
+        );
+    }
+
+    /// Ordered visit-pair learning tracks `Pass 1 -> Pass 2` and `Pass 2 -> Pass 3`
+    /// carryover rates independently for a 3x-visited physical stack.
+    #[test]
+    fn ordered_visit_pairs_learn_distinct_carryover_rates() {
+        let time = time_for(&[8]);
+        let mut reuse = Reuse::new(&[8], &[0], &[8], time.clone());
+        reuse.set_visit_counts(&[3]);
+        assert_eq!(reuse.cross_pass_rate(0, 0), None);
+        assert_eq!(reuse.cross_pass_rate(0, 1), None);
+        for step in 1..=20 {
+            register_front(&time, step);
+            // Pass 1 -> Pass 2: always repeats expert 0 (100% carry).
+            // Pass 2 -> Pass 3: switches from expert 0 to expert 1 (0% carry).
+            reuse.read(&RoutedRead { sequence: step, layer: 0, experts: vec![0], choices: 1 }, None, Evidence::Decode);
+            reuse.read(&RoutedRead { sequence: step, layer: 0, experts: vec![0], choices: 1 }, None, Evidence::Decode);
+            reuse.read(&RoutedRead { sequence: step, layer: 0, experts: vec![1], choices: 1 }, None, Evidence::Decode);
+            time.lock().moved(0, Tier::COMPUTE);
+        }
+        let p12 = reuse.cross_pass_rate(0, 0).expect("Pass 1 -> Pass 2 rate learned");
+        let p23 = reuse.cross_pass_rate(0, 1).expect("Pass 2 -> Pass 3 rate learned");
+        assert!(p12 > 0.95, "Pass 1 -> Pass 2 should learn ~1.0 carry rate, got {p12}");
+        assert!(p23 < 0.05, "Pass 2 -> Pass 3 should learn ~0.0 carry rate, got {p23}");
+    }
+
     /// Under `Form::Verify` with `ā = 5.4`, `τ = 65` (`h_steps ≈ 12.0 < DEPTHS`),
     /// leads `g >= 2` use `p_∞` (and `self.history` settles starting at `lead = 2`),
     /// so a high-`p_∞` resident expert strictly outranks a 1-shot cold tail miss
@@ -2301,5 +2946,19 @@ pub(super) mod tests {
             exp_hot > exp_cold,
             "high-p_inf resident expert 0 ({exp_hot:?}) must strictly outrank 1-shot cold miss 63 ({exp_cold:?}) at h_steps < DEPTHS"
         );
+    }
+
+    #[test]
+    fn prompt_seed_weight_scales_by_actual_sample_counts_against_tau() {
+        let tau_64 = horizon::Horizon::Tokens(horizon::Tokens::new(64.0));
+        // 1-token prompt (active=8 -> routed_total=8) against 64-token decode window: 1 / 65.
+        let w_tiny = Reuse::test_prompt_seed_weight(8.0, 8.0, tau_64);
+        assert!((w_tiny - 1.0 / 65.0).abs() < 1e-12);
+        // Equal sample counts (64 prompt tokens vs 64 decode tokens): 0.5.
+        let w_equal = Reuse::test_prompt_seed_weight(64.0 * 8.0, 8.0, tau_64);
+        assert!((w_equal - 0.5).abs() < 1e-12);
+        // 32K-token unrelated prompt converges to ~1.0 (no arbitrary 0.85 ceiling!).
+        let w_long = Reuse::test_prompt_seed_weight(32_768.0 * 8.0, 8.0, tau_64);
+        assert!(w_long > 0.998 && w_long < 1.0);
     }
 }

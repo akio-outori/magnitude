@@ -565,7 +565,7 @@ pub struct PreparedTargetReadoutGraphs {
     /// (`readout_sources`).
     classes: BTreeMap<(bool, ReadoutClass), PreparedTargetReadoutGraph>,
     /// Whether the load's own feature source fuses a separate draft's taps.
-    fuses: bool,
+    pub(crate) fuses: bool,
     /// Every class: any launch's readout runs in its slots.
     family: NativeGraphFamily,
     /// The classes a prompt chunk's readout runs ([`chunk_holds`]), whose
@@ -1731,7 +1731,7 @@ fn head_topology<'a, G: GraphDraft + 'a>(
 ) -> Result<Projected<G>, GraphError> {
     let (hidden, norm) = (&final_rows.hidden, &final_rows.norm);
     let epsilon = Argument::from(readout_epsilon(geometry)?);
-    let vocabulary = Dim::from(geometry.vocabulary);
+    let vocabulary = Dim::from(geometry.active_vocabulary());
     let width = Dim::from(geometry.hidden);
     let (rows_dim, projected, selected) = (
         Dim::from(class.rows),
@@ -1895,6 +1895,7 @@ fn head_topology<'a, G: GraphDraft + 'a>(
 pub(crate) fn readout_epsilon(geometry: &Decoder) -> Result<f32, String> {
     match &geometry.exit.norm {
         ExitNorm::Rms(norm) => Ok(norm.epsilon as f32),
+        ExitNorm::BlockAttention { norm, .. } => Ok(norm.epsilon as f32),
         // A low-rank exit site mixes the streams in the last block with its
         // norm, and the readout sums its partials and normalizes nothing; a
         // Sinkhorn exit's collapse the readout normalizes by the exit norm.
@@ -2873,6 +2874,7 @@ mod resource_regime_tests {
         // over the planes' full pass.
         let limits = ResourceLimits {
             max_launch_rows: 8,
+            max_prefill_rows: 8,
             max_launch_slots: 8,
             max_selected_rows: 2,
             max_drafting_slots: 2,
@@ -3003,6 +3005,7 @@ mod resource_regime_tests {
         output.nbytes = output.shape.iter().product::<u64>() / 32 * 34;
         let served = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 512,
             max_selected_rows: 32,
             max_drafting_slots: 32,
@@ -3133,6 +3136,7 @@ mod resource_regime_tests {
         output.nbytes = output.shape.iter().product::<u64>() / 32 * 34;
         let limits = ResourceLimits {
             max_launch_rows: 8,
+            max_prefill_rows: 8,
             max_launch_slots: 8,
             max_selected_rows: 4,
             max_drafting_slots: 4,
@@ -3216,6 +3220,7 @@ mod resource_regime_tests {
     fn a_served_readout_selects_within_the_bound_and_exports_no_logits() {
         let limits = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 512,
             max_selected_rows: 32,
             max_drafting_slots: 32,
@@ -3343,6 +3348,7 @@ mod resource_regime_tests {
 
         let served = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 512,
             max_selected_rows: 32,
             max_drafting_slots: 32,

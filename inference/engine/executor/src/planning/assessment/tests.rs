@@ -194,6 +194,7 @@ fn checked_decoder_family_bounds_every_prepared_class_axis() {
     .unwrap();
     let limits = crate::ResourceLimits {
         max_launch_rows: 2,
+        max_prefill_rows: 2,
         max_launch_slots: 2,
         max_selected_rows: 2,
         max_drafting_slots: 2,
@@ -299,6 +300,7 @@ fn checked_head_family_includes_chained_and_shaped_classes() {
     };
     let limits = crate::ResourceLimits {
         max_launch_rows: 256,
+        max_prefill_rows: 256,
         max_launch_slots: 16,
         max_selected_rows: 16,
         max_drafting_slots: 16,
@@ -970,8 +972,11 @@ fn a_separate_draft_reads_the_projection_as_it_is_stored() {
             method: DraftMethod::DFlash,
             convolutions: None,
             taps: vec![TapPoint::Exit],
-            fusion: WeightDescriptor::stored("draft_fusion", &[hidden, hidden]),
-            fusion_norm: norm("draft_fusion_norm"),
+            fusion: magnitude_family_contracts::DraftFusion::Linear {
+                projection: WeightDescriptor::stored("draft_fusion", &[hidden, hidden]),
+                norm: norm("draft_fusion_norm"),
+            },
+            context_projections: None,
             embedding: DraftEmbedding::Target,
             output: owns_output
                 .then(|| WeightDescriptor::stored("draft_output", &[vocabulary, hidden])),
@@ -982,7 +987,7 @@ fn a_separate_draft_reads_the_projection_as_it_is_stored() {
             output_norm: norm("draft_output_norm"),
             logit_softcap: Some(0.1),
             block_size: 2,
-            mask_token: TokenId(0),
+            mask: magnitude_family_contracts::DraftMask::Token(TokenId(0)),
             layout: BlockLayout::MaskSlots,
         });
         definition.validate().unwrap();
@@ -1326,6 +1331,7 @@ fn checked_readout_family_bounds_its_selection_classes() {
     .unwrap();
     let limits = crate::ResourceLimits {
         max_launch_rows: 2,
+        max_prefill_rows: 2,
         max_launch_slots: 2,
         max_selected_rows: 2,
         max_drafting_slots: 2,
@@ -1402,6 +1408,7 @@ fn checked_vision_family_bounds_exact_patch_classes() {
             }),
             norm: None,
             registers: None,
+            register_positions: None,
         },
         window: None,
         blocks: vec![VisionBlock {
@@ -1422,6 +1429,7 @@ fn checked_vision_family_bounds_exact_patch_classes() {
                 output: linear("o", 128, 128),
             }),
             operator_post_norm: None,
+            ls1: None,
             feedforward_norm: layer_norm("ln2", 128),
             feedforward: VisionFeedForward {
                 up: VisionUp::Plain(linear("up", 128, 128)),
@@ -1429,6 +1437,7 @@ fn checked_vision_family_bounds_exact_patch_classes() {
                 down: linear("down", 128, 128),
             },
             feedforward_post_norm: None,
+            ls2: None,
         }],
         merger: VisionMerger {
             norm: Some(layer_norm("post", 128)),
@@ -1464,6 +1473,7 @@ fn checked_vision_family_bounds_exact_patch_classes() {
         }),
         norm: None,
         registers: Some(stored("registers", &[3, 128])),
+        register_positions: None,
     };
     let VisionOperator::Attention(attention) = &mut radio.blocks[0].operator else {
         unreachable!("the fixture block attends")
@@ -1612,6 +1622,7 @@ fn kernels_of_a_finalized_target_readout_resolve_the_unplaced_projection() {
 fn fixture_limits(lookahead: bool) -> crate::ResourceLimits {
     crate::ResourceLimits {
         max_launch_rows: 2,
+        max_prefill_rows: 2,
         max_launch_slots: 2,
         max_selected_rows: 2,
         max_drafting_slots: 2,
@@ -1733,7 +1744,7 @@ fn header_terms_include_exact_selected_weights_history_and_bounds() {
     )
     .unwrap();
     let device_process =
-        DeviceProcessBytes::derive(BackendName::Cpu, host_process.kernels, load.device_allocations().unwrap()).unwrap();
+        DeviceProcessBytes::derive(BackendName::Cpu, host_process.kernels, load.device_allocations().unwrap(), None).unwrap();
     // The CPU records no graphs: its startup graphs hold nothing.
     let bounds = header
         .with_graph_resource_bound(&graph, seismic::GraphCost::None, host_process, device_process)
@@ -1818,6 +1829,7 @@ fn fixture_charge(allocation_bytes: u64, staging_bytes: u64) -> AssessmentMemory
         startup_state_bytes: 0,
         bounds: AssessmentMemoryBounds {
             graph_bytes: 0,
+            graph_upload_bytes: 0,
             recorded_graph_bytes: 0,
             recorded_graph_upload_bytes: 0,
             qualification_peak_bytes: 0,
@@ -1840,7 +1852,10 @@ fn fixture_charge(allocation_bytes: u64, staging_bytes: u64) -> AssessmentMemory
         host_table_bytes: 0,
         weight_demand: ClaimDemand::default(),
         deferred_bank_bytes: 0,
+        binding_constant_allocations: Vec::new(),
+        idle_class_demand: ClaimDemand::default(),
         held_pass: crate::PassLaunches::FLOOR,
+        largest_single_allocation_bytes: 0,
     }
 }
 
@@ -1863,6 +1878,7 @@ fn workload_charge_composes_exact_terms_and_upper_bounds() {
     let bounds = AssessmentMemoryBounds {
         // 40 prepared resource bytes, the programs' owner among them.
         graph_bytes: 40 - AttestedPrograms::DEVICE_BYTES,
+        graph_upload_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         // Disjoint Phase A qualification peak (does not stack on Phase B).
@@ -1937,6 +1953,7 @@ fn qualification_phase_is_disjoint_from_weights_and_prepared_on_unified_and_spli
     };
     let bounds = AssessmentMemoryBounds {
         graph_bytes: 2 * GIB - AttestedPrograms::DEVICE_BYTES,
+        graph_upload_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         // 4 GiB qualification peak: smaller than Phase B (18 GiB total, 12 GiB
@@ -2057,6 +2074,7 @@ fn transient_target_upload_does_not_steal_streamed_bank_slots_past_floor() {
     let deferred_bank_bytes = 6 * GIB;
     let bounds = AssessmentMemoryBounds {
         graph_bytes: 1 * GIB - AttestedPrograms::DEVICE_BYTES,
+        graph_upload_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 2 * GIB,
@@ -2327,26 +2345,129 @@ fn worker_host_bytes_are_charged_to_host_ram() {
 #[test]
 fn block_free_space_is_the_allowance_or_the_stranded_tails_whichever_is_more() {
     let mib = 1u64 << 20;
-    let stacks = std::iter::repeat_n(343 * mib + mib / 2, 46);
-    let stranded = replayed_stranded_bytes(BackendName::Cuda, stacks).unwrap();
+    let stacks = std::iter::repeat_n((0, 343 * mib + mib / 2), 46);
+    let stranded = replayed_stranded_bytes(BackendName::Cuda, stacks, None).unwrap();
     assert_eq!(stranded, 46 * (mib / 2));
-    let granules = std::iter::repeat_n(33 * mib + 1, 2_000);
-    let stranded = replayed_stranded_bytes(BackendName::Cuda, granules).unwrap();
+    let granules = std::iter::repeat_n((0, 33 * mib + 1), 2_000);
+    let stranded = replayed_stranded_bytes(BackendName::Cuda, granules, None).unwrap();
     assert_eq!(stranded, 2_000 * (mib - 1));
-    // 1.2 GB of 14 MiB matrices fill 64, 128, 256 and 512 MiB blocks
-    // and leave most of a fifth, 1 GiB, block free.
-    let small = std::iter::repeat_n(14 * mib, 80);
+    // 1.2 GB of 14 MiB matrices for one owner fill 64, 128, 256 and 512 MiB
+    // blocks and leave most of a fifth, 1 GiB, block free, with 0 unavoidable
+    // granularity tail because 80 * 14 MiB is a whole multiple of 2 MiB.
+    let small = std::iter::repeat_n((0, 14 * mib), 80);
     let mut packing = seismic::device_block_packing(BackendName::Cuda).unwrap();
-    for bytes in small.clone() {
-        packing.allocate(bytes, 1).unwrap();
+    for (owner, bytes) in small.clone() {
+        packing.allocate_for_owner(owner, bytes, 1).unwrap();
     }
     assert!(packing.free_bytes() > 800 * mib);
-    assert_eq!(replayed_stranded_bytes(BackendName::Cuda, small).unwrap(), 0);
-    let weights = DeviceProcessBytes::derive(BackendName::Cuda, 40, []).unwrap();
+    assert_eq!(replayed_stranded_bytes(BackendName::Cuda, small, None).unwrap(), 0);
+    // Distinct owners on 2 MiB CUDA granules each pay their unavoidable
+    // shared-block granularity tail (2 * 1 MiB = 2 MiB), whereas the same
+    // two 1 MiB allocations under one owner pack into one 2 MiB granule (0).
+    assert_eq!(
+        replayed_stranded_bytes(BackendName::Cuda, [(0, mib), (1, mib)], None).unwrap(),
+        2 * mib
+    );
+    assert_eq!(
+        replayed_stranded_bytes(BackendName::Cuda, [(0, mib), (0, mib)], None).unwrap(),
+        0
+    );
+    // Production `DeviceProcessBytes::derive` with real store spare budget:
+    // - Tight store (0.5 MiB spare) + four 1.5 MiB allocations (6 MiB claim):
+    //   each block halves to 2 MiB -> 4 blocks (8 MiB backed, 2 MiB stranded).
+    // - Roomy store (64 MiB spare): packs into one 6 MiB claim-capped block -> 0.
+    // - Tight store (1 MiB spare) + 1 MiB then 33 MiB (34 MiB claim):
+    //   2 MiB shared + 34 MiB dedicated -> 2 MiB stranded; roomy -> 0.
+    assert_eq!(
+        DeviceProcessBytes::derive(BackendName::Cuda, 0, [(0, mib + mib / 2); 4], Some(mib / 2))
+            .unwrap()
+            .bytes()
+            .unwrap(),
+        2 * mib
+    );
+    assert_eq!(
+        DeviceProcessBytes::derive(BackendName::Cuda, 0, [(0, mib + mib / 2); 4], Some(64 * mib))
+            .unwrap()
+            .bytes()
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        DeviceProcessBytes::derive(BackendName::Cuda, 0, [(0, mib), (0, 33 * mib)], Some(mib))
+            .unwrap()
+            .bytes()
+            .unwrap(),
+        2 * mib
+    );
+    assert_eq!(
+        DeviceProcessBytes::derive(BackendName::Cuda, 0, [(0, mib), (0, 33 * mib)], Some(64 * mib))
+            .unwrap()
+            .bytes()
+            .unwrap(),
+        0
+    );
+    // Equal-capacity discrete CUDA budgets with different live available room:
+    // static catalog (`MemoryBudget::stable`) stays capacity-based (0 stranded),
+    // while live admission (`MemoryBudget::live_status`) uses actual live room
+    // (0.5 MiB spare beside 6 MiB committed -> 2 MiB stranded vs 0 when roomy).
+    let rtx3090 = recorded::rtx3090();
+    let cuda = executor(&rtx3090, BackendName::Cuda);
+    let device_path = cuda.paths(seismic::Contract::DeviceOnly)[0];
+    let roomy_status = unopened(&rtx3090);
+    let mut tight_status = unopened(&rtx3090);
+    tight_status.sample.grants.push((
+        device_path,
+        Ok(seismic::Reported::new(6 * mib + mib / 2, seismic::ReportedBy::CudaFree)),
+    ));
+    let cap = crate::MemoryBudget::stable(&rtx3090, cuda, &tight_status).unwrap();
+    let roomy_live = crate::MemoryBudget::live_status(&rtx3090, cuda, &roomy_status).unwrap();
+    let tight_live = crate::MemoryBudget::live_status(&rtx3090, cuda, &tight_status).unwrap();
+    assert_eq!(tight_live.capacity(), roomy_live.capacity());
+    assert_eq!(tight_live.capacity(), cap.capacity());
+    assert_eq!(tight_live.device_spare_budget(6 * mib), mib / 2);
+    assert!(roomy_live.device_spare_budget(6 * mib) >= 64 * mib);
+    assert!(cap.device_spare_budget(6 * mib) >= 64 * mib);
+    assert_eq!(
+        DeviceProcessBytes::derive(
+            BackendName::Cuda,
+            0,
+            [(0, mib + mib / 2); 4],
+            Some(tight_live.device_spare_budget(6 * mib)),
+        )
+        .unwrap()
+        .bytes()
+        .unwrap(),
+        2 * mib
+    );
+    assert_eq!(
+        DeviceProcessBytes::derive(
+            BackendName::Cuda,
+            0,
+            [(0, mib + mib / 2); 4],
+            Some(roomy_live.device_spare_budget(6 * mib)),
+        )
+        .unwrap()
+        .bytes()
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        DeviceProcessBytes::derive(
+            BackendName::Cuda,
+            0,
+            [(0, mib + mib / 2); 4],
+            Some(cap.device_spare_budget(6 * mib)),
+        )
+        .unwrap()
+        .bytes()
+        .unwrap(),
+        0
+    );
+    let weights = DeviceProcessBytes::derive(BackendName::Cuda, 40, [], None).unwrap();
     assert_eq!(weights.bytes().unwrap(), 0);
     for unified in [BackendName::Cpu, BackendName::Metal] {
         assert_eq!(
-            replayed_stranded_bytes(unified, std::iter::repeat_n(33 * mib + 1, 2_000)).unwrap(),
+            replayed_stranded_bytes(unified, std::iter::repeat_n((0, 33 * mib + 1), 2_000), None).unwrap(),
             0
         );
     }
@@ -2364,7 +2485,7 @@ fn worker_device_bytes_price_the_context_and_kernels() {
         BackendName::Cuda,
     ] {
         let costs = DeviceProcessCosts::of(backend);
-        let device = DeviceProcessBytes::derive(backend, 40, []).unwrap();
+        let device = DeviceProcessBytes::derive(backend, 40, [], None).unwrap();
         assert_eq!(
             device,
             DeviceProcessBytes {
@@ -2379,17 +2500,225 @@ fn worker_device_bytes_price_the_context_and_kernels() {
         );
     }
     for unified in [BackendName::Cpu, BackendName::Metal] {
-        let device = DeviceProcessBytes::derive(unified, 40, []).unwrap();
+        let device = DeviceProcessBytes::derive(unified, 40, [], None).unwrap();
         assert_eq!(device.bytes().unwrap(), 0);
     }
     // A CUDA context is outside the usable capacity, and its blocks'
     // free space beyond the weights' stranded tails is taken from room
     // no charge needs.
-    let cuda = DeviceProcessBytes::derive(BackendName::Cuda, 40, []).unwrap();
+    let cuda = DeviceProcessBytes::derive(BackendName::Cuda, 40, [], None).unwrap();
     assert_eq!(cuda.bytes().unwrap(), 0);
-    let vulkan = DeviceProcessBytes::derive(BackendName::Vulkan, 40, []).unwrap();
+    let vulkan = DeviceProcessBytes::derive(BackendName::Vulkan, 40, [], None).unwrap();
     assert!(vulkan.context > 0 && vulkan.programs > 0 && vulkan.slack > 0);
-    assert!(DeviceProcessBytes::derive(BackendName::Vulkan, u64::MAX, []).is_err());
+    assert!(DeviceProcessBytes::derive(BackendName::Vulkan, u64::MAX, [], None).is_err());
+}
+
+/// Regression test for tight-store CUDA block-allocator packing on binding
+/// constants (and RTX 3090 `e5472f` block-1):
+/// - Counterexample: four `1.5 MiB` allocations in one owner under `2 MiB` CUDA
+///   granules with `0.5 MiB` spare require `8 MiB` backing (`4 * 2 MiB`), NOT
+///   `round_up(6 MiB) = 6 MiB`.
+/// - Under roomy spare (`64 MiB`), the same four `1.5 MiB` allocations share a
+///   single block and require `6 MiB`.
+/// - Overflow propagates as `Err(...)` instead of returning an unroundable
+///   logical size.
+/// - Real `seismic_compiler::blocks::charge_block_for` admission under a tight
+///   `8 MiB` store bound succeeds for all four `1.5 MiB` allocations when
+///   reserved at `device_claim_bytes_for_allocations` (`8 MiB`), whereas a
+///   `6.5 MiB` store bound (`6 MiB` logical + `0.5 MiB` spare) refuses the 4th
+///   allocation!
+#[test]
+fn device_claim_bytes_for_allocations_prices_tight_store_backing_and_propagates_overflow() {
+    use super::device_claim_bytes_for_allocations;
+    use crate::memory::ledger::{CacheKind, CommittedKind, Ledgers, LoadShape, Reclaim};
+    use crate::memory::supply::Reading;
+    use seismic::memory::Wiring::Pageable;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let mib = 1u64 << 20;
+    let cuda_granule = 2 * mib;
+    let four_1p5 = [mib + mib / 2; 4]; // logical sum = 6 MiB
+
+    // Zero / empty stays 0 on every backend.
+    for backend in [BackendName::Cuda, BackendName::Vulkan, BackendName::Metal, BackendName::Cpu] {
+        assert_eq!(device_claim_bytes_for_allocations(backend, [], Some(6 * mib + mib / 2)).unwrap(), 0);
+        assert_eq!(device_claim_bytes_for_allocations(backend, [0, 0], Some(6 * mib + mib / 2)).unwrap(), 0);
+    }
+
+    // Tight-store counterexample with pre-claim `available_room = 6.5 MiB`:
+    // `device_claim_bytes_for_allocations` derives post-commit spare
+    // `6.5 MiB - 6 MiB = 0.5 MiB`, clamping each 1.5 MiB allocation to its
+    // own 2 MiB CUDA block -> 8 MiB backing (NOT 6 MiB)!
+    let tight_room = 6 * mib + mib / 2;
+    let tight_backing =
+        device_claim_bytes_for_allocations(BackendName::Cuda, four_1p5, Some(tight_room)).unwrap();
+    assert_eq!(
+        tight_backing,
+        8 * mib,
+        "4 x 1.5 MiB in 6.5 MiB available room (0.5 MiB post-commit spare) on CUDA 2 MiB granules must price 8 MiB backing, not 6 MiB"
+    );
+
+    // Roomy store (64 MiB available room -> 58 MiB post-commit spare): all 4 share one block -> 6 MiB backing.
+    let roomy_backing =
+        device_claim_bytes_for_allocations(BackendName::Cuda, four_1p5, Some(64 * mib)).unwrap();
+    assert_eq!(roomy_backing, 6 * mib);
+
+    // Unified (Metal/CPU) and byte-granular Vulkan add 0 B.
+    for backend in [BackendName::Metal, BackendName::Cpu, BackendName::Vulkan] {
+        assert_eq!(
+            device_claim_bytes_for_allocations(backend, four_1p5, Some(tight_room)).unwrap(),
+            6 * mib
+        );
+    }
+
+    // Overflow propagates cleanly (never silently returning an unroundable logical size).
+    assert!(
+        device_claim_bytes_for_allocations(BackendName::Cuda, [u64::MAX - 10], None).is_err(),
+        "unroundable u64::MAX - 10 must return Err on CUDA"
+    );
+    assert!(
+        device_claim_bytes_for_allocations(BackendName::Cuda, [u64::MAX - 10, 20], None).is_err(),
+        "logical sum overflow must return Err"
+    );
+
+    // Assessment `DeviceProcessBytes::derive` with binding-constant owner (owner 3)
+    // alongside weight owner (owner 0) prices the exact same tight-store backing.
+    let process = DeviceProcessBytes::derive(
+        BackendName::Cuda,
+        0,
+        [(0, 4 * mib), (3, mib + mib / 2), (3, mib + mib / 2), (3, mib + mib / 2), (3, mib + mib / 2)],
+        Some(mib / 2),
+    )
+    .unwrap();
+    assert_eq!(process.slack, 2 * mib, "assessment must include owner 3's 2 MiB tight-store slack");
+
+    // Production extent producer check (`block_attn_res_runtime_scratch_allocations` /
+    // `block_attn_res_runtime_scratch_bytes`):
+    // - Shares `BarStepBuffers::extents` and `bar_step_ctrl_upload_bytes` (used by
+    //   `BarStepScratch::allocate`) with admitted `max_spans`, including fragmented
+    //   `spans > 1` crossing an upload alignment boundary.
+    // - Propagates overflow cleanly as `Err` (never `Ok(0)` or `u64::MAX`).
+    let bar_allocs_1 = crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_allocations(
+        16, 4096, 8, 4, 1, 40,
+    )
+    .unwrap();
+    let bar_allocs_frag = crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_allocations(
+        16, 4096, 8, 4, 16, 40,
+    )
+    .unwrap();
+    let ctrl_1 = crate::programs::native_target_graph::block_attn_res_graph::bar_step_ctrl_upload_bytes(
+        16, 16, 1, 40,
+    )
+    .unwrap();
+    let ctrl_frag = crate::programs::native_target_graph::block_attn_res_graph::bar_step_ctrl_upload_bytes(
+        16, 16, 16, 40,
+    )
+    .unwrap();
+    assert!(
+        ctrl_frag > ctrl_1,
+        "fragmented spans=16 control upload ({ctrl_frag} B) must exceed spans=1 ({ctrl_1} B)"
+    );
+    assert!(
+        bar_allocs_frag.contains(&ctrl_frag),
+        "BlockAttnRes runtime scratch extents must include exact BarStepScratch::allocate control upload region ({ctrl_frag} B)"
+    );
+    assert!(bar_allocs_frag.len() > 2, "BlockAttnRes runtime scratch must emit individual buffer extents");
+    let bar_sum: u64 = bar_allocs_frag.iter().sum();
+    assert_eq!(
+        bar_sum,
+        crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_bytes(
+            16, 4096, 8, 4, 16, 40,
+        )
+        .unwrap()
+    );
+    assert!(
+        bar_sum > bar_allocs_1.iter().sum::<u64>(),
+        "fragmented spans=16 runtime scratch total must strictly exceed spans=1"
+    );
+    // Overflowing geometry through `block_attn_res_runtime_scratch_bytes` (the exact
+    // sum path `BoundTargetGraphs::constant_bytes` uses) must return `Err`, never `Ok(0)` or `u64::MAX`.
+    assert!(
+        crate::programs::native_target_graph::block_attn_res_graph::block_attn_res_runtime_scratch_bytes(
+            u64::MAX / 4, 4096, 8, 4, 16, 40,
+        )
+        .is_err(),
+        "overflowing BlockAttnRes scratch geometry must propagate Err"
+    );
+    let bar_per_extent =
+        device_claim_bytes_for_allocations(BackendName::Cuda, bar_allocs_frag.iter().copied(), Some(bar_sum))
+            .unwrap();
+    let bar_single_sum =
+        device_claim_bytes_for_allocations(BackendName::Cuda, [bar_sum], Some(bar_sum)).unwrap();
+    assert!(
+        bar_per_extent >= bar_single_sum,
+        "per-extent tight-store backing ({bar_per_extent}) must cover individual block rounding (>= {bar_single_sum})"
+    );
+
+    // Real Ledger admission check:
+    // - In a 6.5 MiB store, pricing `four_1p5` at `available_room = 6.5 MiB`
+    //   yields `8 MiB`, which `Ledger::claim_at` REFUSES upfront (`Err(Short)`).
+    // - A naive 6 MiB claim in that 6.5 MiB store gets admitted, then REFUSES
+    //   on the 4th 2 MiB CUDA block.
+    // - An 8 MiB store sized to `tight_backing` ADMITS the claim and all 4 blocks.
+    let lag = seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO };
+    let run_four_blocks = |store_room: u64, claim_bytes: u64| -> Result<(), String> {
+        let scope = Ledgers::new();
+        let ledger = scope.ledger(
+            seismic::StoreIdentity::HostRam,
+            Arc::new(LoadShape { stores: Vec::new() }),
+        );
+        ledger.read(ledger.sampled(Instant::now()), Reading::device(store_room, store_room, lag));
+        let claim = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Arena, claim_bytes))
+            .map_err(|short| format!("{short:?}"))?;
+        let entry = claim.entry();
+        for _ in four_1p5 {
+            ledger
+                .change(|_| entry.take(&entry.change(), cuda_granule, Pageable))
+                .map_err(|refused| format!("{refused:?}"))?;
+        }
+        Ok(())
+    };
+    assert!(
+        run_four_blocks(tight_room, tight_backing).is_err(),
+        "6.5 MiB store must refuse upfront when 4 x 1.5 MiB constants are priced at 8 MiB"
+    );
+    assert!(
+        run_four_blocks(tight_room, 6 * mib).is_err(),
+        "naive 6 MiB claim in 6.5 MiB store must refuse the 4th 2 MiB CUDA block"
+    );
+    assert!(
+        run_four_blocks(tight_backing, tight_backing).is_ok(),
+        "8 MiB claim in 8 MiB store must admit all 4 x 2 MiB CUDA blocks"
+    );
+
+    // Component binding claims (`hold_bound_head`): when granule-priced at 2 MiB
+    // but only 1,355,554 B logical is taken from an existing shared block,
+    // `fit_allocated()` trims the claim so `into_cache` succeeds cleanly.
+    let scope = Ledgers::new();
+    let ledger = scope.ledger(
+        seismic::StoreIdentity::HostRam,
+        Arc::new(LoadShape { stores: Vec::new() }),
+    );
+    let head_claim_bytes =
+        device_claim_bytes_for_allocations(BackendName::Cuda, [1_355_554], Some(0)).unwrap();
+    assert_eq!(head_claim_bytes, cuda_granule);
+    ledger.read(
+        ledger.sampled(Instant::now()),
+        Reading::device(head_claim_bytes, head_claim_bytes, lag),
+    );
+    let mut head_claim = ledger
+        .change(|keeping| {
+            ledger.claim_at(&keeping.claims(), None, CommittedKind::Component, head_claim_bytes)
+        })
+        .expect("head binding claim fits");
+    let entry = head_claim.entry();
+    ledger
+        .change(|_| entry.take(&entry.change(), 1_355_554, Pageable))
+        .expect("logical head constants take fits");
+    head_claim.fit_allocated();
+    let _cached = head_claim.into_cache(CacheKind::Drafter, Reclaim::Deferred);
 }
 
 /// The worker's host bytes are counts the plan fixes times the costs
@@ -2667,6 +2996,7 @@ fn glm_mtp_heads_general_routed_graphs_certify_on_every_backend() {
     let method = PlannedMethod::Mtp { greedy_proposals: 1, sampled_proposals: 1, widths: crate::DraftWidths::Adaptive };
     let limits = crate::ResourceLimits {
         max_launch_rows: 256,
+        max_prefill_rows: 256,
         max_launch_slots: 16,
         max_selected_rows: 16,
         max_drafting_slots: 16,
@@ -2749,6 +3079,7 @@ fn glm_mtp_head_qualifies_on_the_selected_device() {
     let device = catalog.open(catalog.resolve(chosen.info.selector()).unwrap()).unwrap();
     let limits = crate::ResourceLimits {
         max_launch_rows: 256,
+        max_prefill_rows: 256,
         max_launch_slots: 16,
         max_selected_rows: 16,
         max_drafting_slots: 16,
@@ -2800,6 +3131,7 @@ fn head_family_certificates_cover_non_monotonic_prefill_scratch_across_backends(
     };
     let limits = crate::ResourceLimits {
         max_launch_rows: 512,
+        max_prefill_rows: 512,
         max_launch_slots: 16,
         max_selected_rows: 16,
         max_drafting_slots: 16,
@@ -3009,10 +3341,9 @@ fn stable_live_status_and_live_ledger_agree_on_store_demands() {
         cold_reclaimable: 0,
     };
 
-    // The working set less Metal's execution reserve (a twelfth of it, at
-    // most 2 GiB).
-    let expected_metal_capacity = seismic::fixtures::M4_PRO_WORKING_SET
-        - crate::memory::supply::Ceiling::execution_reserve_for(seismic::fixtures::M4_PRO_WORKING_SET);
+    status.sample.host.reclaim_band = seismic::fixtures::M4_PRO_WORKING_SET / 12;
+    let expected_metal_capacity =
+        seismic::fixtures::M4_PRO_WORKING_SET - status.sample.host.reclaim_band;
     let stable = MemoryBudget::stable(&m4_pro, metal, &status).unwrap();
     let live_status = MemoryBudget::live_status(&m4_pro, metal, &status).unwrap();
     assert_eq!(stable.capacity(), expected_metal_capacity);
@@ -3181,6 +3512,7 @@ fn head_upload_peak_runs_in_startup_phase_b1b_not_serving_phase_b2() {
     };
     let bounds = AssessmentMemoryBounds {
         graph_bytes: 775_000_000 - AttestedPrograms::DEVICE_BYTES,
+        graph_upload_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 1_000_000_000,
@@ -3278,6 +3610,7 @@ fn unified_metal_wired_ceiling_separates_device_from_unwired_host_bytes() {
     };
     let bounds = AssessmentMemoryBounds {
         graph_bytes: 775_000_000 - AttestedPrograms::DEVICE_BYTES,
+        graph_upload_bytes: 0,
         recorded_graph_bytes: 0,
         recorded_graph_upload_bytes: 0,
         qualification_peak_bytes: 1_000_000_000,
@@ -3365,4 +3698,310 @@ fn unified_metal_wired_ceiling_separates_device_from_unwired_host_bytes() {
             deficit_bytes: NonZeroU64::new(945_000_000).unwrap(),
         }
     );
+}
+
+/// Near-cap discrete CUDA (`mirrors_upload = true`) and UMA (`mirrors_upload = false`)
+/// planner admission matches the single runtime footprint authority
+/// (`seismic::UploadRegionFootprint`) for recorded upload regions and
+/// activation growth across VRAM and Host RAM.
+#[test]
+fn near_cap_discrete_and_uma_graph_upload_admission_matches_runtime_footprint() {
+    use crate::MemoryBudget;
+    use std::num::NonZeroU64;
+
+    let rtx3090 = recorded::rtx3090();
+    let rtx_cuda = executor(&rtx3090, BackendName::Cuda);
+    let rtx_vulkan = executor(&rtx3090, BackendName::Vulkan);
+    let gb10 = recorded::gb10();
+    let gb10_cuda = executor(&gb10, BackendName::Cuda);
+    let m4_pro = recorded::m4_pro();
+    let m4_metal = executor(&m4_pro, BackendName::Metal);
+
+    assert!(seismic::mirrors_upload_to_device(&rtx3090, rtx_cuda));
+    assert!(!seismic::mirrors_upload_to_device(&rtx3090, rtx_vulkan));
+    assert!(!seismic::mirrors_upload_to_device(&gb10, gb10_cuda));
+    assert!(!seismic::mirrors_upload_to_device(&m4_pro, m4_metal));
+
+    let regions = vec![512 * 1024, 256 * 1024];
+    let upload_per_act: u64 = regions.iter().sum();
+    let sync_bytes = 64 * 1024;
+    let workspace_bytes = 128 * 1024;
+    let output_bytes = 32 * 1024;
+
+    // Planner admission (`AssessmentMemoryCharge::store_demands` + `MemoryBudget::fit`):
+    // Startup graph hold has `upload_per_act` bytes in `graph_upload_bytes` inside
+    // `graph_bytes`, plus a resident weight baseline and host table baseline.
+    let device_weights = 16 * 1024 * 1024;
+    let host_tables = 1024 * 1024;
+    let graph_non_upload = workspace_bytes + sync_bytes + output_bytes;
+    let single_graph_bytes = graph_non_upload + upload_per_act;
+    let mut charge = fixture_charge(device_weights + AttestedPrograms::DEVICE_BYTES + single_graph_bytes, 0);
+    charge.weight_demand = ClaimDemand {
+        device: device_weights,
+        ..Default::default()
+    };
+    charge.bounds.graph_bytes = single_graph_bytes;
+    charge.bounds.graph_upload_bytes = upload_per_act;
+    charge.host_table_bytes = host_tables;
+
+    // 1. Discrete CUDA (`rtx3090`, `mirrors_upload = true`):
+    //    `upload_per_act` is charged in BOTH VRAM (device mirror) AND Host RAM (pinned upload).
+    let gpu = device_memory(&rtx3090);
+    let host_ram = rtx3090.host_ram().id();
+    let expected_rtx_device = device_weights + AttestedPrograms::DEVICE_BYTES + graph_non_upload + upload_per_act;
+    let expected_rtx_host = host_tables + upload_per_act;
+    assert_eq!(
+        charge.store_demands(&rtx3090, rtx_cuda).unwrap(),
+        crate::StoreDemands::Split {
+            device: expected_rtx_device,
+            host: expected_rtx_host,
+        }
+    );
+    // Exact near-cap admission passes.
+    assert_eq!(
+        MemoryBudget::fixed(expected_rtx_device, Some(expected_rtx_host))
+            .fit(&rtx3090, rtx_cuda, &charge)
+            .unwrap()
+            .verdict,
+        AssessmentFitVerdict::Fits
+    );
+    // 1 byte short in VRAM refuses with deficit = 1.
+    assert_eq!(
+        MemoryBudget::fixed(expected_rtx_device - 1, Some(expected_rtx_host))
+            .fit(&rtx3090, rtx_cuda, &charge)
+            .unwrap()
+            .verdict,
+        AssessmentFitVerdict::DoesNotFit {
+            limiting: gpu,
+            deficit_bytes: NonZeroU64::new(1).unwrap(),
+        }
+    );
+    // 1 byte short in Host RAM (including the old single-counted host budget
+    // that omitted pinned graph uploads) refuses cleanly on Host RAM!
+    assert_eq!(
+        MemoryBudget::fixed(expected_rtx_device, Some(expected_rtx_host - 1))
+            .fit(&rtx3090, rtx_cuda, &charge)
+            .unwrap()
+            .verdict,
+        AssessmentFitVerdict::DoesNotFit {
+            limiting: host_ram,
+            deficit_bytes: NonZeroU64::new(1).unwrap(),
+        }
+    );
+    assert_eq!(
+        MemoryBudget::fixed(expected_rtx_device, Some(host_tables))
+            .fit(&rtx3090, rtx_cuda, &charge)
+            .unwrap()
+            .verdict,
+        AssessmentFitVerdict::DoesNotFit {
+            limiting: host_ram,
+            deficit_bytes: NonZeroU64::new(upload_per_act).unwrap(),
+        }
+    );
+
+    // 2. Discrete ReBAR Vulkan control (`rtx3090`, `mirrors_upload = false`):
+    //    Upload lands once in VRAM, 0 added to Host RAM.
+    assert_eq!(
+        charge.store_demands(&rtx3090, rtx_vulkan).unwrap(),
+        crate::StoreDemands::Split {
+            device: expected_rtx_device,
+            host: host_tables,
+        }
+    );
+
+    // 3. UMA controls (`gb10` CUDA & `m4_pro` Metal, `mirrors_upload = false`):
+    //    `upload_per_act` is counted strictly once in unified memory.
+    let expected_uma_device = device_weights + AttestedPrograms::DEVICE_BYTES + graph_non_upload + upload_per_act;
+    for (topo, exec) in [(&gb10, gb10_cuda), (&m4_pro, m4_metal)] {
+        assert_eq!(
+            charge.store_demands(topo, exec).unwrap(),
+            crate::StoreDemands::Unified {
+                device: expected_uma_device,
+                host: host_tables,
+            }
+        );
+        let exact = expected_uma_device + host_tables;
+        assert_eq!(
+            MemoryBudget::fixed(exact, None)
+                .fit(topo, exec, &charge)
+                .unwrap()
+                .verdict,
+            AssessmentFitVerdict::Fits
+        );
+        assert_eq!(
+            MemoryBudget::fixed(exact - 1, None)
+                .fit(topo, exec, &charge)
+                .unwrap()
+                .verdict,
+            AssessmentFitVerdict::DoesNotFit {
+                limiting: topo.host_ram().id(),
+                deficit_bytes: NonZeroU64::new(1).unwrap(),
+            }
+        );
+    }
+}
+
+/// On live wired-ceiling unified Metal (`HostGrant::Wired`),
+/// `MemoryBudget::for_streamable_whole()` excludes `cold_reclaimable` and
+/// preserves XNU's `reclaim_band` so a streamable MoE chooses `PlanForm::Streamed`
+/// instead of wiring all experts permanently into other apps' compressed/swapped
+/// pages, while dense/unstreamable loads (`budget.available()`) and static
+/// assessment (`MemoryBudget::stable`) remain unaffected.
+#[test]
+fn wired_metal_streamable_whole_excludes_cold_reclaimable_and_preserves_reclaim_band() {
+    use crate::MemoryBudget;
+
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    let metal_topo = recorded::m4_pro();
+    let metal_exec = executor(&metal_topo, BackendName::Metal);
+
+    let mut status = unopened(&metal_topo);
+    status.sample.host.supply = seismic::Supply {
+        free_beyond_target: (22 * GIB) as i64,
+        clean_cache: 4 * GIB,
+        cold_reclaimable: 12 * GIB,
+    };
+    status.sample.host.reclaim_band = 544 * MIB;
+    status.sample.host.cold = seismic::ColdPages {
+        machine: 20 * GIB,
+        own: None,
+    };
+    status.sample.host.wired = Some(seismic::WiredFigures {
+        limit: seismic::WiredLimit::OsDefault,
+        wire_count: 1 * GIB,
+        at: status.sample.host.at,
+    });
+
+    // Static catalog assessment is structural capacity, unaffected by live cold pages.
+    let stable = MemoryBudget::stable(&metal_topo, metal_exec, &status).unwrap();
+    assert_eq!(stable.for_streamable_whole().available(), stable.available());
+
+    // Live budget for dense/unstreamable loads still includes cold_reclaimable
+    // (38 GiB supply bounded by wired ceiling - 1 GiB - execution_reserve).
+    let live = MemoryBudget::live_status(&metal_topo, metal_exec, &status).unwrap();
+    assert!(
+        live.available() > 30 * GIB,
+        "dense live budget still exposes cold_reclaimable ({})",
+        live.available()
+    );
+
+    // Streamable MoE `Whole` check excludes cold_reclaimable and preserves reclaim_band:
+    // 22 GiB free + 4 GiB clean - 544 MiB reclaim_band.
+    let whole_budget = live.for_streamable_whole();
+    assert_eq!(
+        whole_budget.available(),
+        26 * GIB - 544 * MIB,
+        "streamable MoE Whole decision must stay inside immediate supply minus reclaim_band"
+    );
+}
+
+#[test]
+fn resident_store_demands_maxes_serving_plus_idle_against_qualification_and_places_split_host_idle() {
+    // 1. Unified store: qualification=100, serving=70, idle=20 -> max(100, 70+20) = 100
+    // (fits at capacity=100; serving-only idle is never stacked atop qualification peak).
+    // When serving=85, idle=20 -> max(100, 85+20) = 105 (exceeds capacity=100).
+    let metal_topo = recorded::m4_pro();
+    let metal_exec = executor(&metal_topo, BackendName::Metal);
+
+    let mut fits_charge = fixture_charge(70, 0);
+    fits_charge.bounds.qualification_peak_bytes = 100;
+    fits_charge.allocation_bytes = 100;
+    fits_charge.idle_class_demand = ClaimDemand {
+        device: 20,
+        ..Default::default()
+    };
+    let base_unified = fits_charge
+        .store_demands(&metal_topo, metal_exec)
+        .unwrap()
+        .allocation_bytes();
+    let fits_demands = fits_charge
+        .resident_store_demands(&metal_topo, metal_exec, true)
+        .unwrap();
+    assert_eq!(
+        fits_demands.allocation_bytes(),
+        base_unified,
+        "serving (70) + idle (20) = 90 <= qualification (100) must stay at base ({base_unified})"
+    );
+
+    let mut over_charge = fixture_charge(90, 0);
+    over_charge.bounds.qualification_peak_bytes = 100;
+    over_charge.allocation_bytes = 100;
+    over_charge.idle_class_demand = ClaimDemand {
+        device: 20,
+        ..Default::default()
+    };
+    let over_demands = over_charge
+        .resident_store_demands(&metal_topo, metal_exec, true)
+        .unwrap();
+    assert_eq!(
+        over_demands.allocation_bytes(),
+        110,
+        "serving (90) + idle (20) = 110 > qualification phase ({base_unified}) must report 110"
+    );
+
+    // 2. Split store (discrete CUDA): serving `component_upload_bytes + idle_host`
+    // is maxed against loading staging (`target_upload_peak_bytes`, `head_upload_peak_bytes`),
+    // never stacked on top of the loading staging peak.
+    let cuda_topo = recorded::rtx3090();
+    let cuda_exec = executor(&cuda_topo, BackendName::Cuda);
+
+    // 2a. Loading dominant: target_upload_peak=100, component_upload=10, idle_host=50
+    // -> host peak = H + max(100, 10 + 50) = H + 100 (fits at H + 100, short at H + 99).
+    let mut load_dom = fixture_charge(70, 100);
+    load_dom.bounds.qualification_peak_bytes = 100;
+    load_dom.bounds.component_upload_bytes = 10;
+    load_dom.allocation_bytes = 100;
+    load_dom.idle_class_demand = ClaimDemand {
+        device: 20,
+        shared: 50,
+        ..Default::default()
+    };
+    let common_host = load_dom.host_bytes().unwrap();
+    let base_split_dev = load_dom
+        .store_demands(&cuda_topo, cuda_exec)
+        .unwrap()
+        .device_bytes();
+    let load_dom_demands = load_dom
+        .resident_store_demands(&cuda_topo, cuda_exec, true)
+        .unwrap();
+    let expected_load_host = common_host + 100;
+    assert_eq!(
+        load_dom_demands,
+        StoreDemands::Split {
+            device: base_split_dev,
+            host: expected_load_host,
+        },
+        "loading-dominant split host peak must be H + max(100, 10 + 50) = H + 100"
+    );
+
+    // 2b. Serving dominant: target_upload_peak=100, component_upload=10, idle_host=120
+    // -> host peak = H + max(100, 10 + 120) = H + 130 (fits at H + 130, short at H + 129).
+    let mut serve_dom = load_dom;
+    serve_dom.idle_class_demand.shared = 120;
+    let serve_dom_demands = serve_dom
+        .resident_store_demands(&cuda_topo, cuda_exec, true)
+        .unwrap();
+    let expected_serve_host = common_host + 130;
+    assert_eq!(
+        serve_dom_demands,
+        StoreDemands::Split {
+            device: base_split_dev,
+            host: expected_serve_host,
+        },
+        "serving-dominant split host peak must be H + max(100, 10 + 120) = H + 130"
+    );
+    // Verify MemoryBudget fit/reject at exact host boundary and 1 byte short
+    // under both loading-dominant and serving-dominant regimes.
+    let fit_load = crate::MemoryBudget::fixed(base_split_dev, Some(expected_load_host)).fit_demands(load_dom_demands);
+    let short_load = crate::MemoryBudget::fixed(base_split_dev, Some(expected_load_host - 1)).fit_demands(load_dom_demands);
+    assert_eq!(fit_load.short, None, "loading-dominant split host fits at exact H + 100");
+    assert_eq!(short_load.short, std::num::NonZeroU64::new(1), "loading-dominant split host rejects 1 byte short");
+    assert_eq!(short_load.limiting, Some(DomainRole::Staging));
+
+    let fit_serve = crate::MemoryBudget::fixed(base_split_dev, Some(expected_serve_host)).fit_demands(serve_dom_demands);
+    let short_serve = crate::MemoryBudget::fixed(base_split_dev, Some(expected_serve_host - 1)).fit_demands(serve_dom_demands);
+    assert_eq!(fit_serve.short, None, "serving-dominant split host fits at exact H + 130");
+    assert_eq!(short_serve.short, std::num::NonZeroU64::new(1), "serving-dominant split host rejects 1 byte short");
+    assert_eq!(short_serve.limiting, Some(DomainRole::Staging));
 }

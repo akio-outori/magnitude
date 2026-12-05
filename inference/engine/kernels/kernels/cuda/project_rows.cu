@@ -14,7 +14,7 @@
 // operands, which the GEMV forms at M = 1 and the stage launch above.
 using SourceElement = ELEMENT_OF(SEISMIC_ELEMENT_A);
 using Raw = projection::Plain<SourceElement, projection::AllRows>;
-using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4, Raw>;
+using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw>;
 using Scaling = projection::scaling<(SEISMIC_DIM_WS != 0)>;
 
 // Group `group`'s source columns, weight rows, partials and output columns.
@@ -39,7 +39,9 @@ using Scaling = projection::scaling<(SEISMIC_DIM_WS != 0)>;
     (reinterpret_cast<float *>(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS)) +                            \
      (projection::u64)(group) * (parts) * SEISMIC_DIM_M * SEISMIC_DIM_N)
 #define PROJECTION_WEIGHTS(group)                                                                         \
-    KERNEL_W0_AT(SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT) + (projection::u64)(group) * SEISMIC_DIM_N * KERNEL_W0_ROW_BYTES), \
+    projection::slice_rows(                                                                               \
+        KERNEL_W0_AT(SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT) + (projection::u64)(group) * SEISMIC_DIM_N * KERNEL_W0_ROW_BYTES), \
+        SEISMIC_DIM_N),                                                                                   \
         projection::NoWeight{}
 #define PROJECTION_EPILOGUE(group)                                                                        \
     Scaling::wrap(projection::Store<ELEMENT_OF(SEISMIC_ELEMENT_Y)>{SEISMIC_RESULT_0_OUT,   \
@@ -78,7 +80,8 @@ __global__ void project_rows_gemm_small(SEISMIC_KERNEL_PARAMS) {
 #ifdef SEISMIC_FORMING_PROJECT_ROWS_GEMM
 template <unsigned INT8, unsigned OPERAND, unsigned SPLIT, unsigned ROTATE, unsigned BLOCKS>
 __launch_bounds__(256, BLOCKS) __global__ void project_rows_gemm(SEISMIC_KERNEL_PARAMS) {
-    PROJECTION_GEMM(projection::LargeGemm<ROTATE>, PROJECTION_OPERANDS);
+    using Shape = projection::LargeGemm<ROTATE, BLOCKS>;
+    PROJECTION_GEMM(Shape, PROJECTION_OPERANDS);
 }
 #endif
 

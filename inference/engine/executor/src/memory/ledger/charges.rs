@@ -137,6 +137,15 @@ impl seismic::memory::Entry for Record {
             state.entry_freed(self.id, bytes, wiring);
         }
     }
+
+    fn remaining_claim_bytes(&self) -> Option<u64> {
+        let mut state = self.ledger.state();
+        let entry = *state.entry(self.id);
+        if matches!(entry.holding, Holding::Committed(CommittedKind::Device | CommittedKind::Measurement)) {
+            return None;
+        }
+        Some(entry.bytes.saturating_sub(entry.allocated))
+    }
 }
 
 impl State {
@@ -293,7 +302,8 @@ impl State {
         // reservations across batches/points, released whole when their holder
         // drops.
         if !matches!(entry.holding, Holding::Pool(_) | Holding::Committed(CommittedKind::Upload | CommittedKind::Measurement)) {
-            self.resize(id, entry.bytes - held);
+            let next = entry.bytes.saturating_sub(held).max(entry.reserved_floor).max(allocated);
+            self.resize(id, next);
         }
     }
 }

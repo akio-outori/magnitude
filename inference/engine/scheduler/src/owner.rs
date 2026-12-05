@@ -1349,8 +1349,6 @@ fn trace_flights_enabled() -> bool {
 
 /// Everything the owner holds except its pipeline.
 struct Service<F: ProgramFamily> {
-    /// Boxed as it is made (`ExecutorDomain::with_family`).
-    domain: Box<ExecutorDomain<F>>,
     scheduler: Scheduler,
     /// Requests outside the pipeline.
     requests: BTreeMap<RequestId, Request>,
@@ -1367,6 +1365,12 @@ struct Service<F: ProgramFamily> {
     reread: Reread,
     wakes: Arc<dyn Wakes>,
     pre_submit: Option<PreSubmitTrace>,
+    /// Boxed as it is made (`ExecutorDomain::with_family`). Declared last so
+    /// `requests` and `prefix_cache` (which may hold `OwnedTensor`-backed
+    /// `FeatureRef`s and `StateCheckpoint`s) drop while the domain's ledger
+    /// owner is still registered on this thread and `StateStore` drops inside
+    /// the domain's teardown change.
+    domain: Box<ExecutorDomain<F>>,
 }
 
 /// One bank tier's resize state: its running resize (if any) and the reading
@@ -1528,6 +1532,13 @@ pub trait MemoryHost {
     /// cache (`ExecutorDomain::prefix_owed`), settling the slabs after
     /// each: whether any was. A host without a prefix cache retains none.
     fn evict_owed_prefixes(&mut self) -> bool;
+    /// Evict the single retained prefix worth least (including spared
+    /// conversation checkpoints) and settle the freed state slabs: used when
+    /// `StateStore` row or recurrent-bank capacity (`ResourceKind::StateRows`
+    /// or `ResourceKind::RecurrentBanks`) is short.
+    fn evict_one_prefix(&mut self) -> bool {
+        false
+    }
     /// The retained prefix worth least: the prefill tokens it saves and its
     /// hits since it was retained, which value the prefixes' cache
     /// (`ExecutorDomain::value_cache`); none without one.
@@ -1541,8 +1552,10 @@ pub trait MemoryHost {
 }
 
 pub struct Owner<F: ProgramFamily = NativeFamily> {
-    service: Service<F>,
+    /// Declared before `service` so `StateBindings` and any in-flight flight
+    /// or member drop before `service.domain` releases its ledger owner.
     pipeline: Pipeline<F>,
+    service: Service<F>,
 }
 
 impl<F: ProgramFamily> Owner<F> {
@@ -2326,7 +2339,12 @@ trait MemoryStep: MemoryHost + Sized {
     fn observe(&mut self, bindings: Option<&mut StateBindings>, boundary: bool) -> Result<Observed, RequestError> {
         let began = std::time::Instant::now();
         let observed = self.observe_memory(bindings, boundary);
-        self.domain().owner_worked(began.elapsed());
+        let elapsed = began.elapsed();
+        if boundary {
+            self.domain().boundary_owner_worked(elapsed);
+        } else {
+            self.domain().owner_worked(elapsed);
+        }
         observed
     }
 
@@ -2729,36 +2747,51 @@ trait MemoryStep: MemoryHost + Sized {
                     Yielded::Released { .. } => None,
                     Yielded::Pending => Some(true),
                     Yielded::Nothing => {
-                        let lacks = capacity.lacks();
-                        let evictable = self.evictable();
-                        let allow = match preempting {
-                            true => Relief::CacheAndRequests(&evictable),
-                            false => Relief::CacheOnly,
-                        };
-                        match self.domain().plan_relief_excluding(capacity.resource, lacks, allow, &exhausted) {
-                            None => Some(false),
-                            Some(plan) => {
-                                let owed = self.domain().execute_relief(plan);
-                                let newly_exhausted = owed.exhausted.iter().fold(false, |any, &id| exhausted.insert(id) || any);
-                                if !owed.preempt.is_empty() {
-                                    self.preempt(&owed.preempt)?;
-                                }
-                                // Retry when physical memory was freed synchronously
-                                // (reclaimed cache or preempted requests) or by
-                                // `follow_yields`. If only logical/deferred cache
-                                // was drained from the ledger without freeing
-                                // physical memory, or a reclaimer reported
-                                // `AtFloor`, loop to plan relief from the
-                                // remaining cache tiers (e.g. `CacheKind::Bank`)
-                                // before giving up.
-                                match self.follow_yields(bindings)? {
-                                    Yielded::Released { .. } => None,
-                                    Yielded::Pending => Some(true),
-                                    Yielded::Nothing => match owed.reclaimed > 0 || !owed.preempt.is_empty() {
-                                        true => None,
-                                        false if owed.yielded > 0 || newly_exhausted => continue,
-                                        false => Some(false),
-                                    },
+                        if matches!(capacity.resource, ResourceKind::StateRows | ResourceKind::RecurrentBanks) {
+                            // `StateStore` row/bank capacity is not tracked by
+                            // the byte ledger (`plan_relief_excluding` returns
+                            // `None`). Evict retained prefixes (including spared
+                            // conversation checkpoints) directly so idle cached
+                            // prefixes never refuse a live request for rows or
+                            // recurrent banks.
+                            if self.evict_one_prefix() {
+                                self.advance_epoch();
+                                None
+                            } else {
+                                Some(false)
+                            }
+                        } else {
+                            let lacks = capacity.lacks();
+                            let evictable = self.evictable();
+                            let allow = match preempting {
+                                true => Relief::CacheAndRequests(&evictable),
+                                false => Relief::CacheOnly,
+                            };
+                            match self.domain().plan_relief_excluding(capacity.resource, lacks, allow, &exhausted) {
+                                None => Some(false),
+                                Some(plan) => {
+                                    let owed = self.domain().execute_relief(plan);
+                                    let newly_exhausted = owed.exhausted.iter().fold(false, |any, &id| exhausted.insert(id) || any);
+                                    if !owed.preempt.is_empty() {
+                                        self.preempt(&owed.preempt)?;
+                                    }
+                                    // Retry when physical memory was freed synchronously
+                                    // (reclaimed cache or preempted requests) or by
+                                    // `follow_yields`. If only logical/deferred cache
+                                    // was drained from the ledger without freeing
+                                    // physical memory, or a reclaimer reported
+                                    // `AtFloor`, loop to plan relief from the
+                                    // remaining cache tiers (e.g. `CacheKind::Bank`)
+                                    // before giving up.
+                                    match self.follow_yields(bindings)? {
+                                        Yielded::Released { .. } => None,
+                                        Yielded::Pending => Some(true),
+                                        Yielded::Nothing => match owed.reclaimed > 0 || !owed.preempt.is_empty() {
+                                            true => None,
+                                            false if owed.yielded > 0 || newly_exhausted => continue,
+                                            false => Some(false),
+                                        },
+                                    }
                                 }
                             }
                         }
@@ -2964,7 +2997,7 @@ impl<F: ProgramFamily> Service<F> {
         // Requests take rows from one phase-wide token budget in selection
         // order. Additional ready requests wait for the next round.
         let budget = match selection.phase() {
-            Phase::Prefill => self.scheduler.limits().prefill_tokens,
+            Phase::Prefill => self.scheduler.limits().prefill_tokens(),
             Phase::Decode if chaining => self.domain.chained_rows(),
             Phase::Decode => self.scheduler.limits().decode_tokens,
         };
@@ -3338,7 +3371,7 @@ impl<F: ProgramFamily> Service<F> {
                 continue;
             }
             if group_.lane() != crate::domain::DomainLane::Head {
-                let chunk_rows = self.scheduler.limits().prefill_tokens.max(1);
+                let chunk_rows = self.scheduler.limits().prefill_tokens().max(1);
                 let decode_owed = round.selection.contended().then(|| self.scheduler.limits().decode_owed());
                 let alone = round.members.len() == 1
                     && !self
@@ -4430,6 +4463,16 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
         evicted
     }
 
+    fn evict_one_prefix(&mut self) -> bool {
+        let held = self.held_entries(None);
+        if self.prefix_cache.evict_one(&held) {
+            self.domain.settle_state();
+            true
+        } else {
+            false
+        }
+    }
+
     fn prefix_value(&self) -> Option<(u64, u64)> {
         self.prefix_cache.least_value()
     }
@@ -4842,6 +4885,7 @@ mod pending_retention_tests {
 #[cfg(test)]
 mod claim_tests {
     use super::*;
+    use crate::PrefillAllowance;
     use crate::publication::Publication;
     use magnitude_executor::fixtures;
     use magnitude_generation::{EndOfGeneration, InputLayout, MethodChoice, Options, Sampling, Shaping, TokenId};
@@ -4862,7 +4906,7 @@ mod claim_tests {
 
     fn limits() -> ServiceLimits {
         ServiceLimits {
-            prefill_tokens: ROWS,
+            prefill: PrefillAllowance::Explicit(ROWS),
             decode_tokens: ROWS,
             decode_share: 0.5,
             locality_seconds: 1.0,
@@ -5141,6 +5185,30 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             service.requests[&ids[1]].record.preemption_debt, 0,
             "ids[1] must not be partially evicted when full over-budget shortfall cannot be covered"
         );
+    }
+
+    #[test]
+    fn relieve_evicts_retained_prefix_on_state_rows_and_recurrent_banks_shortage() {
+        let (domain, bindings) = fixtures::fixture(None);
+        let mut owner = Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap();
+        let Pipeline::Idle(bindings) = &mut owner.pipeline else { panic!("an idle owner") };
+        let service = &mut owner.service;
+
+        // Without any retained prefix, `StateRows` and `RecurrentBanks` return
+        // `pending == false` without retrying.
+        for resource in [
+            magnitude_executor::ResourceKind::StateRows,
+            magnitude_executor::ResourceKind::RecurrentBanks,
+        ] {
+            let cap = magnitude_executor::CapacityError::new(resource, 167_772_160, 159_055_872);
+            let result = service
+                .relieve::<()>(bindings, Err(DomainError::Capacity(cap)), true, |_, _| {
+                    panic!("must not retry {resource:?} when no retained prefix exists")
+                })
+                .unwrap();
+            assert!(!result.pending);
+            assert!(matches!(result.current, Err(DomainError::Capacity(err)) if err.resource == resource));
+        }
     }
 
     /// A drafting load whose drafter was released with nothing resident
@@ -5510,6 +5578,45 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         assert!(matches!(service.select(bindings), Ok(Selected::Empty)), "no reconciliation retry");
     }
 
+    /// Dropping an `Owner` whose `prefix_cache` holds the sole reference to an
+    /// `OwnedTensor`-backed boundary `FeatureRef` (allocated with live ledger
+    /// claims) must drop `prefix_cache` while `service.domain` still owns its
+    /// ledger scope on this thread; otherwise `OwnedTensor::drop` ->
+    /// `ledger::free` -> `Changes::change` panics with `an owner's change begun
+    /// off its owner's thread`.
+    #[test]
+    fn dropping_owner_with_cached_boundary_feature_under_strict_ledger_does_not_panic() {
+        let (domain, bindings) = fixtures::fixture(None);
+        let vocabulary = fixtures::tiny_definition().decoder.vocabulary as usize;
+        let capacity = PrefixCacheCapacity { max_entries: 4, workload_state_bytes: u64::MAX };
+        let mut owner = Owner::with_prefix_cache_capacity(domain, bindings, limits(), capacity, Arc::new(NoWakes)).unwrap();
+        let generation = fresh(vocabulary);
+        let sharing = fresh(vocabulary);
+        let (id, _receiver) = owner
+            .admit(
+                generation,
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Retain { cache_points: Vec::new(), user_branch: None, partition: None },
+                4,
+                0,
+            )
+            .unwrap();
+        let Pipeline::Idle(bindings) = &mut owner.pipeline else { panic!("an idle owner") };
+        let service = &mut owner.service;
+        assert_eq!(residency(service, bindings, id), Some(true));
+        fixtures::strict_claimed_boundary(&mut service.domain, id);
+        let state = service.domain.resume_state(id).expect("resume state with claimed boundary");
+        service
+            .prefix_cache
+            .retain(PrefixPath::of(&sharing), 1, CachePoint::Branch, state, MethodCheckpoint::Plain)
+            .expect("prefix retained");
+        // Close the request so `prefix_cache` holds the sole `Rc<OwnedTensor>`
+        // for the claimed boundary `FeatureRef`.
+        service.domain.close(id).expect("request closed");
+        service.requests.remove(&id);
+        drop(owner);
+    }
+
     /// When a waiter's real prefix producer exits while an unrelated prompt
     /// happens to plan a branch at the same offset `through`, the waiter
     /// releases immediately instead of remaining stuck in `AwaitingPrefix`.
@@ -5784,6 +5891,66 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
     /// the lone request on an unwakeable memory wait and panicked in
     /// `check_no_unwakeable_wait`). Instead it retries and reclaims the expert
     /// bank's cache above floor so the group provisions cleanly.
+    #[inline(never)]
+    fn advance_to_reservation(
+        domain: &mut magnitude_executor::ExecutorDomain<magnitude_executor::fixtures::TestFamily>,
+        mut bindings: StateBindings,
+        request: RequestId,
+        target_rows: usize,
+    ) -> StateBindings {
+        let mut pos = 0usize;
+        while pos < target_rows {
+            let chunk = (target_rows - pos).min(512);
+            let step = Operation::Forward {
+                request,
+                kind: magnitude_executor::WorkKind::Prefill,
+                tokens: vec![TokenId(1); chunk],
+                position: pos,
+                conditioning: None,
+                demand: magnitude_executor::batching::Demand::NONE,
+                select: Vec::new(),
+                committed: chunk,
+                prime: None,
+                front: Vec::new(),
+                chain: None,
+            };
+            let reservation = domain.reserve(&mut bindings, std::slice::from_ref(&step)).unwrap();
+            let magnitude_executor::ReservedResources::Target(reservation) = reservation.into_resources() else {
+                panic!("target reservation");
+            };
+            let flight = domain
+                .submit_target(bindings, &[step], reservation)
+                .unwrap_or_else(|err| panic!("submit failed: {}", err.error()));
+            let (outcomes, next) = domain.finish_target(flight).unwrap();
+            bindings = next;
+            for item in outcomes {
+                domain.reconcile(item, PhysicalDecision::rows(chunk)).unwrap();
+            }
+            pos += chunk;
+        }
+        bindings
+    }
+
+    #[inline(never)]
+    fn make_gen_for(vocabulary: usize, prompt_len: usize, max_tokens: usize) -> Generation {
+        let options = Options {
+            max_tokens,
+            output_capacity: 4,
+            context_limit: 4096,
+            vocabulary,
+            stop_tokens: BTreeSet::new(),
+            suppressed_tokens: BTreeSet::new(),
+            sampling: Sampling::Greedy,
+            shaping: Shaping { temperature: 0.0, ..Default::default() },
+            seed: 0,
+            forced_quantum: 0,
+            method: MethodChoice::Plain,
+            end_of_generation: EndOfGeneration::Stop,
+            reasoning_budget: None,
+        };
+        Generation::new(vec![TokenId(1); prompt_len], InputLayout::new(prompt_len, vec![]).unwrap(), options, None).unwrap()
+    }
+
     #[test]
     fn lone_request_reclaims_expert_bank_when_state_pool_owed_cannot_vacate() {
         let backend = fixtures::bank_backends()
@@ -5803,31 +5970,14 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let bank_before = domain.expert_residency().unwrap().unwrap().slots;
         assert_eq!(bank_before, 4, "expert bank starts with 4 slots above floor");
         let limits = ServiceLimits {
-            prefill_tokens: 512,
+            prefill: PrefillAllowance::Explicit(512),
             decode_tokens: 16,
             decode_share: 0.5,
             locality_seconds: 1.0,
             conversations: std::num::NonZeroUsize::MIN,
         };
         let mut owner = Owner::new(domain, bindings, limits, Arc::new(NoWakes)).unwrap();
-        let make_gen = |prompt_len: usize, max_tokens: usize| {
-            let options = Options {
-                max_tokens,
-                output_capacity: 4,
-                context_limit: 4096,
-                vocabulary,
-                stop_tokens: BTreeSet::new(),
-                suppressed_tokens: BTreeSet::new(),
-                sampling: Sampling::Greedy,
-                shaping: Shaping { temperature: 0.0, ..Default::default() },
-                seed: 0,
-                forced_quantum: 0,
-                method: MethodChoice::Plain,
-                end_of_generation: EndOfGeneration::Stop,
-                reasoning_budget: None,
-            };
-            Generation::new(vec![TokenId(1); prompt_len], InputLayout::new(prompt_len, vec![]).unwrap(), options, None).unwrap()
-        };
+        let make_gen = |prompt_len: usize, max_tokens: usize| make_gen_for(vocabulary, prompt_len, max_tokens);
 
         // Turn 1: open with a 2048-row reservation (backing slabs inside a
         // multi-granule state pool block) and close so those slabs remain as
@@ -5859,37 +6009,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         };
         assert_eq!(residency(&mut service, &mut bindings, turn2), Some(true));
         let initial_reservation = fixtures::reservation_rows(&service.domain, turn2).unwrap();
-        let mut pos = 0usize;
-        while pos < initial_reservation as usize {
-            let chunk = ((initial_reservation as usize) - pos).min(512);
-            let step = Operation::Forward {
-                request: turn2,
-                kind: magnitude_executor::WorkKind::Prefill,
-                tokens: vec![TokenId(1); chunk],
-                position: pos,
-                conditioning: None,
-                demand: magnitude_executor::batching::Demand::NONE,
-                select: Vec::new(),
-                committed: chunk,
-                prime: None,
-                front: Vec::new(),
-                chain: None,
-            };
-            let reservation = service.domain.reserve(&mut bindings, std::slice::from_ref(&step)).unwrap();
-            let magnitude_executor::ReservedResources::Target(reservation) = reservation.into_resources() else {
-                panic!("target reservation");
-            };
-            let flight = service
-                .domain
-                .submit_target(bindings, &[step], reservation)
-                .unwrap_or_else(|err| panic!("submit failed: {}", err.error()));
-            let (outcomes, next) = service.domain.finish_target(flight).unwrap();
-            bindings = next;
-            for item in outcomes {
-                service.domain.reconcile(item, PhysicalDecision::rows(chunk)).unwrap();
-            }
-            pos += chunk;
-        }
+        bindings = advance_to_reservation(&mut service.domain, bindings, turn2, initial_reservation as usize);
         // Exhaust all free room while leaving the expert bank above its floor.
         let _room = fixtures::take_non_bank_room(&service.domain);
 
@@ -5985,31 +6105,14 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             2,
         );
         let limits = ServiceLimits {
-            prefill_tokens: 512,
+            prefill: PrefillAllowance::Explicit(512),
             decode_tokens: 16,
             decode_share: 0.5,
             locality_seconds: 1.0,
             conversations: std::num::NonZeroUsize::MIN,
         };
         let mut owner = Owner::new(domain, bindings, limits, Arc::new(NoWakes)).unwrap();
-        let make_gen = |prompt_len: usize, max_tokens: usize| {
-            let options = Options {
-                max_tokens,
-                output_capacity: 4,
-                context_limit: 4096,
-                vocabulary,
-                stop_tokens: BTreeSet::new(),
-                suppressed_tokens: BTreeSet::new(),
-                sampling: Sampling::Greedy,
-                shaping: Shaping { temperature: 0.0, ..Default::default() },
-                seed: 0,
-                forced_quantum: 0,
-                method: MethodChoice::Plain,
-                end_of_generation: EndOfGeneration::Stop,
-                reasoning_budget: None,
-            };
-            Generation::new(vec![TokenId(1); prompt_len], InputLayout::new(prompt_len, vec![]).unwrap(), options, None).unwrap()
-        };
+        let make_gen = |prompt_len: usize, max_tokens: usize| make_gen_for(vocabulary, prompt_len, max_tokens);
 
         // Turn 1 populates block 0 with slabs that become spare upon close.
         let now = 0u64;
@@ -6037,37 +6140,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         };
         assert_eq!(residency(&mut service, &mut bindings, turn2), Some(true));
         let initial_reservation = fixtures::reservation_rows(&service.domain, turn2).unwrap();
-        let mut pos = 0usize;
-        while pos < initial_reservation as usize {
-            let chunk = ((initial_reservation as usize) - pos).min(512);
-            let step = Operation::Forward {
-                request: turn2,
-                kind: magnitude_executor::WorkKind::Prefill,
-                tokens: vec![TokenId(1); chunk],
-                position: pos,
-                conditioning: None,
-                demand: magnitude_executor::batching::Demand::NONE,
-                select: Vec::new(),
-                committed: chunk,
-                prime: None,
-                front: Vec::new(),
-                chain: None,
-            };
-            let reservation = service.domain.reserve(&mut bindings, std::slice::from_ref(&step)).unwrap();
-            let magnitude_executor::ReservedResources::Target(reservation) = reservation.into_resources() else {
-                panic!("target reservation");
-            };
-            let flight = service
-                .domain
-                .submit_target(bindings, &[step], reservation)
-                .unwrap_or_else(|err| panic!("submit failed: {}", err.error()));
-            let (outcomes, next) = service.domain.finish_target(flight).unwrap();
-            bindings = next;
-            for item in outcomes {
-                service.domain.reconcile(item, PhysicalDecision::rows(chunk)).unwrap();
-            }
-            pos += chunk;
-        }
+        bindings = advance_to_reservation(&mut service.domain, bindings, turn2, initial_reservation as usize);
         let _room = fixtures::take_non_bank_room(&service.domain);
 
         service.memory.reading = ReadingState::Active;

@@ -13,7 +13,8 @@
 //! the unsafe generated entry contract.
 
 pub use seismic_compiler::errors::{
-    CheckedBundleError, ExecutionError, InvocationError, PreparationError, TargetError,
+    CheckedBundleError, ExecutionError, InvocationError, PreparationError, RefusalReading,
+    TargetError,
 };
 pub use seismic_compiler::feedback::{
     EvaluationMethod, FeedbackOptions, FeedbackReport, InvocationRange, InvocationScope,
@@ -24,7 +25,7 @@ pub use seismic_lang::checked::{
     NativeLaunch, NativeNatExpr, NativeParameter, NativeScratch, NativeSpecialization,
     NativeSpecializationError, DeviceBound, OnDevice, RecordPort,
 };
-pub use seismic_lang::precision::{Limit, PrecisionPolicy, SpecialPolicy, Tolerance};
+pub use seismic_lang::precision::{Finite, Limit, PrecisionPolicy, SpecialPolicy, Tolerance};
 pub use seismic_native_cpu::repack::ScaledCodeRows;
 /// Numerical comparison helpers used by validation frontends, and the one
 /// selector of the backends a test runs on.
@@ -295,7 +296,8 @@ pub use seismic_runtime::native::tune::{
     PointRecord, PointSpec, ProcessMemory, Reselection, SearchPlan, Spent, Stage,
     Standing, StepPower, Strategy, SubjectComparison, SubjectMeasurement, SurveyPlan, SurveyProgress, TuneError,
     TuningDisposition, TuningInitializer, TuningMethod, TuningResult, TuningTime, UnitPlan,
-    Violation, Work, Workers, WorkloadRotation, WrittenRows, COMPARISON_VERSION, GOVERNING_STEP,
+    Violation, Work, Workers, WorkloadRotation, WrittenRows, BF16_ROUNDING_RMS,
+    COMPARISON_VERSION, GOVERNING_STEP, MARGIN_BITS,
 };
 pub use seismic_runtime::native::{
     Footprint, GraphReplays, NativeAdmission, NativeArtifactIdentity, NativeQueue, Observed, Quote,
@@ -335,7 +337,7 @@ pub enum NativeTensorResultsCheck {
 /// The CPU native ABI that generated bindings wrap. Kernel authors use the
 /// generated `Context` of their entry instead.
 pub mod native_cpu {
-    pub use seismic_runtime::native::{
+    pub use seismic_native_cpu::abi::{
         CpuInvocation, CpuKernelFn, CpuLaunchVariants, CpuNativeKernels, CpuVariant,
     };
 }
@@ -416,7 +418,7 @@ pub fn device_block_packing(backend: BackendName) -> Option<DeviceBlockPacking> 
 }
 mod slab;
 pub use seismic_discovery::{
-    device_node, discover_processors, host_sample, pin, place_process,
+    device_node, discover_processors, host_sample, pin, place_process, reset_host_sample_history,
     volume_available, volume_identity, ColdPages, Core, Counted, DiscoveryError, FormFactor,
     HardwareIdentity, Harm, HostNode, HostSample, Inventory, Lag, MemoryNode, ObservationError,
     OwnReclaimed, PciLocation, PressureEvents, PressureLevel, PressureWaker, ProcessPlacement,
@@ -437,12 +439,12 @@ pub use seismic_runtime::native::{
     GraphPending, GraphPoint, GraphTiming, KernelPoint, NativeSpans, Point, PointPending,
 };
 pub use seismic_topology::{
-    AccessPath, AccessPathId, AllocationLimit, Availability, CacheSize, Contract, DeviceMemory,
-    DeviceTopology, Diagnostic, DiagnosticSource, Executor, ExecutorId, ExecutorKind,
-    ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity, Kind, KindId, KindMemory,
-    Limits, NativeKind, PhysicalDevice, PhysicalDeviceId, PhysicalIdentity, Reach, Reported,
-    ReportedBy, Revision, Store, StoreId, StoreIdentity, StoreKind, TransferPath, TransferPathId,
-    VolumeId,
+    mirrors_upload_to_device, AccessPath, AccessPathId, AllocationLimit, Availability, CacheSize,
+    Contract, DeviceMemory, DeviceTopology, Diagnostic, DiagnosticSource, Executor, ExecutorId,
+    ExecutorKind, ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity, Kind, KindId,
+    KindMemory, Limits, NativeKind, PhysicalDevice, PhysicalDeviceId, PhysicalIdentity, Reach,
+    Reported, ReportedBy, Revision, Store, StoreId, StoreIdentity, StoreKind, TransferPath,
+    TransferPathId, VolumeId,
 };
 mod measurer;
 pub use measurer::{KernelIdentity, Measurer, PointKey, PointSubject};
@@ -753,6 +755,11 @@ impl Device {
     pub fn graph_replays(&self) -> GraphReplays {
         self.inner.graph_replays()
     }
+    /// Cumulative host wall time (seconds) spent recording/instantiating
+    /// graphs on this device.
+    pub fn graph_record_seconds(&self) -> f64 {
+        self.inner.graph_record_seconds()
+    }
     /// What the graphs the device keeps may be made of: what its graph
     /// families' and plans' live slots hold
     /// ([`NativeGraphFamily::graphs`]).
@@ -803,6 +810,11 @@ impl Device {
     pub fn forms_tensor_operations(&self) -> bool {
         self.inner.forms_tensor_operations()
     }
+    /// Whether large compute-heavy prefill runs should bypass CUDA graph
+    /// replay and execute as direct stream launches (`sm_121` / GB10).
+    pub fn prefers_direct_prefill(&self) -> bool {
+        self.inner.prefers_direct_prefill()
+    }
     /// Whether this opened device exposes a distinct side queue for async
     /// transfers / fill DMA beside compute.
     pub fn has_side_queue(&self) -> bool {
@@ -811,6 +823,16 @@ impl Device {
     /// Whether this opened device runs fill/transfer DMA beside compute.
     pub fn fills_beside_compute(&self) -> bool {
         self.inner.fills_beside_compute()
+    }
+    /// Whether this opened device runs under Windows WDDM
+    /// ([`Executor::is_wddm`]).
+    pub fn is_wddm(&self) -> bool {
+        self.inner.is_wddm()
+    }
+    /// Whether this device mirrors graph upload regions from pinned host
+    /// memory (`Contract::Upload`) into device-local VRAM (`Contract::DeviceOnly`).
+    pub fn mirrors_upload_to_device(&self) -> bool {
+        self.inner.mirrors_upload_to_device()
     }
     /// Live headroom for additional host-tier pool blocks on a discrete
     /// device's non-device-local (GTT) heap (Vulkan), keeping
@@ -1033,6 +1055,11 @@ impl Element {
     /// Unique storage name.
     pub fn name(&self) -> &'static str {
         seismic_lang::registry::representation_info(self.0).name
+    }
+    /// Closed-form relative RMS rounding noise of this element's stored
+    /// values (`RepresentationInfo::relative_rounding_noise`).
+    pub fn relative_rounding_noise(&self) -> Option<f64> {
+        seismic_lang::registry::representation_info(self.0).relative_rounding_noise()
     }
     /// Canonicalizes every NaN in `bytes` (whole elements of a dense floating
     /// representation) to the registry's one NaN, leaving other representations
@@ -1511,6 +1538,12 @@ impl Timeline<timeline::Reached> {
         self.host.current()
     }
 
+    /// Whether a reading `current` obtained from [`Self::current`] has reached
+    /// `value`, respecting the backend's timeline width.
+    pub fn covers(&self, current: u64, value: u64) -> bool {
+        self.host.covers(current, value)
+    }
+
     /// Wait at most `timeout` for the device to raise the timeline to
     /// `value`, after which the host sees every device write before the
     /// signal; whether it did, or the device's loss where it cannot say.
@@ -1546,6 +1579,12 @@ impl Timeline<timeline::Parks> {
     /// where it cannot say.
     pub fn current(&self) -> Result<u64, ExecutionError> {
         self.host.current()
+    }
+
+    /// Whether a reading `current` obtained from [`Self::current`] has reached
+    /// `value`, respecting the backend's timeline width.
+    pub fn covers(&self, current: u64, value: u64) -> bool {
+        self.host.covers(current, value)
     }
 
     /// Raise what the device raises to `value`, as the device would: a host
@@ -1684,11 +1723,32 @@ impl Transfer {
         })
     }
 
+    /// A dedicated high-priority transfer queue on `device` (highest CUDA
+    /// stream priority on CUDA, independent queue on other backends).
+    pub fn new_high_priority(device: &Device) -> Result<Self, TransferError> {
+        seismic_runtime::native::transfer::TransferInner::new_high_priority(device.inner()).map(|inner| Self {
+            inner: Arc::new(inner),
+        })
+    }
+
     /// Raise `gate` to `value` once all previously queued copies on this
     /// transfer queue have landed (on CUDA via `cuStreamWriteValue32` directly
     /// on the copy stream with zero host wait on DMA).
     pub fn signal_gate(&self, gate: &Timeline<timeline::Gate>, value: u64) -> Result<(), TransferError> {
         self.inner.signal_gate(&gate.host, value)
+    }
+
+    /// [`Self::signal_gate`], also ordering the gate signal after every
+    /// cross-stream [`TransferSync`] fence in `wait_fences`.
+    pub fn signal_gate_after(
+        &self,
+        gate: &Timeline<timeline::Gate>,
+        value: u64,
+        wait_fences: &[&TransferSync],
+    ) -> Result<(), TransferError> {
+        let inner_fences: Vec<&seismic_runtime::native::transfer::TransferSync> =
+            wait_fences.iter().map(|f| &f.inner).collect();
+        self.inner.signal_gate_after(&gate.host, value, &inner_fences)
     }
 
     /// Queue `items` as one batch: the value it completes at. The caller
@@ -2024,6 +2084,14 @@ impl Tensor {
         .map(|inner| Tensor {
             inner: Arc::new(inner),
         })
+    }
+
+    /// Order this fresh tensor's allocation across native device queues by
+    /// the caller's explicit protocol (`Allocation::order_by_protocol`)
+    /// rather than automatic per-allocation cross-queue fences. Must be
+    /// called before any device or host access uses the allocation.
+    pub fn order_by_protocol(&self) {
+        self.inner.order_by_protocol();
     }
 
     /// A zero-filled tensor in upload storage (`Contract::Upload`): what
@@ -2539,6 +2607,9 @@ pub unsafe trait Entry: 'static {
     /// Typed symbolic results returned while constructing a workflow.
     type WorkflowResults;
     const NAME: &'static str;
+    /// Element parameters binding contraction/matrix weights (`rank >= 2`,
+    /// read-only), resolved at check time from typed roles on the contract.
+    const MATRIX_WEIGHTS: &'static [&'static str];
     /// Fixed device bytes one prepared direct native entry holds: its
     /// scalar-result slots, none without scalar results.
     const NATIVE_SCALAR_RESULT_BYTES: u64;
@@ -2903,9 +2974,8 @@ impl<'a, E: Entry> NativeSearch<'a, E> {
     }
 
     /// Weigh the unit's points by `weights`, in the order its source gave
-    /// them, before anything of its search is measured against the weights
-    /// it opened with ([`UnitSearch::reweigh`]). False once it has.
-    pub fn reweigh(&mut self, weights: &[f64]) -> bool {
+    /// them ([`UnitSearch::reweigh`]).
+    pub fn reweigh(&mut self, weights: &[f64]) -> Result<bool, TuneError> {
         self.inner.reweigh(weights)
     }
 
@@ -3199,7 +3269,9 @@ impl fmt::Display for KernelDomainViolation {
 
 impl std::error::Error for NativeGraphMetadataError {}
 
-pub use seismic_runtime::native::graph::{GraphFamilyCensus, HostHeap, NativeGraphStorageBytes};
+pub use seismic_runtime::native::graph::{
+    GraphFamilyCensus, HostHeap, NativeGraphStorageBytes, UploadRegionFootprint,
+};
 
 #[derive(Clone)]
 pub struct NativeGraphLayout {
@@ -3418,6 +3490,15 @@ impl<E: Entry> BoundEntry<E> {
             .iter()
             .find(|(bound, _)| *bound == name)
             .map(|(_, element)| *element)
+    }
+
+    /// The bound elements of this entry's contraction/matrix weight parameters,
+    /// resolved from typed contract roles rather than parameter naming.
+    pub fn matrix_weights(&self) -> impl Iterator<Item = Element> + '_ {
+        self.elements
+            .iter()
+            .filter(|(name, _)| E::MATRIX_WEIGHTS.contains(name))
+            .map(|&(_, element)| element)
     }
 
     /// The default specialization at `statics` as `device` offers this entry.
@@ -4731,6 +4812,16 @@ impl NativeGraphFamily {
     pub fn upload_bytes(&self) -> u64 {
         self.inner.upload_bytes()
     }
+    /// Whether this family's device mirrors upload regions from pinned host
+    /// storage into device-local VRAM.
+    pub fn mirrors_upload(&self) -> bool {
+        self.inner.mirrors_upload()
+    }
+    /// Per-contract runtime footprint of allocating `regions` for one slot of
+    /// this family (`UploadRegionFootprint::of`).
+    pub fn upload_footprint(&self, regions: &[u64]) -> Option<UploadRegionFootprint> {
+        self.inner.upload_footprint(regions)
+    }
     /// A slot of outputs, allocated through `charges`.
     pub fn new_output_slot(&self, charges: &Charges) -> Result<NativeGraphFamilyOutputSlot, TensorError> {
         self.inner
@@ -5348,6 +5439,35 @@ impl<E: Entry> NativeKernel<E> {
         let decoded =
             seismic_runtime::api::kernel::call_native_into(&self.inner, charges.inner(), encoded, encoded_outputs)?;
         Ok(E::decode(decoded))
+    }
+
+    /// Enqueue multiple zero-scratch, tensor-output invocations of this native
+    /// kernel onto `transfer`'s CUDA stream inside one signaled `DirectBatch`,
+    /// waiting on any pending slab-adoption copies (`AdoptFence`) for all
+    /// inputs and supplied outputs, ordering after `wait_fences`, validating
+    /// same-device ownership, fence-tracking every input and output allocation
+    /// on the transfer queue, preserving pre-issue vs possibly-issued
+    /// [`TransferError`] disposition, and returning `(value, TransferSync)`
+    /// for downstream consumers (or `None` when `items` is empty).
+    pub fn enqueue_many_into_transfer<'a>(
+        &self,
+        transfer: &Transfer,
+        wait_fences: &[&TransferSync],
+        items: impl IntoIterator<Item = (E::Args<'a>, E::OutputArgs<'a>)>,
+    ) -> Result<Option<(u64, TransferSync)>, TransferError> {
+        let encoded: Vec<_> = items
+            .into_iter()
+            .map(|(args, outputs)| (E::encode(args), E::encode_outputs(outputs)))
+            .collect();
+        let inner_fences: Vec<&seismic_runtime::native::transfer::TransferSync> =
+            wait_fences.iter().map(|fence| &fence.inner).collect();
+        let out = seismic_runtime::api::kernel::enqueue_native_many_into_transfer(
+            &self.inner,
+            &transfer.inner,
+            &inner_fences,
+            encoded,
+        )?;
+        Ok(out.map(|(value, inner)| (value, TransferSync { inner })))
     }
 }
 

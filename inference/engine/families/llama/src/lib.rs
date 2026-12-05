@@ -21,7 +21,8 @@ use magnitude_artifacts::{
 };
 use magnitude_family_common::{rotary, HeaderError, Metadata, Tensors};
 use magnitude_family_contracts::{
-    checked_product, ActivationDType, ActivationFunction, Attention, AttentionGate, Block, Decoder,
+    checked_product, ActivationDType, ActivationFunction, Attention, AttentionGate, AttentionSinks,
+    Block, Decoder,
     DefinitionError, DenseFfn, EmbeddingScale, EntryForm, ExitForm, ExitNorm, FamilyId,
     FeedForwardUp, HeadNorm, HistoryRows, HistorySource, InputNorm, InputSemantics,
     MediaRowAttention, ProjectedRows, RowProducer, RowRounding, TokenDomain, ModelDefinition, Operator, OutputForm, OutputProjection,
@@ -214,6 +215,7 @@ impl From<HeaderError> for Error {
             HeaderError::RopeScaling(kind) => Self::Unadmitted(vec![Feature::RopeScaling(kind)]),
             error @ (HeaderError::NotMatrix { .. }
             | HeaderError::CompanionScale { .. }
+            | HeaderError::OperandRecipe { .. }
             | HeaderError::Rotary { .. }
             | HeaderError::Yarn) => Self::Geometry(error.to_string()),
             error @ HeaderError::Payload { .. } => Self::Payload(error.to_string()),
@@ -282,7 +284,7 @@ pub fn inspect_components(
     // GGUF stores the query and key rows of each head in adjacent pairs.
     let half_split = rotary::half_split_rows(width, width);
 
-    let mut tensors = Tensors::new(directory);
+    let mut tensors = Tensors::new(&m)?;
     let vocabulary = m.vocab_size(tensors.rows("token_embd.weight")?)?;
     if !tensors.contains("output.weight") {
         return Err(Error::Unadmitted(vec![Feature::TiedOutput]));
@@ -314,6 +316,8 @@ pub fn inspect_components(
                         value: ValueSource::Projected(
                             weight("attn_v.weight", &[key_rows, hidden])?,
                         ),
+                        key_conv: None,
+                        value_conv: None,
                         key_norm: HeadNorm::None,
                         value_norm: ValueNorm::None,
                         domain: TokenDomain::Token,
@@ -321,9 +325,11 @@ pub fn inspect_components(
                     }),
                 ))],
                 rotary: rotary.clone(),
+                relative_bias: None,
+                log_scale: None,
                 scale: 1.0 / (width as f64).sqrt(),
                 media_rows: MediaRowAttention::Causal,
-                sinks: None,
+                sinks: AttentionSinks::None,
                 output: OutputProjection::Full(weight(
                     "attn_output.weight",
                     &[hidden, query_rows],
@@ -344,14 +350,17 @@ pub fn inspect_components(
                     Sublayer {
                         input: InputNorm::Rms(rms(attention_norm)),
                         op: Operator::Attention(Box::new(attention)),
+                        post_conv: None,
                         output: OutputForm::Residual,
                     },
                     Sublayer {
                         input: InputNorm::Rms(rms(weight("ffn_norm.weight", &[hidden])?)),
                         op: Operator::DenseFfn(Box::new(feed_forward)),
+                        post_conv: None,
                         output: OutputForm::Residual,
                     },
                 ],
+                transition: None,
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
@@ -381,6 +390,7 @@ pub fn inspect_components(
                 norm: ExitNorm::Rms(rms(output_norm)),
                 output,
                 softcap: None,
+                unpadded_vocabulary: None,
             },
         },
         head: None,

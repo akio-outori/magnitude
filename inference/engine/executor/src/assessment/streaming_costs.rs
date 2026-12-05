@@ -812,7 +812,7 @@ impl TierCopyCosts {
                 A: Element::bf16(),
                 DW: Element::bf16(),
             }),
-            &[("H", h), ("F", f), ("DS", 0), ("DB", 0)],
+            &[("H", h), ("SN", 1), ("IN", 0), ("F", f), ("DS", 0), ("DB", 0)],
         )
     }
 
@@ -928,6 +928,36 @@ impl TierCopyCosts {
             .canonical_byte_len(&[k, f, h])
             .map_err(|cause| failed("routed zero-copy probe bytes")(&cause))?;
         Ok(2 * one)
+    }
+
+    /// Measured bulk contiguous host-mapped SM-pull seconds-per-byte
+    /// (`routed_copy` `whole_seconds` over `TIER_COPY_PROBE`), or `None` if
+    /// not positive/finite.
+    pub fn sm_pull_bulk_byte_seconds(&self) -> Option<f64> {
+        let probe_bytes = (TIER_COPY_PROBE.0 * TIER_COPY_PROBE.1) as f64;
+        if self.whole_seconds.is_finite() && self.whole_seconds > 0.0 && probe_bytes > 0.0 {
+            Some(self.whole_seconds / probe_bytes)
+        } else {
+            None
+        }
+    }
+
+    /// Measured SM-staging seconds-per-byte over the host-device link: prefers
+    /// the measured routed zero-copy probe (`routed_zerocopy_byte_seconds`),
+    /// falling back to the measured GPU-SM bulk copy probe (`whole_seconds` over
+    /// `TIER_COPY_PROBE`), or `None` if neither is positive/finite.
+    pub fn sm_stage_byte_seconds(&self) -> Option<f64> {
+        if let Some(measured) = self.routed_zerocopy_byte_seconds {
+            if measured.is_finite() && measured > 0.0 {
+                return Some(measured);
+            }
+        }
+        let probe_bytes = (TIER_COPY_PROBE.0 * TIER_COPY_PROBE.1) as f64;
+        if self.whole_seconds.is_finite() && self.whole_seconds > 0.0 && probe_bytes > 0.0 {
+            Some(self.whole_seconds / probe_bytes)
+        } else {
+            None
+        }
     }
 
     /// Effective zero-copy seconds-per-byte for routed quantized experts over
@@ -1515,6 +1545,7 @@ fn stall_gemv_point(charges: &seismic::Charges, kernel: &NativeKernel<dense_outp
     let (h, f) = STALL_GEMV_PROBE;
     let tensors = [
         Tensor::zeros(charges, Element::f32(), &[1, h]).map_err(|cause| error(&cause))?,
+        Tensor::zeros(charges, Element::f32(), &[1, 0]).map_err(|cause| error(&cause))?,
         Tensor::zeros(charges, Element::bf16(), &[1, f]).map_err(|cause| error(&cause))?,
         Tensor::zeros(charges, Element::bf16(), &[h, f]).map_err(|cause| error(&cause))?,
         Tensor::from_host(charges, Element::i32(), &[1], &0i32.to_le_bytes()).map_err(|cause| error(&cause))?,
@@ -1526,14 +1557,15 @@ fn stall_gemv_point(charges: &seismic::Charges, kernel: &NativeKernel<dense_outp
     for tensor in &tensors {
         ports.push(graph.port(tensor.element(), &tensor.extents()).map_err(|cause| error(&cause))?);
     }
-    let [residual_port, product_port, weight_port, rows_port, scale_port, bound_port] = &mut ports[..] else {
-        unreachable!("six ports");
+    let [residual_port, inject_port, product_port, weight_port, rows_port, scale_port, bound_port] = &mut ports[..] else {
+        unreachable!("seven ports");
     };
     graph
         .enqueue(
             kernel,
             dense_output::WorkflowArgs {
                 residual: residual_port.tensor().into(),
+                inject: inject_port.tensor().into(),
                 product: product_port.tensor().into(),
                 down_weight: weight_port.tensor().into(),
                 out_rows: rows_port.tensor().into(),
@@ -1907,7 +1939,7 @@ impl StorageCosts {
         Ok(PointKey {
             subject: seismic::PointSubject::volume(topology, volume),
             kernels: Vec::new(),
-            configuration: named(&[("storage", 2)]),
+            configuration: named(&[("storage", 3)]),
             point: named(&[(point, 1)]),
         })
     }
@@ -1925,7 +1957,10 @@ impl StorageCosts {
             Some(Record::Unobtainable { reason }) => Err(StorageError::Unobtainable { point, reason }),
             None => Err(StorageError::Unrecorded { point }),
         });
-        let byte_seconds = full? / (seismic_io::disk::FULL_DEPTH * seismic_io::disk::FULL_READ) as f64;
+        let full_bytes = seismic_io::disk::FULL_DEPTH * seismic_io::disk::FULL_READ;
+        let full_s = full?;
+        tracing::info!("storage[full] probe: bytes={full_bytes} median_s={full_s:.9}");
+        let byte_seconds = full_s / full_bytes as f64;
         let latency = (lone? - seismic_io::disk::LONE_READ as f64 * byte_seconds).max(0.);
         ReadLine::new(latency, byte_seconds).map_err(StorageError::Line)
     }
@@ -2117,7 +2152,7 @@ impl CpuForm {
         // A clamped site's limit as its word; an unclamped site's key is
         // the one it had before sites clamped.
         if self.limit.is_some() {
-            configuration.insert("limit".to_owned(), magnitude_family_contracts::GluLimit::word(self.limit));
+            configuration.insert("limit".to_owned(), crate::operators::glu_limit_word(self.limit));
         }
         for (name, tensor) in self.record.iter() {
             configuration.insert(format!("{name:?}_{}_n", tensor.resident.name()), tensor.matrix[0]);

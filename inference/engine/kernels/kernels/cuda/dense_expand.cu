@@ -12,9 +12,9 @@
 #include "lib/projection/operator.cuh"
 
 
-using Raw = projection::Rms<ELEMENT_OF(SEISMIC_NORM), projection::SelectedRows>;
+using Raw = projection::Input<ELEMENT_OF(SEISMIC_NORM), projection::SelectedRows, SEISMIC_DIM_NM, SEISMIC_DIM_PT>;
 using Pro = projection::Operands<
-    projection::OperandRecipe<packets::W0_OPERANDS_NVFP4, packets::W1_OPERANDS_NVFP4>::NVFP4, Raw>;
+    projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE>::RECIPE, Raw>;
 using Scaling = projection::scaling<(SEISMIC_DIM_GS != 0 || SEISMIC_DIM_US != 0)>;
 
 #define PROJECTION_G 1
@@ -77,6 +77,7 @@ __global__ void dense_expand_gemm_small(SEISMIC_KERNEL_PARAMS) {
 #ifdef SEISMIC_FORMING_DENSE_EXPAND_GEMM
 template <unsigned INT8, unsigned OPERAND, unsigned ROTATE, unsigned BLOCKS>
 __launch_bounds__(256, BLOCKS) __global__ void dense_expand_gemm(SEISMIC_KERNEL_PARAMS) {
-    PROJECTION_GEMM(projection::LargeGemm<ROTATE>, PROJECTION_OPERANDS);
+    using Shape = projection::LargeGemm<ROTATE, BLOCKS>;
+    PROJECTION_GEMM(Shape, PROJECTION_OPERANDS);
 }
 #endif

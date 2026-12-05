@@ -15,8 +15,8 @@ SEISMIC_PROGRAMMATIC_DEPENDENCY
 
 using Raw = projection::Input<ELEMENT_OF(SEISMIC_INPUT_NORM), projection::AllRows, SEISMIC_DIM_NM, SEISMIC_DIM_PT>;
 using Pro = projection::Operands<
-    projection::OperandRecipe<packets::W0_OPERANDS_NVFP4, packets::W1_OPERANDS_NVFP4, packets::W2_OPERANDS_NVFP4,
-                              packets::W3_OPERANDS_NVFP4, packets::W4_OPERANDS_NVFP4, packets::W5_OPERANDS_NVFP4>::NVFP4,
+    projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE, packets::W2_OPERAND_RECIPE,
+                              packets::W3_OPERAND_RECIPE, packets::W4_OPERAND_RECIPE, packets::W5_OPERAND_RECIPE>::RECIPE,
     Raw>;
 // A segment's result, after its weight's second-level scale where any
 // segment has a scale port (an absent port's factor is 1), published in Y
@@ -85,16 +85,16 @@ __global__ void attention_project_stage(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #ifdef SEISMIC_FORMING_ATTENTION_PROJECT_GEMV
-template <unsigned INT8, unsigned STAGING, unsigned KSPLIT>
-__global__ void attention_project_gemv(SEISMIC_KERNEL_PARAMS) {
-    PROJECTION_SEGMENTED_GEMV(1, KSPLIT, STAGING);
+template <unsigned INT8, unsigned STAGING, unsigned KSPLIT, unsigned RESIDENCY>
+__launch_bounds__(256, PROJECTION_SEGMENTED_GEMV_BLOCKS(KSPLIT, RESIDENCY)) __global__ void attention_project_gemv(SEISMIC_KERNEL_PARAMS) {
+    PROJECTION_SEGMENTED_GEMV(1, KSPLIT, STAGING, PROJECTION_SEGMENTED_GEMV_GRID(KSPLIT, RESIDENCY), RESIDENCY);
 }
 #endif
 
 #ifdef SEISMIC_FORMING_ATTENTION_PROJECT_GEMV16
 template <unsigned INT8, unsigned STAGING, unsigned KSPLIT>
 __global__ void attention_project_gemv16(SEISMIC_KERNEL_PARAMS) {
-    PROJECTION_SEGMENTED_GEMV(2, KSPLIT, STAGING);
+    PROJECTION_SEGMENTED_GEMV(2, KSPLIT, STAGING, 0, 1);
 }
 #endif
 
@@ -108,6 +108,7 @@ __global__ void attention_project_gemm_small(SEISMIC_KERNEL_PARAMS) {
 #ifdef SEISMIC_FORMING_ATTENTION_PROJECT_GEMM
 template <unsigned INT8, unsigned OPERAND, unsigned GEMM_SPLIT, unsigned ROTATE, unsigned BLOCKS>
 __launch_bounds__(256, BLOCKS) __global__ void attention_project_gemm(SEISMIC_KERNEL_PARAMS) {
-    PROJECTION_SEGMENTED_GEMM(projection::LargeGemm<ROTATE>, PROJECTION_OPERANDS);
+    using Shape = projection::LargeGemm<ROTATE, BLOCKS>;
+    PROJECTION_SEGMENTED_GEMM(Shape, PROJECTION_OPERANDS);
 }
 #endif

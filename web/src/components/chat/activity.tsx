@@ -32,14 +32,16 @@ const phases = {
   prefill: "Processing prompt",
   thinking: "Thinking",
 }
-const OPTIMIZING_BUDGET_MS = 60_000
+const DEFAULT_OPTIMIZING_BUDGET_MS = 60_000
+const budgetLabel = (ms: number) =>
+  ms >= 60_000 ? `up to ${Math.max(1, Math.round(ms / 60_000))} min` : `up to ${Math.max(1, Math.round(ms / 1000))}s`
 const substatuses = {
   starting: "Connecting to inference",
   model_queued: "Awaiting model availability",
   preparing_model: "Planning device execution",
-  compiling: "Building kernels for this device (one-time)",
+  compiling: "Building kernels for this device (one-time, usually under 1 min)",
   queued: "Awaiting execution",
-  optimizing: "Testing kernel variants (one-time, up to 1 min)",
+  optimizing: "Optimizing kernels for this device",
   initializing: "Preparing execution graph",
   loading: "Importing weights",
   finalizing: "Preparing model for inference",
@@ -138,10 +140,16 @@ export function ChatActivityStatus({
     if (Option.isSome(speed)) measures.push(rate(speed.value) + " tok/s")
   }
   const phase = phases[activity]
-  const substatus = substatuses[activity]
   const phaseElapsed = Math.max(0, now - (activityStartedAt ?? DateTime.toEpochMillis(response.started)))
-  const timer = activity === "optimizing"
-    ? `${elapsed(Math.min(phaseElapsed, OPTIMIZING_BUDGET_MS))} / ${elapsed(OPTIMIZING_BUDGET_MS)}`
+  const optimizingBudgetMs = load?.kind === "tuning" && load.budget_ms > 0 ? load.budget_ms : DEFAULT_OPTIMIZING_BUDGET_MS
+  const optimizingOverBudget = activity === "optimizing" && phaseElapsed >= optimizingBudgetMs
+  const substatus = activity === "optimizing"
+    ? optimizingOverBudget
+      ? "Finishing optimization (one-time)"
+      : `${substatuses.optimizing} (one-time, ${budgetLabel(optimizingBudgetMs)})`
+    : substatuses[activity]
+  const timer = activity === "optimizing" && !optimizingOverBudget
+    ? `${elapsed(phaseElapsed)} / ${elapsed(optimizingBudgetMs)}`
     : elapsed(phaseElapsed)
   return <div className="chat-request-status mb-2">
     <div role="status" aria-label={phase} className="chat-status-line">

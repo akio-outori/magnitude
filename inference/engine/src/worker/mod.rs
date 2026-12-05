@@ -310,9 +310,10 @@ fn serve(
 struct ExecutionReady {
     /// The model policy the load serves: the manifest's.
     model: ResolvedModelPolicy,
-    /// The service limits the load serves: the manifest's, capped to the
-    /// launch rows its domain was planned for.
-    service: ServiceLimits,
+    /// The service limits the load serves, with `prefill` reflecting any
+    /// VRAM-gated promotion in the prepared domain while preserving explicit
+    /// prefill budgets.
+    service: magnitude_scheduler::ServiceLimits,
     resources: ResourcePlanSummary,
     device: seismic::ExecutorSelector,
     backend: seismic::BackendName,
@@ -386,11 +387,19 @@ fn load(
             LoadAttempt::Loaded(built) => *built,
             LoadAttempt::Unprepared => return Err(Stopped::Unprepared),
         };
-        let model = manifest
-            .model
-            .capped_to_execution_method(built.domain.execution_method());
+        let prepared_method = built.domain.execution_method();
+        let model = manifest.model.capped_to_execution_method(prepared_method);
+        let defer_prefill_priming = built
+            .domain
+            .parks_drafter_for_prefill()
+            .then_some(built.domain.execution_limits().max_launch_rows);
         let method = model
-            .factory(&manifest.package.identity.to_string(), built.domain.fronts())
+            .factory_for_domain(
+                &manifest.package.identity.to_string(),
+                built.domain.fronts(),
+                prepared_method.draft_rows(),
+                defer_prefill_priming,
+            )
             .map_err(internal)?;
         if built.domain.execution_path() != manifest.path {
             return Err(
@@ -398,9 +407,7 @@ fn load(
             );
         }
         let backend = built.domain.execution_backend();
-        let service = manifest
-            .service
-            .capped_to_launch_rows(built.domain.execution_launch_rows());
+        let service = resolved_service_limits(&manifest.service, &built.domain.execution_limits());
         let resources = ResourcePlanSummary::from_plan(&built.plan).map_err(internal)?;
         let owner = Owner::with_resource_plan(
             built.domain,
@@ -448,7 +455,7 @@ fn load(
                 .map_err(|error| LoadError::Unsupported(error.into()))?,
             ),
         };
-        let projection = usize::try_from(definition.decoder.vocabulary)
+        let projection = usize::try_from(definition.decoder.active_vocabulary())
             .map_err(|_| internal("model vocabulary exceeds the host domain"))?;
         let binding =
             GenerationBinding::new(tokenizer, projection, CONSTRAINT_CACHE)
@@ -497,4 +504,71 @@ fn load(
         },
         ready,
     ))))
+}
+
+fn resolved_service_limits(
+    manifest: &magnitude_scheduler::ServiceLimits,
+    prepared: &magnitude_executor::ResourceLimits,
+) -> magnitude_scheduler::ServiceLimits {
+    let mut service = manifest.clone();
+    if prepared.max_prefill_rows != service.prefill_tokens() {
+        service.prefill = magnitude_scheduler::PrefillAllowance::Explicit(prepared.max_prefill_rows);
+    }
+    service
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+
+    use magnitude_executor::ResourceLimits;
+    use magnitude_scheduler::{PrefillAllowance, ServiceLimits};
+
+    use super::resolved_service_limits;
+
+    fn prepared_limits(max_launch_rows: usize, max_prefill_rows: usize) -> ResourceLimits {
+        ResourceLimits {
+            max_launch_rows,
+            max_prefill_rows,
+            max_launch_slots: 1,
+            max_selected_rows: 32,
+            max_drafting_slots: 1,
+            exported_logits_rows: 0,
+            max_images_per_request: 0,
+            max_image_cells: 0,
+            lookahead: false,
+            chain_capacity: NonZeroUsize::MIN,
+            conversations: NonZeroUsize::MIN,
+        }
+    }
+
+    #[test]
+    fn resolved_service_limits_preserves_explicit_prefill_below_decode_and_explicit_512() {
+        let low_prefill = ServiceLimits {
+            prefill: PrefillAllowance::Explicit(8),
+            decode_tokens: 32,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: NonZeroUsize::MIN,
+        };
+        let resolved_low = resolved_service_limits(&low_prefill, &prepared_limits(32, 8));
+        assert_eq!(resolved_low.prefill, PrefillAllowance::Explicit(8));
+        assert_eq!(resolved_low.prefill_tokens(), 8);
+
+        let explicit_512 = ServiceLimits {
+            prefill: PrefillAllowance::Explicit(512),
+            ..low_prefill.clone()
+        };
+        let resolved_512 = resolved_service_limits(&explicit_512, &prepared_limits(512, 512));
+        assert_eq!(resolved_512.prefill, PrefillAllowance::Explicit(512));
+        assert_eq!(resolved_512.prefill_tokens(), 512);
+
+        let auto_promoted = ServiceLimits {
+            prefill: PrefillAllowance::Auto,
+            decode_tokens: 32,
+            ..low_prefill
+        };
+        let resolved_auto = resolved_service_limits(&auto_promoted, &prepared_limits(2048, 2048));
+        assert_eq!(resolved_auto.prefill, PrefillAllowance::Explicit(2048));
+    }
 }

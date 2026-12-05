@@ -59,6 +59,7 @@ fn fixture(test: &str, mut definition: ModelDefinition) -> (std::path::PathBuf, 
 fn limits(rows: usize, chain_capacity: usize) -> ResourceLimits {
     ResourceLimits {
         max_launch_rows: rows,
+        max_prefill_rows: rows,
         max_launch_slots: 2,
         max_selected_rows: 2,
         max_drafting_slots: 2,
@@ -235,7 +236,7 @@ fn open_domain(
     let programs = Rc::new(programs);
     let ledgers = crate::domain::fixtures::fixture_ledgers(&device, &execution, &seismic::Devices::discover(&[]).unwrap());
     let mut recorded = crate::memory::ledger::Recorded::default();
-    let scratch = crate::memory::ClaimDemand { device: execution.resources().bytes().scratch, ..Default::default() };
+    let scratch = execution.resources().scratch_demand().unwrap();
     let resources = crate::domain::fixtures::fixture_charged(
         &device,
         &ledgers,

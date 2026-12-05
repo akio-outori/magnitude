@@ -28,6 +28,7 @@
     )
 )]
 
+pub mod abi;
 pub(crate) mod components;
 pub mod element;
 pub mod isa;
@@ -42,6 +43,7 @@ pub(crate) mod weights;
 pub use element::{Bf16, Dense, Element, F16, F32, I32, Slot, Store, Stored, U32, U64};
 pub use isa::{Isa, Tier};
 pub use repack::{External, Packed};
+pub use seismic_lang::registry::OperandRecipe;
 pub use tensor::{Scalars, Scratch, Tensor};
 #[cfg(target_arch = "x86_64")]
 pub use weights::{quantized_dot, quantized_dot_wide};
@@ -82,7 +84,7 @@ pub use seismic_cpu_tiers::VERSION;
 pub struct WeightOperand {
     kernels: &'static WeightKernels,
     storage: &'static registry::RepresentationInfo,
-    nvfp4_operands: bool,
+    operand_recipe: registry::OperandRecipe,
     quantized: bool,
 }
 
@@ -90,12 +92,12 @@ impl WeightOperand {
     /// The weight operand of element `element` on `tier`, or `None` when
     /// `element` is no weight element the components read.
     pub fn of(tier: Tier, element: RepresentationId) -> Option<Self> {
+        let info = registry::representation_info(element);
         let storage = registry::representation_info(registry::storage_of(element));
         Some(Self {
             kernels: components::resolve(tier, storage.id)?,
-            storage,
-            nvfp4_operands: registry::representation_info(element).operands
-                == registry::OperandRecipe::Nvfp4Rows,
+            storage: info,
+            operand_recipe: info.operands,
             quantized: seismic_lang::forms::cpu_int8_of(element),
         })
     }
@@ -108,10 +110,9 @@ impl WeightOperand {
         }
     }
 
-    /// Whether the operand multiplies NVFP4 operand rows (the weight's W4A4
-    /// recipe).
-    pub fn nvfp4_operands(&self) -> bool {
-        self.nvfp4_operands
+    /// The activation operand recipe products over this weight take.
+    pub fn operand_recipe(&self) -> registry::OperandRecipe {
+        self.operand_recipe
     }
 }
 
@@ -124,7 +125,7 @@ pub struct Weights<'a> {
     k: usize,
     geometry: RowGeometry,
     kernels: &'static WeightKernels,
-    nvfp4_operands: bool,
+    operand_recipe: registry::OperandRecipe,
     quantized: bool,
     /// The storage the components read.
     storage: &'static registry::RepresentationInfo,
@@ -162,7 +163,7 @@ impl<'a> Weights<'a> {
             geometry: RowGeometry::of(operand.storage, k, dense_stride)
                 .with_base(base, rows.max(1)),
             kernels: operand.kernels,
-            nvfp4_operands: operand.nvfp4_operands,
+            operand_recipe: operand.operand_recipe,
             quantized: operand.quantized,
             storage: operand.storage,
             life: std::marker::PhantomData,
@@ -270,7 +271,7 @@ impl<'a> Weights<'a> {
         let operand = WeightOperand {
             kernels: self.kernels,
             storage: self.storage,
-            nvfp4_operands: self.nvfp4_operands,
+            operand_recipe: self.operand_recipe,
             quantized: self.quantized,
         };
         // SAFETY: the joined rows are the same bytes (`from_raw`).
@@ -286,10 +287,9 @@ impl<'a> Weights<'a> {
         self.k
     }
 
-    /// Whether a product over these weights takes its activation rows as
-    /// NVFP4 operands (`WeightOperand`).
-    pub fn nvfp4_operands(&self) -> bool {
-        self.nvfp4_operands
+    /// The activation operand recipe products over this weight take.
+    pub fn operand_recipe(&self) -> registry::OperandRecipe {
+        self.operand_recipe
     }
 
     /// Whether a product over these weights takes quantized activation rows
@@ -425,7 +425,7 @@ impl<'a> Weights<'a> {
     /// Whether products over these weights take the tile form
     /// ([`Weights::tile_q8`]): packed integer codes.
     pub fn tiled(&self) -> bool {
-        self.kernels.tiled()
+        self.quantized && self.kernels.tiled()
     }
 
     /// `out[a n + r] = (row first + r) · activation a` for `n = out.len() /
@@ -462,5 +462,29 @@ mod tests {
         };
         assert_eq!(weights.rows(), 0);
         assert_eq!(weights.k(), 4);
+    }
+
+    #[test]
+    fn operand_recipe_weights_are_never_q8_tiled() {
+        let tier = Tier::detected().expect("host tier");
+        let sentinel = [0u8; 256];
+        let mut checked = 0usize;
+        for layout in [registry::Layout::Rows8, registry::Layout::Rows16] {
+            for name in ["nvfp4g16a4", "nvfp4g16a4f", "mxfp8g32a8"] {
+                let Some(element) = registry::storage(name, layout) else {
+                    continue;
+                };
+                let Some(operand) = WeightOperand::of(tier, element) else {
+                    continue;
+                };
+                let weights = unsafe {
+                    Weights::from_tensor(sentinel.as_ptr(), &[16, 64], &[64, 1], operand)
+                };
+                assert!(!weights.quantized(), "{name}@{layout:?} must not report Q8 quantized");
+                assert!(!weights.tiled(), "{name}@{layout:?} must not report Q8 tiled");
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "expected at least one operand-recipe weight on host tier");
     }
 }

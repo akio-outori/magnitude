@@ -274,15 +274,38 @@ impl DirectLaunch<'_> {
     }
 }
 
+static NEXT_HOST_WORD_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_STAMPS_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Quarantine for CUDA `GraphExec` executables whose submission ended without
+/// a completion fence or synchronization, ensuring `cuGraphExecDestroy` never
+/// tears down an executable still in flight on the GPU.
+static QUARANTINED_EXECS: Mutex<Vec<Arc<GraphExecOwner>>> = Mutex::new(Vec::new());
+
+fn quarantine_execs(execs: Vec<Arc<GraphExecOwner>>) {
+    if execs.is_empty() {
+        return;
+    }
+    let mut q = QUARANTINED_EXECS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    q.extend(execs);
+}
+
 /// A non-empty launch checked against its function and in driver form.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct FormedLaunch {
     function: Handle,
     grid: [u32; 3],
     block: [u32; 3],
     shared_bytes: u32,
+    /// Monotonic allocation identities of `buffers` in ABI order, preventing
+    /// ABA address reuse from skipping `cuGraphExecKernelNodeSetParams`.
+    buffer_ids: Vec<u64>,
     /// Buffer addresses in ABI order.
     buffers: Vec<u64>,
+    /// Monotonic allocation identity of `scalar_results`, or 0 when absent.
+    scalar_result_id: u64,
     /// Scalar-result address, or 0 for an entry without scalar results.
     scalar_results: u64,
     words: Vec<u8>,
@@ -342,11 +365,19 @@ impl FormedLaunch {
             ));
         };
         function.admit_shared(device, launch.shared_bytes)?;
+        let buffer_ids = launch
+            .buffers
+            .iter()
+            .map(|(buffer, _)| buffer.identity())
+            .collect();
         let buffers = launch
             .buffers
             .iter()
             .map(|(buffer, offset)| buffer.pointer() + offset)
             .collect();
+        let scalar_result_id = launch
+            .scalar_results
+            .map_or(0, |(buffer, _)| buffer.identity());
         let scalar_results = launch
             .scalar_results
             .map_or(0, |(buffer, offset)| buffer.pointer() + offset);
@@ -363,7 +394,9 @@ impl FormedLaunch {
             grid,
             block,
             shared_bytes,
+            buffer_ids,
             buffers,
+            scalar_result_id,
             scalar_results,
             words,
             edge: launch.module.edge,
@@ -400,9 +433,12 @@ impl FormedLaunch {
     }
 }
 
-/// One kernel node of a [`DirectGraph`]: its launch as formed or bound, and
-/// whether it runs.
+/// One kernel node of a [`DirectGraph`]: its safe initial placeholder launch
+/// recorded at instantiation, its launch as currently bound, and whether it
+/// runs. Disabling a node restores `placeholder` into the executable so a
+/// retired dynamic allocation never remains referenced inside `CUgraphExec`.
 struct GraphNode {
+    placeholder: FormedLaunch,
     launch: FormedLaunch,
     enabled: bool,
 }
@@ -426,11 +462,28 @@ impl GraphMarks {
     }
 }
 
+/// Leading host-to-device upload-mirror memcpy node of a [`DirectGraph`].
+#[derive(PartialEq, Eq)]
+struct UploadNode {
+    /// Permanent valid 4-byte placeholder `(dst_device, src_host)` used when
+    /// disabling the node so it never retains a freed endpoint.
+    placeholder_dst: u64,
+    placeholder_src: usize,
+    dst_id: u64,
+    dst_device: u64,
+    src_id: u64,
+    src_host: usize,
+    bytes: usize,
+    enabled: bool,
+}
+
 /// Forms a [`DirectGraph`]: the launches of one submission, each after the
 /// earlier ones it depends on.
 pub struct DirectGraphBuilder {
     device: Device,
     graph: driver::Graph,
+    /// Leading upload-mirror memcpy node, where present.
+    upload: Option<UploadNode>,
     /// Each kernel node as formed, in order of addition.
     nodes: Vec<GraphNode>,
     /// What its marks record until a sampled run sets its own
@@ -438,6 +491,10 @@ pub struct DirectGraphBuilder {
     rest: Option<Arc<Event>>,
     /// Each word-operation node as bound now, in order of addition.
     words: Vec<WordNode>,
+    /// Whether this graph waits on a host signal — either via a stream memory
+    /// wait (`WordKind::Wait` / `BatchMemOp(WAIT_VALUE_32)`) or via an
+    /// in-kernel spinning park (`TimelineNode::Park`).
+    host_gated: bool,
     /// The launches added so far ([`DirectGraph::census`]).
     launches: GraphCensus,
 }
@@ -445,6 +502,8 @@ pub struct DirectGraphBuilder {
 /// A word-operation node of a [`DirectGraph`]: a host gate's wait, or a
 /// write the word's host waiters wake behind.
 struct WordNode {
+    /// Monotonic identity of the bound `HostWord`.
+    id: u64,
     /// The device address of the word it binds, and the value.
     address: u64,
     value: u32,
@@ -453,20 +512,14 @@ struct WordNode {
 
 enum WordKind {
     Wait,
-    /// A write's: the event recorded as it lands, which the waiters' wake
-    /// follows ([`DirectBatch::replay`]), and the wake of the word it binds
-    /// ([`DirectGraph::bind_word`]).
-    Write {
-        written: Event,
-        wake: Arc<Wake>,
-    },
+    Write,
 }
 
 impl WordKind {
     fn operation(&self) -> driver::WordOperation {
         match self {
             Self::Wait => driver::WordOperation::Wait,
-            Self::Write { .. } => driver::WordOperation::Write,
+            Self::Write => driver::WordOperation::Write,
         }
     }
 }
@@ -476,11 +529,39 @@ impl DirectGraphBuilder {
         Ok(Self {
             device: device.clone(),
             graph: driver::Graph::new(device.context()).map_err(submission)?,
+            upload: None,
             nodes: Vec::new(),
             rest: None,
             words: Vec::new(),
+            host_gated: false,
             launches: GraphCensus::default(),
         })
+    }
+
+    /// Add the leading host-to-device memcpy node mirroring pinned host upload
+    /// storage (`src_host`) into device VRAM (`dst_device`) for `bytes` bytes,
+    /// ordered before every subsequent node in the graph. A replay binds its
+    /// run's actual upload addresses and byte length ([`DirectGraph::bind_upload`]).
+    /// It counts as a launch of the graph's memory.
+    pub fn upload(&mut self, dst_device: u64, src_host: *const u8, bytes: u64) -> Result<(), ExecutionError> {
+        let count = usize::try_from(bytes).map_err(|_| {
+            ExecutionError::SubmissionFailed("a graph upload mirror exceeds the host's address space".into())
+        })?;
+        assert!(count > 0, "a graph upload mirror placeholder must copy at least one byte");
+        self.graph
+            .push_upload(dst_device, src_host, count)
+            .map_err(|error| self.driver_error(0, error))?;
+        self.upload = Some(UploadNode {
+            placeholder_dst: dst_device,
+            placeholder_src: src_host as usize,
+            dst_id: 0,
+            dst_device,
+            src_id: 0,
+            src_host: src_host as usize,
+            bytes: count,
+            enabled: true,
+        });
+        self.count_launch()
     }
 
     /// One launch more of the graph's memory.
@@ -491,11 +572,19 @@ impl DirectGraphBuilder {
         Ok(())
     }
 
+    /// Mark this graph as containing a host-gated wait (such as an in-kernel
+    /// spinning park) so [`DirectBatch::replay`] acquires a host-gated flight
+    /// permit and flushes the stream before driver memory operations can race.
+    pub fn mark_host_gated(&mut self) {
+        self.host_gated = true;
+    }
+
     /// Add a gate after the nodes added so far: the graph's later nodes run
     /// once `word` reaches `value` (compared as [`DirectBatch::wait_word`]
     /// does). A replay binds its word and value ([`DirectGraph::bind_word`]).
     /// It counts as a launch of the graph's memory.
     pub fn wait_word(&mut self, word: &HostWord, value: u32) -> Result<(), ExecutionError> {
+        self.host_gated = true;
         self.push_word(word, value, WordKind::Wait)
     }
 
@@ -505,34 +594,21 @@ impl DirectGraphBuilder {
 
     /// Add a write after the nodes added so far: `word` becomes `value` once
     /// they complete, their writes visible first (as
-    /// [`DirectBatch::write_word`]), followed by an event-record node of its
-    /// own the word's waiters wake behind as each replay lands it
-    /// ([`DirectBatch::replay`]). A replay binds its word and value
-    /// ([`DirectGraph::bind_word`]). It counts as two launches of the
-    /// graph's memory.
+    /// [`DirectBatch::write_word`]). A replay binds its word and value
+    /// ([`DirectGraph::bind_word`]). It counts as one launch of the graph's
+    /// memory.
     pub fn write_word(&mut self, word: &HostWord, value: u32) -> Result<(), ExecutionError> {
-        let written = Event::new(self.device.context()).map_err(|error| self.driver_error(0, error))?;
-        self.push_word(
-            word,
-            value,
-            WordKind::Write {
-                written,
-                wake: word.wake.clone(),
-            },
-        )
+        self.push_word(word, value, WordKind::Write)
     }
 
     fn push_word(&mut self, word: &HostWord, value: u32, kind: WordKind) -> Result<(), ExecutionError> {
+        let id = word.identity();
         let address = word.device_address();
         self.graph
             .push_word(kind.operation(), address, value)
             .map_err(|error| self.driver_error(0, error))?;
         self.count_launch()?;
-        if let WordKind::Write { written, .. } = &kind {
-            self.graph.push_event(written).map_err(|error| self.driver_error(0, error))?;
-            self.count_launch()?;
-        }
-        self.words.push(WordNode { address, value, kind });
+        self.words.push(WordNode { id, address, value, kind });
         Ok(())
     }
 
@@ -562,7 +638,7 @@ impl DirectGraphBuilder {
         let mut parameters = formed.parameters();
         let node = formed.node(&mut parameters);
         self.graph.push_kernel(&node, formed.edge, after).map_err(|error| self.driver_error(0, error))?;
-        self.nodes.push(GraphNode { launch: formed, enabled });
+        self.nodes.push(GraphNode { placeholder: formed.clone(), launch: formed, enabled });
         // Its memory follows no parameter byte
         // (`seismic_compiler::graph_cost::argument_bytes`).
         self.count_launch()
@@ -599,16 +675,48 @@ impl DirectGraphBuilder {
         self.device.stream().synchronize().map_err(refused)?;
         let launched = Event::new(self.device.context()).map_err(refused)?;
         self.device.graphs().instantiated(&change, &self.device, census)?;
-        Ok(DirectGraph {
+        let exec = Arc::new(GraphExecOwner {
+            exec: Some(exec),
+            census,
             device: self.device.clone(),
+        });
+        Ok(DirectGraph {
             exec,
             launched,
             marks: self.rest.map(GraphMarks::new),
             graph: self.graph,
+            upload: self.upload,
             nodes: self.nodes,
             words: self.words,
+            host_gated: self.host_gated,
             census,
         })
+    }
+}
+
+/// Shared owner of an instantiated CUDA `GraphExec` and its graph-pool census.
+/// Retained by both [`DirectGraph`] and every in-flight [`DirectSubmission`]
+/// that replayed it, so `cuGraphExecDestroy` and `GraphPool::dropped` never
+/// run until every replaying submission has completed (or been quarantined).
+struct GraphExecOwner {
+    exec: Option<driver::GraphExec>,
+    census: GraphCensus,
+    device: Device,
+}
+
+impl GraphExecOwner {
+    fn raw(&self) -> &driver::GraphExec {
+        self.exec
+            .as_ref()
+            .expect("GraphExecOwner::exec is present until drop")
+    }
+}
+
+impl Drop for GraphExecOwner {
+    fn drop(&mut self) {
+        // Destroy the driver executable before releasing its graph-pool census.
+        drop(self.exec.take());
+        self.device.graphs().dropped(self.census);
     }
 }
 
@@ -616,7 +724,7 @@ impl DirectGraphBuilder {
 /// graph launch replaces its launches' individual driver calls; the device
 /// runs each once those it depends on completed.
 pub struct DirectGraph {
-    exec: driver::GraphExec,
+    exec: Arc<GraphExecOwner>,
     /// Recorded behind each launch of the graph ([`DirectBatch::replay`]):
     /// whether its last launch completed, before which no update of it is
     /// made without waiting.
@@ -626,17 +734,25 @@ pub struct DirectGraph {
     /// The graph `exec` was instantiated from, whose nodes name the
     /// launches a parameter update sets ([`Self::bind`]).
     graph: driver::Graph,
+    /// Leading upload-mirror memcpy node as the executable binds it now.
+    upload: Option<UploadNode>,
     /// Each kernel node as the executable binds it now.
     nodes: Vec<GraphNode>,
     /// Each word-operation node as the executable binds it now.
     words: Vec<WordNode>,
+    /// Whether this graph waits on a host signal (via `WordKind::Wait` or an
+    /// in-kernel spinning `TimelineNode::Park`).
+    host_gated: bool,
     /// What the graph is made of, as its driver memory follows it.
     census: GraphCensus,
-    /// The device whose graph pool holds its driver memory.
-    device: Device,
 }
 
 impl DirectGraph {
+    /// Whether this graph waits on a host signal (either `WordKind::Wait` or
+    /// an in-kernel spinning park).
+    pub fn is_host_gated(&self) -> bool {
+        self.host_gated
+    }
     /// Its launches.
     pub fn census(&self) -> GraphCensus {
         self.census
@@ -659,15 +775,14 @@ impl DirectGraph {
     /// were queued with; its owner binds only an idle graph ([`Self::bind`]).
     pub fn bind_word(&mut self, index: usize, word: &HostWord, value: u32) -> Result<(), ExecutionError> {
         let node = &mut self.words[index];
+        let id = word.identity();
         let address = word.device_address();
-        if (node.address, node.value) != (address, value) {
+        if (node.id, node.address, node.value) != (id, address, value) {
             self.exec
+                .raw()
                 .set_word(self.graph.word(index), node.kind.operation(), address, value)
                 .map_err(submission)?;
-            (node.address, node.value) = (address, value);
-        }
-        if let WordKind::Write { wake, .. } = &mut node.kind {
-            *wake = word.wake.clone();
+            (node.id, node.address, node.value) = (id, address, value);
         }
         Ok(())
     }
@@ -690,7 +805,7 @@ impl DirectGraph {
         }
         for (node, (stamps, mark)) in marks.iter().enumerate() {
             let event = stamps.events[*mark].clone();
-            self.exec.set_event(self.graph.mark(node), &event).map_err(submission)?;
+            self.exec.raw().set_event(self.graph.mark(node), &event).map_err(submission)?;
             if node < state.sampled.len() {
                 state.sampled[node] = event;
             } else {
@@ -701,7 +816,7 @@ impl DirectGraph {
         // every still-referenced event alive in `state.sampled`.
         while state.sampled.len() > marks.len() {
             let node = state.sampled.len() - 1;
-            self.exec.set_event(self.graph.mark(node), &state.rest).map_err(submission)?;
+            self.exec.raw().set_event(self.graph.mark(node), &state.rest).map_err(submission)?;
             state.sampled.pop();
         }
         Ok(())
@@ -735,11 +850,92 @@ impl DirectGraph {
             if formed != current.launch {
                 let mut parameters = formed.parameters();
                 let params = formed.node(&mut parameters);
-                self.exec.set_kernel(self.graph.node(node), &params).map_err(submission)?;
+                self.exec.raw().set_kernel(self.graph.node(node), &params).map_err(submission)?;
                 current.launch = formed;
             }
         }
         self.set_enabled(node, enabled)
+    }
+
+    /// Bind the leading host-to-device upload-mirror memcpy node to copy
+    /// `bytes` bytes from pinned host `src_host` (monotonic `src_id`) to
+    /// device VRAM `dst_device` (monotonic `dst_id`) on every subsequent
+    /// launch of this graph. Passing `bytes == 0` disables the node without
+    /// changing its parameters.
+    pub fn bind_upload(
+        &mut self,
+        dst_id: u64,
+        dst_device: u64,
+        src_id: u64,
+        src_host: *const u8,
+        bytes: u64,
+    ) -> Result<(), ExecutionError> {
+        let Some(current) = &mut self.upload else {
+            panic!("DirectGraph::bind_upload: graph has no upload mirror node");
+        };
+        let handle = self
+            .graph
+            .upload_node()
+            .expect("upload mirror handle matches DirectGraph::upload");
+        if bytes == 0 {
+            return self.disable_upload();
+        }
+        let count = usize::try_from(bytes).map_err(|_| {
+            ExecutionError::SubmissionFailed("a graph upload mirror exceeds the host's address space".into())
+        })?;
+        let src_addr = src_host as usize;
+        if (current.dst_id, current.dst_device, current.src_id, current.src_host, current.bytes)
+            != (dst_id, dst_device, src_id, src_addr, count)
+        {
+            self.exec
+                .raw()
+                .set_upload(handle, dst_device, src_host, count)
+                .map_err(submission)?;
+            current.dst_id = dst_id;
+            current.dst_device = dst_device;
+            current.src_id = src_id;
+            current.src_host = src_addr;
+            current.bytes = count;
+        }
+        if !current.enabled {
+            self.exec.raw().set_enabled(handle, true).map_err(submission)?;
+            current.enabled = true;
+        }
+        Ok(())
+    }
+
+    /// Disable the leading upload-mirror memcpy node for a run that has no
+    /// upload bytes, resetting its endpoints to the permanent 4-byte
+    /// placeholder if it previously bound a dynamic allocation.
+    pub fn disable_upload(&mut self) -> Result<(), ExecutionError> {
+        let Some(current) = &mut self.upload else {
+            return Ok(());
+        };
+        let handle = self
+            .graph
+            .upload_node()
+            .expect("upload mirror handle matches DirectGraph::upload");
+        if (current.dst_id, current.src_id) != (0, 0) {
+            self.exec
+                .raw()
+                .set_upload(
+                    handle,
+                    current.placeholder_dst,
+                    current.placeholder_src as *const u8,
+                    4,
+                )
+                .map_err(submission)?;
+            current.dst_id = 0;
+            current.dst_device = current.placeholder_dst;
+            current.src_id = 0;
+            current.src_host = current.placeholder_src;
+            current.bytes = 4;
+        }
+        if current.enabled {
+            self.exec.raw().set_enabled(handle, false).map_err(submission)?;
+            current.enabled = false;
+        }
+        Ok(())
     }
 
     /// Disable node `node` (by order of addition) for every launch of the
@@ -751,35 +947,38 @@ impl DirectGraph {
 
     fn set_enabled(&mut self, node: usize, enabled: bool) -> Result<(), ExecutionError> {
         let current = &mut self.nodes[node];
+        if !enabled && current.launch != current.placeholder {
+            let mut restored = current.placeholder.clone();
+            let mut parameters = restored.parameters();
+            let params = restored.node(&mut parameters);
+            self.exec
+                .raw()
+                .set_kernel(self.graph.node(node), &params)
+                .map_err(submission)?;
+            current.launch = restored;
+        }
         if enabled != current.enabled {
-            self.exec.set_enabled(self.graph.node(node), enabled).map_err(submission)?;
+            self.exec.raw().set_enabled(self.graph.node(node), enabled).map_err(submission)?;
             current.enabled = enabled;
         }
         Ok(())
     }
 }
 
-impl Drop for DirectGraph {
-    fn drop(&mut self) {
-        self.device.graphs().dropped(self.census);
-    }
-}
-
 /// A 32-bit word in pinned host memory mapped into the device's address
 /// space, which the host and the device's stream both write and wait on.
-/// A host thread waiting for it sleeps ([`Self::wait`]): every write, the
-/// host's, a stream's ([`DirectBatch::write_word`]) or a graph's
-/// ([`DirectGraphBuilder::write_word`]), wakes it.
+/// Host writes wake waiters immediately via [`Wake`]; GPU writes are observed
+/// lock-free without issuing `cuLaunchHostFunc` (which takes the CUDA driver's
+/// context write-lock and can deadlock against parked `WAIT_VALUE_32` graphs
+/// on WDDM).
 pub struct HostWord {
+    id: u64,
     mapped: driver::HostMapped,
     wake: Arc<Wake>,
 }
 
-/// What a [`HostWord`]'s waiters sleep on, which every write of the word
-/// notifies. Its mutex is a leaf lock — never held across a waiter's
-/// predicate — because [`wake_after_write`] runs on CUDA's `cuLaunchHostFunc`
-/// thread, which driver teardown (`cuMemHostUnregister`, `cuMemFree`) waits
-/// for while holding internal driver locks.
+/// What a [`HostWord`]'s waiters sleep on between short lock-free polls,
+/// notified immediately on host writes ([`HostWord::store`] / [`HostWord::wake`]).
 pub(crate) struct Wake {
     generation: Mutex<u64>,
     changed: Condvar,
@@ -798,91 +997,40 @@ impl Wake {
     }
 
     fn wait(&self, reached: impl Fn() -> bool, timeout: std::time::Duration) -> bool {
+        if reached() {
+            return true;
+        }
         let deadline = std::time::Instant::now() + timeout;
+        let mut spins = 0u32;
         loop {
-            let seen = *self.generation.lock().expect("host word wake lock");
             if reached() {
                 return true;
             }
             let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 return false;
             };
-            let guard = self.generation.lock().expect("host word wake lock");
-            if *guard != seen {
-                continue;
+            if spins < 64 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else if spins < 128 {
+                std::thread::yield_now();
+                spins += 1;
+            } else {
+                let seen = *self.generation.lock().expect("host word wake lock");
+                if reached() {
+                    return true;
+                }
+                let guard = self.generation.lock().expect("host word wake lock");
+                if *guard != seen {
+                    continue;
+                }
+                let _ = self
+                    .changed
+                    .wait_timeout(guard, left.min(std::time::Duration::from_micros(200)))
+                    .expect("host word wake lock");
             }
-            let _ = self.changed.wait_timeout(guard, left).expect("host word wake lock");
         }
     }
-
-    /// Wake the waiters once `written`'s last record, on `writer`,
-    /// completes: `writer`'s wake stream waits for it, then runs the wake,
-    /// so no work of `writer` waits for the host and no other stream's work
-    /// holds the wake ([`driver::Stream::wakes`]).
-    fn behind(self: &Arc<Self>, writer: &driver::Stream, written: &Event) -> Result<(), ExecutionError> {
-        let context = writer.context();
-        let wakes_stream = writer.wakes().map_err(submission)?;
-        let wakes = wakes_stream.raw();
-        let _current = context.enter().map_err(submission)?;
-        let issue = context.enqueue();
-        // SAFETY: both handles are this context's; the event may be
-        // destroyed once the wait is queued, and the wake's reference is the
-        // host function's to release.
-        unsafe {
-            context.driver.check(issue.stream_wait_event(wakes, written.raw()), "wake wait").map_err(submission)?;
-            let wake = Arc::into_raw(self.clone()).cast_mut().cast::<c_void>();
-            let status = issue.launch_host_function(wakes, wake_after_write, wake);
-            if status != 0 {
-                drop(Arc::from_raw(wake.cast::<Wake>().cast_const()));
-            }
-            context.driver.check(status, "wake launch").map_err(submission)?;
-        }
-        wakes_stream.flush_submission().map_err(submission)
-    }
-}
-
-/// Host callback run on `stream.wakes()` once a `WordKind::Wait` graph finishes
-/// on the GPU, releasing its `HostGatedFlightGuard` so any waiting
-/// `Context::changing_memory()` call can proceed.
-unsafe extern "system" fn drop_host_gated_flight(data: *mut c_void) {
-    // SAFETY: `release_host_gated_behind` boxed one `HostGatedFlightGuard`.
-    drop(unsafe { Box::from_raw(data.cast::<driver::HostGatedFlightGuard>()) });
-}
-
-fn release_host_gated_behind(
-    guard: driver::HostGatedFlightGuard,
-    stream: &driver::Stream,
-    finished: &Event,
-) -> Result<(), ExecutionError> {
-    let context = stream.context();
-    let wakes_stream = stream.wakes().map_err(submission)?;
-    let wakes = wakes_stream.raw();
-    let _current = context.enter().map_err(submission)?;
-    let issue = context.enqueue();
-    unsafe {
-        context
-            .driver
-            .check(issue.stream_wait_event(wakes, finished.raw()), "host-gated release wait")
-            .map_err(submission)?;
-        let boxed = Box::into_raw(Box::new(guard)).cast::<c_void>();
-        let status = issue.launch_host_function(wakes, drop_host_gated_flight, boxed);
-        if status != 0 {
-            drop(Box::from_raw(boxed.cast::<driver::HostGatedFlightGuard>()));
-        }
-        context
-            .driver
-            .check(status, "host-gated release launch")
-            .map_err(submission)?;
-    }
-    wakes_stream.flush_submission().map_err(submission)
-}
-
-/// The host function a stream runs behind a device write of a word: `data`
-/// is the word's [`Wake`], an `Arc` leaked for it ([`Wake::behind`]).
-unsafe extern "system" fn wake_after_write(data: *mut c_void) {
-    // SAFETY: `Wake::behind` leaked one reference for this call.
-    let wake = unsafe { Arc::from_raw(data.cast::<Wake>().cast_const()) };
-    wake.notify();
 }
 
 impl HostWord {
@@ -900,7 +1048,11 @@ impl HostWord {
     ) -> Result<Self, ExecutionError> {
         let mapped = driver::HostMapped::new(context, entry, 4)?;
         mapped.write_at(0, &0u32.to_le_bytes());
-        Ok(Self { mapped, wake: Arc::new(Wake::new()) })
+        Ok(Self {
+            id: NEXT_HOST_WORD_ID.fetch_add(1, Ordering::Relaxed),
+            mapped,
+            wake: Arc::new(Wake::new()),
+        })
     }
 
     /// Wake the word's waiters now: what they wait on besides the word
@@ -909,20 +1061,7 @@ impl HostWord {
         self.wake.notify();
     }
 
-    /// Wake the word's waiters once `stream`'s work queued so far completes,
-    /// a device write of the word among it: an event recorded behind it,
-    /// which `stream`'s wake stream waits for before it runs their wake, so
-    /// no work of `stream` waits for the host. Every stream write
-    /// of a host word is followed by this, and every graph write by its own
-    /// event's wake ([`DirectBatch::replay`]), so every host wait sleeps.
-    pub(crate) fn wake_after(&self, stream: &driver::Stream) -> Result<(), ExecutionError> {
-        let written = Event::new(stream.context()).map_err(submission)?;
-        written.record(stream).map_err(submission)?;
-        self.wake.behind(stream, &written)
-    }
-
-    /// Wait at most `timeout` until `reached` holds of the word, sleeping
-    /// between its writes; whether it did.
+    /// Wait at most `timeout` until `reached` holds of the word; whether it did.
     pub fn wait(&self, reached: impl Fn(u32) -> bool, timeout: std::time::Duration) -> bool {
         self.wake.wait(|| reached(self.load()), timeout)
     }
@@ -945,9 +1084,20 @@ impl HostWord {
         self.atomic().load(Ordering::Acquire)
     }
 
+    /// Monotonic identity unique to this host word (never reused even if the
+    /// driver recycles the same mapped address).
+    pub fn identity(&self) -> u64 {
+        self.id
+    }
+
     /// The address device work writes and waits on the word at.
     pub fn device_address(&self) -> u64 {
         self.mapped.device
+    }
+
+    /// The host pointer of the pinned 4-byte word.
+    pub fn host_pointer(&self) -> *const u8 {
+        self.mapped.host().cast_const()
     }
 }
 
@@ -956,6 +1106,7 @@ impl HostWord {
 /// graph's mark node does ([`DirectGraph::sample`]), so the device time
 /// between two marks is read once the work has passed both.
 pub struct Stamps {
+    id: u64,
     events: Vec<Arc<Event>>,
 }
 
@@ -965,13 +1116,16 @@ impl Stamps {
         let events = (0..marks)
             .map(|_| Event::stamp(device.context()).map(Arc::new).map_err(submission))
             .collect::<Result<_, _>>()?;
-        Ok(Self { events })
+        Ok(Self {
+            id: NEXT_STAMPS_ID.fetch_add(1, Ordering::Relaxed),
+            events,
+        })
     }
 
-    /// Who these stamps are while any graph or run holds them: what a graph
-    /// sampled by them is bound to.
+    /// Monotonic identity of these stamps: never reused even if the driver
+    /// recycles the same `CUevent` handle.
     pub fn identity(&self) -> u64 {
-        self.events.first().map_or(0, |event| event.raw() as u64)
+        self.id
     }
 
     /// The device seconds from mark `from` to mark `to`, once the stream has
@@ -1033,6 +1187,14 @@ pub struct DirectBatch {
     /// For a timed batch, per `launch` call, the event recorded just before
     /// the launch (absent for an empty launch).
     marks: Option<Vec<Option<Event>>>,
+    /// Graph executables replayed in this batch, transferred to
+    /// [`DirectSubmission`] so every `CUgraphExec` outlives its in-flight
+    /// execution (or is quarantined on an unfenced failure).
+    replayed: Vec<Arc<GraphExecOwner>>,
+    /// Active host-gated flight permit acquired for direct (non-graphed)
+    /// launches that park on a host signal in this batch; deferred onto the
+    /// batch's end event on [`Self::end`].
+    host_gated: Option<driver::HostGatedFlightGuard>,
 }
 
 impl DirectBatch {
@@ -1051,6 +1213,8 @@ impl DirectBatch {
             start: Some(start),
             started: false,
             marks: None,
+            replayed: Vec::new(),
+            host_gated: None,
         })
     }
 
@@ -1065,9 +1229,42 @@ impl DirectBatch {
             start: None,
             started: true,
             marks: None,
+            replayed: Vec::new(),
+            host_gated: None,
         })
     }
 
+    /// An unobserved batch targeting an explicit caller-owned CUDA `stream`
+    /// (e.g. a [`crate::transfer::TransferQueue`]'s stream) whose completion is
+    /// tracked by the caller's own stream fence/signal.
+    pub(crate) fn on_stream(device: &Device, stream: Arc<driver::Stream>) -> Self {
+        Self {
+            fence: BatchFence::idle(),
+            device: device.clone(),
+            stream,
+            start: None,
+            started: true,
+            marks: None,
+            replayed: Vec::new(),
+            host_gated: None,
+        }
+    }
+
+    /// Disarm the drop fence once all launches have been enqueued onto a
+    /// caller-owned stream whose lifetime and completion fence are managed
+    /// externally (e.g. `TransferQueue`).
+    pub fn disarm(self) {
+        self.fence.disarm();
+    }
+
+    /// Acquire a host-gated flight permit for this batch before issuing direct
+    /// stream-ordered work that waits on a host signal (such as an in-kernel
+    /// spinning park).
+    pub fn mark_host_gated(&mut self) {
+        if self.host_gated.is_none() {
+            self.host_gated = Some(self.device.begin_host_gated_flight());
+        }
+    }
     /// Record `self.start` on `self.stream` immediately before the batch's
     /// first work-issuing call, so upstream `follow` / `follow_event` waits
     /// precede `start` and are not billed into `device_seconds()`.
@@ -1243,19 +1440,50 @@ impl DirectBatch {
     /// (`cuStreamWaitValue32`, compared cyclically: `word - value` as I32
     /// at least 0): the host gate.
     pub fn wait_word(&mut self, word: &HostWord, value: u32) -> Result<(), ExecutionError> {
+        // Acquire the device's host-gated flight permit BEFORE issuing
+        // `cuStreamWaitValue32`, and track flight completion with a pooled
+        // `CU_EVENT_DISABLE_TIMING` event (`cuEventQuery`) instead of
+        // `cuLaunchHostFunc` (which takes the driver context write-lock and can
+        // deadlock on WDDM). This prevents any concurrent
+        // `Context::changing_memory()` call (`cuMemRelease` / `cuMemFree` /
+        // `cuGraphInstantiate`) from deadlocking against `DecodeReactor` while
+        // the compute stream is parked on `word`.
+        //
+        // If `self.host_gated` is already held (via `mark_host_gated()`), it
+        // already guards the entire batch through `DirectBatch::end()`, so we
+        // skip acquiring a redundant permit and deferred event.
+        let per_wait = if self.host_gated.is_none() {
+            let unblocked = self
+                .device
+                .event_pool()
+                .acquire_stream_sync(self.stream.context())
+                .map_err(submission)?;
+            let guard = self.device.begin_host_gated_flight();
+            Some((guard, unblocked))
+        } else {
+            None
+        };
         self.word_operation(word, value, driver::WordOperation::Wait.flags(), |issue, stream, address, value, flags| unsafe {
             issue.wait_value_32(stream, address, value, flags)
-        })
+        })?;
+        if let Some((guard, unblocked)) = per_wait {
+            unblocked.record(&self.stream).map_err(submission)?;
+            self.stream.flush_submission().map_err(submission)?;
+            guard.release_when(move || unblocked.query().unwrap_or(true));
+        } else {
+            self.stream.flush_submission().map_err(submission)?;
+        }
+        Ok(())
     }
 
     /// `word` becomes `value` once the stream's preceding work completes,
     /// its writes visible first (`cuStreamWriteValue32` with its memory
-    /// barrier); the word's waiters wake then ([`HostWord::wake_after`]).
+    /// barrier).
     pub fn write_word(&mut self, word: &HostWord, value: u32) -> Result<(), ExecutionError> {
         self.word_operation(word, value, driver::WordOperation::Write.flags(), |issue, stream, address, value, flags| unsafe {
             issue.write_value_32(stream, address, value, flags)
         })?;
-        word.wake_after(&self.stream)
+        self.stream.flush_submission().map_err(submission)
     }
 
     fn word_operation(
@@ -1295,23 +1523,41 @@ impl DirectBatch {
         // Acquire the device's host-gated flight permit AFTER `replays.replay`
         // has finished any lazy `Graph::instantiate` / `GraphExec::drop`
         // (`Context::changing_memory()`), and immediately BEFORE launching a
-        // graph containing `WordKind::Wait` (`BatchMemOp(WAIT_VALUE_32)`).
-        // Released via `stream.wakes()` once `graph.launched` completes on GPU.
-        let host_gated = graph
-            .words
-            .iter()
-            .any(|node| matches!(node.kind, WordKind::Wait))
+        // graph containing a host-gated wait (`WordKind::Wait` or an in-kernel
+        // spinning `TimelineNode::Park`). When `self.host_gated` is already
+        // held for this batch, it covers this replay through `end()`, so skip
+        // acquiring a redundant permit while still flushing immediately.
+        let is_host_gated = graph.is_host_gated();
+        let host_gated = (is_host_gated && self.host_gated.is_none())
             .then(|| self.device.begin_host_gated_flight());
-        graph.exec.launch(&self.stream).map_err(submission)?;
+        graph.exec.raw().launch(&self.stream).map_err(submission)?;
+        if !self
+            .replayed
+            .iter()
+            .any(|replayed| Arc::ptr_eq(replayed, &graph.exec))
+        {
+            self.replayed.push(graph.exec.clone());
+        }
         self.fence.arm(&self.stream);
         graph.launched.record(&self.stream).map_err(submission)?;
         if let Some(guard) = host_gated {
-            release_host_gated_behind(guard, &self.stream, &graph.launched)?;
-        }
-        for node in &graph.words {
-            if let WordKind::Write { written, wake } = &node.kind {
-                wake.behind(&self.stream, written)?;
-            }
+            // Track flight completion with a pooled `CU_EVENT_DISABLE_TIMING`
+            // event (`cuEventQuery`) instead of `cuLaunchHostFunc` (which
+            // takes the driver context write-lock and can deadlock on WDDM).
+            let done = self
+                .device
+                .event_pool()
+                .acquire_stream_sync(self.stream.context())
+                .map_err(submission)?;
+            done.record(&self.stream).map_err(submission)?;
+            // On Windows WDDM, flush the compute stream immediately so a
+            // host-gated graph (`BatchMemOp(WAIT_VALUE_32)`) reaches the GPU
+            // before later layers in the same batch spin on `completed_gen`
+            // ahead of `DirectBatch::commit()`.
+            self.stream.flush_submission().map_err(submission)?;
+            guard.release_when(move || done.query().unwrap_or(true));
+        } else if is_host_gated {
+            self.stream.flush_submission().map_err(submission)?;
         }
         Ok(())
     }
@@ -1349,9 +1595,16 @@ impl DirectBatch {
             start,
             started,
             marks,
+            replayed,
+            host_gated,
         } = self;
         let end_timed = start.is_some();
         let pool = device.event_pool().clone();
+        let host_done = if host_gated.is_some() {
+            Some(pool.acquire_stream_sync(device.context()))
+        } else {
+            None
+        };
         let end = if end_timed {
             pool.acquire_timed(device.context())
         } else {
@@ -1363,13 +1616,24 @@ impl DirectBatch {
                     start.record(&stream)?;
                 }
             }
+            let done = match host_done {
+                Some(Ok(done)) => {
+                    done.record(&stream)?;
+                    Some(done)
+                }
+                Some(Err(error)) => return Err(error),
+                None => None,
+            };
             end.record(&stream)?;
             stream.flush_submission()?;
-            Ok(end)
+            Ok((end, done))
         });
         match end {
-            Ok(end) => {
+            Ok((end, done)) => {
                 fence.disarm();
+                if let (Some(guard), Some(done)) = (host_gated, done) {
+                    guard.release_when(move || done.query().unwrap_or(true));
+                }
                 Ok(DirectSubmission {
                     pool,
                     start,
@@ -1377,16 +1641,25 @@ impl DirectBatch {
                     end_timed,
                     marks,
                     complete: std::sync::atomic::AtomicBool::new(false),
+                    replayed,
                 })
             }
             Err(error) => {
                 fence.disarm();
-                Err(match stream.synchronize() {
+                let sync = stream.synchronize();
+                drop(host_gated);
+                Err(match sync {
                     Ok(()) => submission(error),
-                    Err(waited) => ExecutionError::IssueAndCompletionFailed {
-                        issue: Box::new(submission(error)),
-                        completion: Box::new(submission(waited)),
-                    },
+                    Err(waited) => {
+                        // Stream could not be fenced or synchronized: quarantine
+                        // replayed graph executables so they are never destroyed
+                        // while unfenced work may still execute.
+                        quarantine_execs(replayed);
+                        ExecutionError::IssueAndCompletionFailed {
+                            issue: Box::new(submission(error)),
+                            completion: Box::new(submission(waited)),
+                        }
+                    }
                 })
             }
         }
@@ -1438,6 +1711,9 @@ pub struct DirectSubmission {
     /// The work was seen complete, which it stays: no later look asks the
     /// driver, whose event calls serialize with every other thread's.
     complete: std::sync::atomic::AtomicBool,
+    /// Replayed CUDA graph executables retained until `end` completes (or
+    /// quarantined if `end.synchronize()` fails on drop).
+    replayed: Vec<Arc<GraphExecOwner>>,
 }
 
 // Events are driver objects usable from any thread with their context made
@@ -1534,6 +1810,9 @@ impl Drop for DirectSubmission {
         } else {
             self.end.as_ref().is_some_and(|end| end.synchronize().is_ok())
         };
+        if !completed {
+            quarantine_execs(std::mem::take(&mut self.replayed));
+        }
         if completed {
             if let Some(end) = self.end.take() {
                 if self.end_timed {
@@ -1738,5 +2017,352 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
             },
         );
         assert!(matches!(other, ExecutionError::SubmissionFailed(_)));
+    }
+
+    /// A `DirectGraph` with a leading host-to-device upload-mirror memcpy node
+    /// copies mutated pinned host bytes into device VRAM on every replay,
+    /// without rebinding or rebuilding the graph, so kernels reading the VRAM
+    /// mirror observe each step's newly written inputs.
+    #[test]
+    fn graph_upload_mirror_copies_mutated_host_bytes_on_every_replay() {
+        const SOURCE: &str = r#"
+            struct Words { unsigned long long pad; };
+            extern "C" __global__ void copy_u32(
+                const unsigned int* __restrict__ src_vram,
+                unsigned int* __restrict__ dst_out,
+                Words,
+                unsigned int*
+            ) {
+                dst_out[0] = src_vram[0] + 100u;
+                dst_out[1] = src_vram[1] + 200u;
+            }
+        "#;
+        let Ok(device) = Device::open(0, crate::test_stores()) else {
+            return;
+        };
+        let capability = crate::describe(0).unwrap().compute_capability;
+        let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
+        let cubin = crate::nvrtc::compile_cubin_named(SOURCE, "upload_mirror.cu", architecture, &["copy_u32"])
+            .unwrap();
+        let module = DirectModule::load(&device, &cubin.image, &[cubin.lowered_names[0].as_str()]).unwrap();
+        let entry = crate::test_entry();
+
+        let host_a = device.allocate_mapped(8, &entry).unwrap();
+        let dev_a = device.allocate_device(8, 64, &entry).unwrap();
+        let out_a = device.allocate_mapped(8, &entry).unwrap();
+        let host_b = device.allocate_mapped(8, &entry).unwrap();
+        let dev_b = device.allocate_device(8, 64, &entry).unwrap();
+        let out_b = device.allocate_mapped(8, &entry).unwrap();
+        let scalars = device.allocate_mapped(4, &entry).unwrap();
+        let host_a_ptr = host_a.host_address().unwrap().as_ptr();
+        let out_a_ptr = out_a.host_address().unwrap().cast::<u32>().as_ptr();
+        let host_b_ptr = host_b.host_address().unwrap().as_ptr();
+        let out_b_ptr = out_b.host_address().unwrap().cast::<u32>().as_ptr();
+
+        // Record over placeholder upload, then bind slot A once.
+        let buffers_a = [(&dev_a, 0), (&out_a, 0)];
+        let buffers_b = [(&dev_b, 0), (&out_b, 0)];
+        let words = 0u64.to_le_bytes();
+        let launch_a = DirectLaunch {
+            module: &module,
+            function: 0,
+            buffers: &buffers_a,
+            words: &words,
+            scalar_results: Some((&scalars, 0)),
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared_bytes: 0,
+        };
+        let launch_b = DirectLaunch {
+            module: &module,
+            function: 0,
+            buffers: &buffers_b,
+            words: &words,
+            scalar_results: Some((&scalars, 0)),
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared_bytes: 0,
+        };
+        let mut builder = DirectGraphBuilder::new(&device).unwrap();
+        builder
+            .upload(dev_a.pointer(), device.placeholder_word().host_pointer(), 4)
+            .unwrap();
+        builder.launch(&launch_a, &[], true).unwrap();
+        let mut graph = builder.instantiate().unwrap();
+        graph
+            .bind_upload(dev_a.identity(), dev_a.pointer(), host_a.identity(), host_a_ptr.cast_const(), 8)
+            .unwrap();
+
+        // 1) Alternating distinctive payloads on slot A with ZERO graph rebinds.
+        for (a, b) in [
+            (0x1111_2222u32, 0x3333_4444u32),
+            (0xDEAD_BEEFu32, 0xCAFE_BABEu32),
+            (0x5555_AAAAu32, 0x9999_6666u32),
+        ] {
+            // SAFETY: `host_a` maps 8 bytes and no replay is in flight.
+            unsafe {
+                host_a_ptr.cast::<u32>().write(a);
+                host_a_ptr.cast::<u32>().add(1).write(b);
+            }
+            let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
+            batch.replay(&graph).unwrap();
+            batch.commit().unwrap().finish().unwrap();
+            // SAFETY: replay finished and wrote `out_a`.
+            let observed = unsafe { [out_a_ptr.read_volatile(), out_a_ptr.add(1).read_volatile()] };
+            assert_eq!(observed, [a.wrapping_add(100), b.wrapping_add(200)]);
+        }
+
+        // 2) Rebind the same graph to slot B, replay, then switch back to slot A
+        //    with fresh payloads (proving graph/sequence reuse across slots).
+        graph
+            .bind_upload(dev_b.identity(), dev_b.pointer(), host_b.identity(), host_b_ptr.cast_const(), 8)
+            .unwrap();
+        graph.bind(&device, 0, &launch_b, true).unwrap();
+        unsafe {
+            host_b_ptr.cast::<u32>().write(0x0123_4567);
+            host_b_ptr.cast::<u32>().add(1).write(0x89AB_CDEF);
+        }
+        let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
+        batch.replay(&graph).unwrap();
+        batch.commit().unwrap().finish().unwrap();
+        let observed_b = unsafe { [out_b_ptr.read_volatile(), out_b_ptr.add(1).read_volatile()] };
+        assert_eq!(observed_b, [0x0123_4567u32.wrapping_add(100), 0x89AB_CDEFu32.wrapping_add(200)]);
+
+        // 3) Back-to-back overlapping replays on two independent graphs (slot A +
+        //    slot B) queued without host sync in between.
+        let mut builder_b = DirectGraphBuilder::new(&device).unwrap();
+        builder_b
+            .upload(dev_b.pointer(), host_b_ptr.cast_const(), 8)
+            .unwrap();
+        builder_b.launch(&launch_b, &[], true).unwrap();
+        let graph_b = builder_b.instantiate().unwrap();
+
+        graph
+            .bind_upload(dev_a.identity(), dev_a.pointer(), host_a.identity(), host_a_ptr.cast_const(), 8)
+            .unwrap();
+        graph.bind(&device, 0, &launch_a, true).unwrap();
+        unsafe {
+            host_a_ptr.cast::<u32>().write(0xAAAA_0001);
+            host_a_ptr.cast::<u32>().add(1).write(0xAAAA_0002);
+            host_b_ptr.cast::<u32>().write(0xBBBB_0003);
+            host_b_ptr.cast::<u32>().add(1).write(0xBBBB_0004);
+        }
+        let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
+        batch.replay(&graph).unwrap();
+        batch.replay(&graph_b).unwrap();
+        batch.commit().unwrap().finish().unwrap();
+        let observed_a = unsafe { [out_a_ptr.read_volatile(), out_a_ptr.add(1).read_volatile()] };
+        let observed_b = unsafe { [out_b_ptr.read_volatile(), out_b_ptr.add(1).read_volatile()] };
+        assert_eq!(observed_a, [0xAAAA_0001u32.wrapping_add(100), 0xAAAA_0002u32.wrapping_add(200)]);
+        assert_eq!(observed_b, [0xBBBB_0003u32.wrapping_add(100), 0xBBBB_0004u32.wrapping_add(200)]);
+
+        // 4) Free slot B, reallocate slot C on the same Entry (forcing
+        //    first-fit VA reuse with a fresh `Buffer::identity()`), rebind,
+        //    and drop `graph_b` while its submission is still in flight.
+        let old_dev_b_id = dev_b.identity();
+        let old_host_b_id = host_b.identity();
+        drop(launch_b);
+        drop(buffers_b);
+        drop(dev_b);
+        drop(host_b);
+
+        let dev_c = device.allocate_device(8, 64, &entry).unwrap();
+        let host_c = device.allocate_mapped(8, &entry).unwrap();
+        assert_ne!(dev_c.identity(), old_dev_b_id, "reallocated device buffer must get a fresh identity");
+        assert_ne!(host_c.identity(), old_host_b_id, "reallocated host buffer must get a fresh identity");
+        let host_c_ptr = host_c.host_address().expect("pinned host C").as_ptr();
+        let buffers_c = [(&dev_c, 0u64), (&out_b, 0u64)];
+        let launch_c = DirectLaunch {
+            module: &module,
+            function: 0,
+            buffers: &buffers_c,
+            words: &words,
+            scalar_results: Some((&scalars, 0)),
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared_bytes: 0,
+        };
+        let mut graph_c = {
+            let mut builder_c = DirectGraphBuilder::new(&device).unwrap();
+            builder_c
+                .upload(dev_c.pointer(), host_c_ptr.cast_const(), 8)
+                .unwrap();
+            builder_c.launch(&launch_c, &[], true).unwrap();
+            builder_c.instantiate().unwrap()
+        };
+        graph_c
+            .bind_upload(dev_c.identity(), dev_c.pointer(), host_c.identity(), host_c_ptr.cast_const(), 8)
+            .unwrap();
+        graph_c.bind(&device, 0, &launch_c, true).unwrap();
+        unsafe {
+            host_c_ptr.cast::<u32>().write(0xCCCC_0005);
+            host_c_ptr.cast::<u32>().add(1).write(0xCCCC_0006);
+        }
+        let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
+        batch.replay(&graph_c).unwrap();
+        // Drop `DirectGraph` BEFORE committing/finishing: `DirectSubmission`
+        // must keep `GraphExecOwner` alive until GPU completion.
+        drop(graph_c);
+        drop(graph_b);
+        batch.commit().unwrap().finish().unwrap();
+        let observed_c = unsafe { [out_b_ptr.read_volatile(), out_b_ptr.add(1).read_volatile()] };
+        assert_eq!(observed_c, [0xCCCC_0005u32.wrapping_add(100), 0xCCCC_0006u32.wrapping_add(200)]);
+    }
+
+    /// Disabling a previously enabled kernel node via EITHER `bind(..., false)`
+    /// OR `disable(node)` must restore its safe initial placeholder parameters
+    /// in `CUgraphExec` before disabling, so retiring the previously bound
+    /// dynamic buffers and replaying the graph never leaves a freed pointer
+    /// inside the executable.
+    #[test]
+    fn disabled_kernel_nodes_restore_placeholder_before_retiring_bound_buffer() {
+        const SOURCE: &str = r#"
+            struct Words { unsigned long long pad; };
+            extern "C" __global__ void copy_u32(
+                const unsigned int* __restrict__ src_vram,
+                unsigned int* __restrict__ dst_out,
+                Words,
+                unsigned int*
+            ) {
+                dst_out[0] = src_vram[0] + 100u;
+                dst_out[1] = src_vram[1] + 200u;
+            }
+        "#;
+        let Ok(device) = Device::open(0, crate::test_stores()) else {
+            return;
+        };
+        let capability = crate::describe(0).unwrap().compute_capability;
+        let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
+        let cubin = crate::nvrtc::compile_cubin_named(SOURCE, "disabled_node_restore.cu", architecture, &["copy_u32"])
+            .unwrap();
+        let module = DirectModule::load(&device, &cubin.image, &[cubin.lowered_names[0].as_str()]).unwrap();
+        let entry = crate::test_entry();
+        let placeholder = device.allocate_device(256, 256, &entry).unwrap();
+        let scalars = device.allocate_mapped(4, &entry).unwrap();
+        let words = 0u64.to_le_bytes();
+        let placeholder_bufs = [(&placeholder, 0u64), (&placeholder, 0u64)];
+        let placeholder_launch = DirectLaunch {
+            module: &module,
+            function: 0,
+            buffers: &placeholder_bufs,
+            words: &words,
+            scalar_results: Some((&scalars, 0)),
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared_bytes: 0,
+        };
+        let mut builder = DirectGraphBuilder::new(&device).unwrap();
+        builder.launch(&placeholder_launch, &[], false).unwrap();
+        builder.launch(&placeholder_launch, &[0], false).unwrap();
+        let mut graph = builder.instantiate().unwrap();
+
+        // Request 1: enable BOTH node 0 and node 1 on dynamic buffers A0, A1.
+        let src_a0 = device.allocate_mapped(8, &entry).unwrap();
+        let out_a0 = device.allocate_mapped(8, &entry).unwrap();
+        let src_a1 = device.allocate_mapped(8, &entry).unwrap();
+        let out_a1 = device.allocate_mapped(8, &entry).unwrap();
+        unsafe {
+            src_a0.host_address().unwrap().cast::<u32>().as_ptr().write(1);
+            src_a0.host_address().unwrap().cast::<u32>().as_ptr().add(1).write(2);
+            src_a1.host_address().unwrap().cast::<u32>().as_ptr().write(3);
+            src_a1.host_address().unwrap().cast::<u32>().as_ptr().add(1).write(4);
+        }
+        let bufs_a0 = [(&src_a0, 0u64), (&out_a0, 0u64)];
+        let bufs_a1 = [(&src_a1, 0u64), (&out_a1, 0u64)];
+        let launch_a0 = DirectLaunch {
+            module: &module,
+            function: 0,
+            buffers: &bufs_a0,
+            words: &words,
+            scalar_results: Some((&scalars, 0)),
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared_bytes: 0,
+        };
+        let launch_a1 = DirectLaunch {
+            module: &module,
+            function: 0,
+            buffers: &bufs_a1,
+            words: &words,
+            scalar_results: Some((&scalars, 0)),
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared_bytes: 0,
+        };
+        graph.bind(&device, 0, &launch_a0, true).unwrap();
+        graph.bind(&device, 1, &launch_a1, true).unwrap();
+        let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
+        batch.replay(&graph).unwrap();
+        batch.commit().unwrap().finish().unwrap();
+
+        // Disable node 0 via `bind(..., false)` and node 1 via `disable(1)`,
+        // then drop/retire A0 and A1 completely!
+        graph.bind(&device, 0, &launch_a0, false).unwrap();
+        graph.disable(1).unwrap();
+        assert!(graph.nodes[0].launch == graph.nodes[0].placeholder);
+        assert!(graph.nodes[1].launch == graph.nodes[1].placeholder);
+        drop(launch_a0);
+        drop(launch_a1);
+        drop(bufs_a0);
+        drop(bufs_a1);
+        drop((src_a0, out_a0, src_a1, out_a1));
+
+        // Request 2a: re-enable node 0 on B0 while node 1 stays disabled ->
+        // replay must succeed with zero freed pointers in node 1.
+        let src_b0 = device.allocate_mapped(8, &entry).unwrap();
+        let out_b0 = device.allocate_mapped(8, &entry).unwrap();
+        let out_b0_ptr = out_b0.host_address().unwrap().cast::<u32>().as_ptr();
+        unsafe {
+            src_b0.host_address().unwrap().cast::<u32>().as_ptr().write(10);
+            src_b0.host_address().unwrap().cast::<u32>().as_ptr().add(1).write(20);
+        }
+        let bufs_b0 = [(&src_b0, 0u64), (&out_b0, 0u64)];
+        let launch_b0 = DirectLaunch {
+            module: &module,
+            function: 0,
+            buffers: &bufs_b0,
+            words: &words,
+            scalar_results: Some((&scalars, 0)),
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared_bytes: 0,
+        };
+        graph.bind(&device, 0, &launch_b0, true).unwrap();
+        let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
+        batch.replay(&graph).unwrap();
+        batch.commit().unwrap().finish().unwrap();
+        assert_eq!(unsafe { [out_b0_ptr.read_volatile(), out_b0_ptr.add(1).read_volatile()] }, [110, 220]);
+
+        // Request 2b: disable node 0 via `bind(..., false)`, drop/retire B0,
+        // re-enable node 1 on B1 -> replay must succeed with zero freed pointers in node 0.
+        graph.bind(&device, 0, &launch_b0, false).unwrap();
+        assert!(graph.nodes[0].launch == graph.nodes[0].placeholder);
+        drop(launch_b0);
+        drop(bufs_b0);
+        drop((src_b0, out_b0));
+
+        let src_b1 = device.allocate_mapped(8, &entry).unwrap();
+        let out_b1 = device.allocate_mapped(8, &entry).unwrap();
+        let out_b1_ptr = out_b1.host_address().unwrap().cast::<u32>().as_ptr();
+        unsafe {
+            src_b1.host_address().unwrap().cast::<u32>().as_ptr().write(30);
+            src_b1.host_address().unwrap().cast::<u32>().as_ptr().add(1).write(40);
+        }
+        let bufs_b1 = [(&src_b1, 0u64), (&out_b1, 0u64)];
+        let launch_b1 = DirectLaunch {
+            module: &module,
+            function: 0,
+            buffers: &bufs_b1,
+            words: &words,
+            scalar_results: Some((&scalars, 0)),
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            shared_bytes: 0,
+        };
+        graph.bind(&device, 1, &launch_b1, true).unwrap();
+        let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
+        batch.replay(&graph).unwrap();
+        batch.commit().unwrap().finish().unwrap();
+        assert_eq!(unsafe { [out_b1_ptr.read_volatile(), out_b1_ptr.add(1).read_volatile()] }, [130, 240]);
     }
 }

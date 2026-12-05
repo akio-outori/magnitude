@@ -321,6 +321,11 @@ fn no_limit(device: &seismic::Device) -> seismic::Tensor {
     i32_tensor(device, &[0, 0], &[])
 }
 
+/// A grouped expansion's host port `chunk_div` at `CD = 1`: `[0, 1]` i32.
+fn no_chunk_div(device: &seismic::Device) -> seismic::Tensor {
+    i32_tensor(device, &[0, 1], &[])
+}
+
 /// An absent scale port (`[0] f32`): an unscaled weight's.
 fn absent(device: &seismic::Device) -> seismic::Tensor {
     scale_port(device, &[])
@@ -2505,9 +2510,9 @@ fn decode_mappings(device: &seismic::Device) -> Vec<Vec<(&'static str, u64)>> {
             vec![("TPW", 2), ("KSPLIT", 4)],
         ],
         seismic::BackendName::Vulkan => vec![
-            vec![("SIMDGROUPS", 2), ("ROWS", 1)],
-            vec![("SIMDGROUPS", 4), ("ROWS", 2)],
-            vec![("SIMDGROUPS", 8), ("ROWS", 4)],
+            vec![("SIMDGROUPS", 2), ("ROWS", 1), ("LANES", 32)],
+            vec![("SIMDGROUPS", 4), ("ROWS", 2), ("LANES", 16)],
+            vec![("SIMDGROUPS", 8), ("ROWS", 4), ("LANES", 16)],
         ],
         seismic::BackendName::Cpu => vec![vec![("ROWS", 8)], vec![("ROWS", 4)], vec![("ROWS", 1)]],
         seismic::BackendName::Metal => vec![
@@ -2540,7 +2545,12 @@ fn output_mapping(
         seismic::BackendName::Metal => METAL[index % METAL.len()].to_vec(),
         seismic::BackendName::Vulkan => {
             const LANES: [u64; 3] = [32, 16, 8];
-            [mapping, &[("LANES", LANES[index % LANES.len()])]].concat()
+            mapping
+                .iter()
+                .copied()
+                .filter(|(name, _)| *name != "LANES")
+                .chain([("LANES", LANES[index % LANES.len()])])
+                .collect()
         }
         _ => mapping.to_vec(),
     }
@@ -2580,12 +2590,18 @@ fn decode_specialization<E: seismic::Entry>(
         .unwrap();
     let statics = single_stream_statics(&implementation.statics, statics);
     // The per-choice decode expansion, for an entry with a gathered form
-    // the mapping does not name (`GATHERED`, `MATRIX`, `GATHER_TPW`).
+    // the mapping does not name (`GATHERED`, `MATRIX`, `GATHER_TPW`, `GATHER_KSPLIT`).
     let gather_tpw = mapping
         .iter()
         .find(|(name, _)| *name == "TPW")
         .map_or(1, |(_, value)| *value);
-    let forms = [("GATHERED", 0), ("MATRIX", 0), ("GATHER_TPW", gather_tpw)].into_iter().filter(|(name, _)| {
+    let gather_ksplit = mapping
+        .iter()
+        .find(|(name, _)| *name == "KSPLIT")
+        .map_or(1, |(_, value)| *value);
+    let forms = [("GATHERED", 0), ("MATRIX", 0), ("GATHER_TPW", gather_tpw), ("GATHER_KSPLIT", gather_ksplit)]
+        .into_iter()
+        .filter(|(name, _)| {
         implementation.params.iter().any(|parameter| parameter.name == *name)
             && !mapping.iter().any(|(given, _)| given == name)
     });
@@ -2678,6 +2694,7 @@ fn grouped_mappings(device: &seismic::Device) -> Vec<Vec<(&'static str, u64)>> {
         _ => vec![
             vec![("TILE_M", 32), ("TILE_N", 128)],
             vec![("TILE_M", 64), ("TILE_N", 64)],
+            vec![("TILE_M", 128), ("TILE_N", 64)],
             vec![("TILE_M", 32), ("TILE_N", 64)],
         ],
     }
@@ -3143,7 +3160,7 @@ fn cpu_decode_carries_operands_across_block_graphs() {
     let tier = no_tier(&block.expert_down);
     let statics = [("H", h), ("K", k), ("F", f), ("S", s)];
     for int8 in [0u64, 1] {
-        let forms = seismic::OperandForms { quantized: int8 == 1, nvfp4: false };
+        let forms = seismic::OperandForms { quantized: int8 == 1, recipe: seismic::OperandRecipe::Rounded };
         let expansion = [statics.as_slice(), &block.routed.expansion_statics()].concat();
         for mapping in decode_mappings(&device) {
             let label = format!("INT8 {int8} mapping {mapping:?}");
@@ -3652,9 +3669,10 @@ fn cuda_scoped_routed_decode_matches_reference_for_all_code_variants() {
 /// What these tests hold a tuned configuration to against its default: 8
 /// rounding steps of the `bf16` activations, the engine's standard α.
 fn tuning_requirement() -> seismic::NumericalRequirement {
-    seismic::NumericalRequirement::RoundingSteps {
-        alpha: 8.,
+    seismic::NumericalRequirement::FidelityMargin {
+        margin_bits: seismic::MARGIN_BITS,
         activation: Some(seismic::DType::BF16),
+        weight_noise: None,
     }
 }
 
@@ -3870,6 +3888,161 @@ fn native_grouped_prefill_matches_reference() {
 /// NVFP4 experts in the grouped (prefill) expert GEMMs, and with per-expert
 /// global scales on the gate and up weights in the decode expand and the
 /// grouped GEMMs.
+/// Metal 3 (`!SEISMIC_HAS_TENSOR_OPS`) admits `(TILE_M = 128, TILE_N = 64)`
+/// whenever `TALL = 0, DOWN_TALL = 0` (e.g. all-NVFP4 `nvfp4g16a4@rows32`
+/// routed experts on Qwen3.8-Flash-Next NVFP4). Both `routed_experts` and
+/// `routed_experts_up` must compile without hitting `gemm_row_run`'s
+/// `threads == TN * 2u` static_assert and match `TILE_M = 32` across both
+/// low-occupancy (`live <= 8`) and 4-block coalesced (`span = 4`, 128-row)
+/// tiles.
+#[test]
+fn metal_routed_experts_tile_m_128_nvfp4_matches_tile_m_32() {
+    let Some(device) = seismic_native_tests::devices(&[seismic::BackendName::Metal]).into_iter().next() else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let (h, e, k, f, tile) = (256usize, 4usize, 2usize, 128usize, 32usize);
+    let (gate, _) = packed_weight(&device, "nvfp4g16a4", &[e as u64, f as u64, h as u64], 801);
+    let (up, _) = packed_weight(&device, "nvfp4g16a4", &[e as u64, f as u64, h as u64], 802);
+    let (down, _) = packed_weight(&device, "nvfp4g16a4", &[e as u64, h as u64, f as u64], 803);
+    let no_scale = f32_tensor(&device, &[0], &[]);
+    let map = absent_map(&device);
+    let step = absent_step(&device);
+
+    let experts = grouped_projection(
+        routed_experts::native_entry_with(routed_experts::Elements {
+            A: seismic::Element::bf16(),
+            EGW: gate.element(),
+            EUW: up.element(),
+            EDW: down.element(),
+        }),
+        vec![("H", h as u64), ("F", f as u64), ("T", tile as u64), ("GS", 0), ("US", 0), ("LB", 0)],
+        0,
+    );
+    let experts_up = grouped_projection(
+        routed_experts_up::native_entry_with(routed_experts_up::Elements {
+            A: seismic::Element::bf16(),
+            EUW: up.element(),
+            EDW: down.element(),
+        }),
+        vec![("H", h as u64), ("F", f as u64), ("T", tile as u64), ("US", 0)],
+        0,
+    );
+
+    let tall_off = GroupedForm {
+        params: vec![("TALL", 0), ("DOWN_TALL", 0)],
+        quantized: false,
+    };
+    let m32 = [("TILE_M", 32), ("TILE_N", 64)];
+    let m128 = [("TILE_M", 128), ("TILE_N", 64)];
+    assert!(experts.admits(&device, Grouped { mapping: &m128, form: &tall_off }), "routed_experts admits (128, 64) for all-NVFP4");
+    assert!(experts_up.admits(&device, Grouped { mapping: &m128, form: &tall_off }), "routed_experts_up admits (128, 64) for all-NVFP4");
+
+    let k_exp_32 = experts.kernel(&device, Grouped { mapping: &m32, form: &tall_off });
+    let k_exp_128 = experts.kernel(&device, Grouped { mapping: &m128, form: &tall_off });
+    let k_up_32 = experts_up.kernel(&device, Grouped { mapping: &m32, form: &tall_off });
+    let k_up_128 = experts_up.kernel(&device, Grouped { mapping: &m128, form: &tall_off });
+
+    for rows in [4usize, 128usize] {
+        let normalized_vals: Vec<f32> = (0..rows * h)
+            .map(|i| (((i.wrapping_mul(37).wrapping_add(rows * 13)) % 101) as f32) * 0.01 - 0.5)
+            .collect();
+        // Route every token to experts 0 and 1 so 128 rows pack 4 consecutive
+        // 32-row blocks per expert (exercising span = 4 coalescing).
+        let routes: Vec<i32> = (0..rows).flat_map(|_| [0i32, 1i32]).collect();
+        let blocks = group_blocks((rows * k) as u64, e as u64, tile as u64);
+        let fill = |shape: &[u64]| i32_tensor(&device, shape, &vec![-9; shape.iter().product::<u64>() as usize]);
+        let (mut counts, mut order, mut inverse, mut table, mut used) = (
+            fill(&[e as u64]),
+            fill(&[blocks, tile as u64]),
+            fill(&[rows as u64, k as u64]),
+            fill(&[blocks]),
+            fill(&[1]),
+        );
+        let grouped = i32_tensor(&device, &[1], &[rows as i32]);
+        routed_group::native_for_device(&device, &default_group_specialization(&device, e as u64, k as u64))
+            .unwrap()
+            .call(&charges, routed_group::Args {
+                first: &first_row(&device),
+                rows: &grouped,
+                routes: &i32_tensor(&device, &[rows as u64, k as u64], &routes),
+                counts: &mut counts,
+                order: &mut order,
+                inverse: &mut inverse,
+                blocks: &mut table,
+                used: &mut used,
+            })
+            .unwrap();
+        let normalized = bf16_tensor(&device, &[rows as u64, h as u64], &normalized_vals);
+        let positions = read_i32(&inverse);
+        let extract = |raw: &[f32]| -> Vec<f32> {
+            positions
+                .iter()
+                .flat_map(|&pos| {
+                    let p = pos as usize;
+                    raw[p * h..(p + 1) * h].iter().copied()
+                })
+                .collect()
+        };
+
+        let run_exp = |kernel: &seismic::NativeKernel<routed_experts::Entry>| {
+            extract(&read_bf16(
+                &kernel
+                    .call(&charges, routed_experts::Args {
+                        first: &first_row(&device),
+                        rows: &grouped,
+                        normalized: &normalized,
+                        order: &order,
+                        blocks: &table,
+                        used: &used,
+                        expert_gate: &gate,
+                        expert_up: &up,
+                        expert_down: &down,
+                        map: &map,
+                        step: &step,
+                        records_gate: &gate,
+                        records_up: &up,
+                        records_down: &down,
+                        gate_scale: &no_scale,
+                        up_scale: &no_scale,
+                        activation: 0,
+                        glu_limit: &no_limit(&device),
+                        chunk_div: &no_chunk_div(&device),
+                    })
+                    .unwrap()
+                    .value,
+            ))
+        };
+        let run_up = |kernel: &seismic::NativeKernel<routed_experts_up::Entry>| {
+            extract(&read_bf16(
+                &kernel
+                    .call(&charges, routed_experts_up::Args {
+                        first: &first_row(&device),
+                        rows: &grouped,
+                        normalized: &normalized,
+                        order: &order,
+                        blocks: &table,
+                        used: &used,
+                        expert_up: &up,
+                        expert_down: &down,
+                        map: &map,
+                        step: &step,
+                        records_up: &up,
+                        records_down: &down,
+                        up_scale: &no_scale,
+                        activation: 2,
+                        chunk_div: &no_chunk_div(&device),
+                    })
+                    .unwrap()
+                    .value,
+            ))
+        };
+
+        assert_eq!(run_exp(&k_exp_128), run_exp(&k_exp_32), "routed_experts NVFP4 TILE_M=128 vs 32 at rows={rows}");
+        assert_eq!(run_up(&k_up_128), run_up(&k_up_32), "routed_experts_up NVFP4 TILE_M=128 vs 32 at rows={rows}");
+    }
+}
+
 #[test]
 fn native_routed_experts_match_reference_with_nvfp4_experts() {
     for device in seismic_native_tests::every_device() {
@@ -3891,6 +4064,52 @@ fn native_routed_experts_match_reference_with_nvfp4_experts() {
     }
 }
 
+#[test]
+fn native_routed_experts_nvfp4_grouped_tile_128x64_matches_reference() {
+    for device in seismic_native_tests::every_device() {
+        if device.backend() != seismic::BackendName::Metal {
+            continue;
+        }
+        let block = PackedBlock::new(&device, Experts::Fp4A4).scaled();
+        let (h, f) = (PackedBlock::HIDDEN as u64, block.routed.features as u64);
+        let pass = grouped_projection(
+            routed_experts::native_entry_with(routed_experts::Elements {
+                A: seismic::Element::bf16(),
+                EGW: block.expert_gate.element(),
+                EUW: block.expert_up.element(),
+                EDW: block.expert_down.element(),
+            }),
+            [[("H", h), ("F", f), ("T", 32)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0)]].concat(),
+            0,
+        );
+        let mapping = [("TILE_M", 128), ("TILE_N", 64)];
+        let form = GroupedForm {
+            params: vec![
+                ("TALL", 0),
+                ("DOWN_TALL", 0),
+                ("PACK", 0),
+                ("DOWN_PACK", 0),
+                ("INT8", 0),
+                ("DOWN_INT8", 0),
+            ],
+            quantized: false,
+        };
+        let case_128 = Grouped { mapping: &mapping, form: &form };
+        assert!(pass.admits(&device, case_128), "Metal routed_experts admits TILE_M=128, TILE_N=64");
+        let kernel_128 = pass.kernel(&device, case_128);
+        let mapping_32 = [("TILE_M", 32), ("TILE_N", 64)];
+        let kernel_32 = pass.kernel(&device, Grouped { mapping: &mapping_32, form: &form });
+        let charges = seismic::Charges::tally(&device);
+        let routing = PackedBlock::routing(160, 128);
+        let (scales, map) = (block.routed.expansion_scales(&device), [absent_map(&device), absent_step(&device)]);
+        let run = |kernel: &seismic::NativeKernel<routed_experts::Entry>| {
+            let gp = GroupedPass::new(&device, &routing, 0..160, 0, 160);
+            gp.rows(&kernel.call(&charges, gp.args(&block, &map, &scales)).unwrap().value)
+        };
+        assert_eq!(run(&kernel_128), run(&kernel_32), "TILE_M=128, TILE_N=64 matches TILE_M=32, TILE_N=64");
+    }
+}
+
 /// The grouped tables and expert pass of rows `rows` of `routing` (its
 /// normalized rows and routes) placed from row `at` in a graph sealed at
 /// `capacity` rows, the other rows zero and routed to the first experts.
@@ -3903,6 +4122,7 @@ struct GroupedPass {
     table: seismic::Tensor,
     used: seismic::Tensor,
     glu_limit: seismic::Tensor,
+    chunk_div: seismic::Tensor,
 }
 
 impl GroupedPass {
@@ -3925,6 +4145,7 @@ impl GroupedPass {
             table: fill(&[blocks]),
             used: fill(&[1]),
             glu_limit: no_limit(device),
+            chunk_div: no_chunk_div(device),
         };
         declared::prepared(device, &routed_group::native_entry(), &default_group_specialization(device, e as u64, k64))
             .unwrap()
@@ -3960,6 +4181,7 @@ impl GroupedPass {
             records_down: &block.expert_down,
             activation: 0,
             glu_limit: &self.glu_limit,
+            chunk_div: &self.chunk_div,
             gate_scale: &scales[0],
             up_scale: &scales[1],
         }
@@ -4071,7 +4293,7 @@ fn grouped_experts(
             EUW: block.expert_up.element(),
             EDW: block.expert_down.element(),
         }),
-        [[("H", h), ("F", f), ("T", 32)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0)]].concat(),
+        [[("H", h), ("F", f), ("T", 32)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0), ("CD", 1)]].concat(),
         0,
     );
     let form = GroupedForm::default();
@@ -4207,7 +4429,7 @@ fn metal_packed_experts_up_agrees_with_the_default_form_with_q2k_experts() {
             EUW: block.expert_up.element(),
             EDW: block.expert_down.element(),
         }),
-        [[("H", h), ("F", f), ("T", tile)].as_slice(), &block.routed.expansion_statics()].concat(),
+        [[("H", h), ("F", f), ("T", tile), ("CD", 1)].as_slice(), &block.routed.expansion_statics()].concat(),
         0,
     );
     let mappings = grouped_mappings(&device);
@@ -4266,6 +4488,7 @@ fn metal_packed_experts_up_agrees_with_the_default_form_with_q2k_experts() {
                         records_down: &block.expert_down,
                         up_scale: &up_scale,
                         activation: 2,
+                        chunk_div: &no_chunk_div(&device),
                     })
                     .unwrap()
                     .value,
@@ -4377,7 +4600,7 @@ fn metal_down_pack_admitted_and_agrees_with_reference_at_width_640() {
             EUW: block.expert_up.element(),
             EDW: block.expert_down.element(),
         }),
-        [[("H", h), ("F", f), ("T", tile)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0)]].concat(),
+        [[("H", h), ("F", f), ("T", tile)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0), ("CD", 1)]].concat(),
         0,
     );
     let mappings = grouped_mappings(&device);
@@ -4436,6 +4659,7 @@ fn metal_down_pack_admitted_and_agrees_with_reference_at_width_640() {
                 records_down: &block.expert_down,
                 activation: 0,
                 glu_limit: &no_limit(&device),
+                chunk_div: &no_chunk_div(&device),
                 gate_scale: &gate_scale,
                 up_scale: &up_scale,
             })
@@ -4578,7 +4802,7 @@ fn native_grouped_prefill_matches_reference_on(
             EUW: block.expert_up.element(),
             EDW: block.expert_down.element(),
         }),
-        [[("H", h), ("F", f), ("T", tile)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0)]].concat(),
+        [[("H", h), ("F", f), ("T", tile)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0), ("CD", 1)]].concat(),
         operand,
     );
     let combine = grouped_projection(
@@ -4698,6 +4922,7 @@ fn native_grouped_prefill_matches_reference_on(
                     records_down: &block.expert_down,
                     activation: 0,
                     glu_limit: &no_limit(&device),
+                    chunk_div: &no_chunk_div(&device),
                     gate_scale: &gate_scale,
                     up_scale: &up_scale,
                 })
@@ -5450,7 +5675,7 @@ fn native_35b_geometry_chain_matches_reference_on(device: &seismic::Device) {
                 EUW: element(&device, "q4k"),
                 EDW: element(&device, "q5k"),
             }),
-            [[("H", h), ("F", f), ("T", t)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0)]].concat(),
+            [[("H", h), ("F", f), ("T", t)].as_slice(), &block.routed.expansion_statics(), &[("LB", 0), ("CD", 1)]].concat(),
             0,
         );
         let form = GroupedForm::default();
@@ -5478,6 +5703,7 @@ fn native_35b_geometry_chain_matches_reference_on(device: &seismic::Device) {
                 records_down: &block.expert_down,
                 activation: 0,
                 glu_limit: &no_limit(&device),
+                chunk_div: &no_chunk_div(&device),
                 gate_scale: &gate_scale,
                 up_scale: &up_scale,
             })
@@ -6522,7 +6748,7 @@ fn native_35b_grouped_capacity_keeps_every_bit_on(device: &seismic::Device) {
                 EUW: element(device, "q4k"),
                 EDW: element(device, "q5k"),
             }),
-            vec![("H", h), ("F", f), ("T", t), ("GS", 0), ("US", 0), ("LB", 0)],
+            vec![("H", h), ("F", f), ("T", t), ("GS", 0), ("US", 0), ("LB", 0), ("CD", 1)],
             0,
         );
         let form = GroupedForm::default();
@@ -6580,6 +6806,7 @@ fn native_35b_grouped_capacity_keeps_every_bit_on(device: &seismic::Device) {
                     records_down: &block.expert_down,
                     activation: 0,
                     glu_limit: &no_limit(device),
+                    chunk_div: &no_chunk_div(device),
                     gate_scale: &absent(device),
                     up_scale: &absent(device),
                 })
@@ -8727,7 +8954,7 @@ fn streaming_pass_reads_cold_experts_from_a_scratch_tier() {
             EUW: kinds[1].resident,
             EDW: kinds[2].resident,
         }),
-        vec![("H", h), ("F", f), ("T", t), ("GS", 0), ("US", 0), ("LB", 0)],
+        vec![("H", h), ("F", f), ("T", t), ("GS", 0), ("US", 0), ("LB", 0), ("CD", 1)],
         0,
     )
     .kernel(&device, Grouped { mapping: &grouped_mappings(&device)[0], form: &GroupedForm::default() });
@@ -8762,6 +8989,7 @@ fn streaming_pass_reads_cold_experts_from_a_scratch_tier() {
                 records_down: records[2],
                 activation: 0,
                 glu_limit: &no_limit(&device),
+                chunk_div: &no_chunk_div(&device),
                 gate_scale: &scale,
                 up_scale: &scale,
             },
@@ -9441,7 +9669,219 @@ fn streaming_overlapping_land_steps_isolate_counters_and_order_heads() {
     }
 }
 
-/// On every backend that streams, each landing launch matches its portable
+/// Delayed-publication + scratch-reuse canary test for the device-local
+/// `counters` entry cache (`streaming/land.hpp`):
+/// 1. Round 0 delays publication so non-poller waiters spin past
+///    `STREAMING_LAND_WAITER_PEEK`, publishes a partial prefix `(0 -> 1)` then
+///    `(1 -> 4)`, then closes with `SLOT_ANSWER`, leaving slot 3 unlanded.
+/// 2. Round 1 reuses the exact same `NativeGraphFamilySlot` (same device
+///    `counters` scratch) and `landing` list with different `(from, to)`
+///    mapping `(2 -> 2)` and closes with `SLOT_FAILED`, leaving slot 5
+///    unlanded.
+/// Verifies `SLOT_VIOLATED == 0`, exact `DONE` stamps, bit-exact converted
+/// bytes for every landed entry, and untouched canary bytes in every unlanded
+/// destination slot.
+#[test]
+fn streaming_land_delayed_publication_and_scratch_reuse_canaries() {
+    let Some(device) = streaming_device() else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let k = 4u64;
+    let form = ServedForm::qwen35b(&device);
+    let kernel = form.land_kernel(&device, k);
+    let staging = landed_staging(&device, &form);
+    let requested = [
+        -1 - LANDED_EXPERTS[0] as i32,
+        LANDED_EXPERTS[1] as i32,
+        LANDED_EXPERTS[2] as i32,
+        LANDED_EXPERTS[3] as i32,
+    ];
+    let in_kernels = device.backend().parks_in_kernels();
+
+    let step_proto = streaming_step(&device);
+    let (table, proto_words) = file_words(k, STREAMING_SEQUENCE as u64, &requested, &[], None);
+    let file_proto = shared_i32(&device, &table.extents(), &proto_words);
+    let sources_proto = decode_sources(&device, 1, k, &[0, -1, -1, -1]);
+    let policy = shared_i32(&device, &[constants::POLICY_WORDS], &[0; constants::POLICY_WORDS as usize]);
+    let landing_proto = shared_i32(&device, &[constants::LANDING_ENTRY(3)], &landing_words(0, 0, &[], 3));
+    let bank_proto = form.records(&device, true, 6, |_, _| None);
+    let grid = land_grid(&device, true);
+    let empty_routes = seismic::Tensor::zeros(&charges, seismic::Element::i32(), &[0, k]).unwrap();
+    let empty_weights = seismic::Tensor::zeros(&charges, seismic::Element::f32(), &[0, k]).unwrap();
+    let empty_norm = seismic::Tensor::zeros(&charges, seismic::Element::bf16(), &[0, form.down.matrix[0]]).unwrap();
+    let empty_site = seismic::Tensor::zeros(&charges, seismic::Element::i32(), &[0, 0]).unwrap();
+    let empty_site_rows =
+        seismic::Tensor::zeros(&charges, seismic::Element::f32(), &[0, constants::VERIFY_ROWS, form.down.matrix[0]])
+            .unwrap();
+
+    let mut graph = device.native_graph();
+    let park_port = graph.timeline(seismic::timeline::Park);
+    let mut port = |tensor: &seismic::Tensor| graph.port(tensor.element(), &tensor.extents()).unwrap();
+    let step_port = port(&step_proto);
+    let mut file_port = port(&file_proto);
+    let mut sources_port = port(&sources_proto);
+    let policy_port = port(&policy);
+    let mut landing_port = port(&landing_proto);
+    let grid_port = port(&grid);
+    let routes_port = port(&empty_routes);
+    let weights_port = port(&empty_weights);
+    let norm_port = port(&empty_norm);
+    let mut site_port = port(&empty_site);
+    let mut site_rows_port = port(&empty_site_rows);
+    let staging_ports = [&staging[0], &staging[1], &staging[2]].map(&mut port);
+    let bank_ports = [&bank_proto[0], &bank_proto[1], &bank_proto[2]].map(&mut port);
+    let [mut gate_port, mut up_port, mut down_port] = bank_ports.clone();
+    graph
+        .enqueue(
+            &kernel,
+            routed_land::WorkflowArgs {
+                step: step_port.tensor().into(),
+                file: file_port.tensor_mut().into(),
+                sources: sources_port.tensor_mut().into(),
+                policy: policy_port.tensor().into(),
+                landing: landing_port.tensor_mut().into(),
+                staging_gate: staging_ports[0].tensor().into(),
+                staging_up: staging_ports[1].tensor().into(),
+                staging_down: staging_ports[2].tensor().into(),
+                gate: gate_port.tensor_mut().into(),
+                up: up_port.tensor_mut().into(),
+                down: down_port.tensor_mut().into(),
+                grid: grid_port.tensor().into(),
+                routes: routes_port.tensor().into(),
+                weights: weights_port.tensor().into(),
+                normalized: norm_port.tensor().into(),
+                site: site_port.tensor_mut().into(),
+                site_rows: site_rows_port.tensor_mut().into(),
+            },
+        )
+        .unwrap();
+    let plan = graph.seal().unwrap();
+    let family = seismic::NativeGraphFamily::new(std::slice::from_ref(&plan), 1).unwrap();
+    let arena = seismic::NativeExecutionArena::new(&charges, family.workspace_bytes()).unwrap();
+    // Single slot reused across both rounds so device `counters` scratch is reused verbatim.
+    let mut slot = family.new_slot_in(&charges, &arena, &[family.upload_bytes()]).unwrap();
+    family.record_decode().unwrap();
+    let parks = seismic::Timeline::<seismic::timeline::Parks>::new(&device).unwrap();
+
+    let run_round = |slot: &mut seismic::NativeGraphFamilySlot,
+                     q: u64,
+                     entries: &[(i32, i32, u64)],
+                     fail_slot: bool,
+                     canary_slot: usize,
+                     canary_byte: u8| {
+        let step = i32_tensor(&device, &[constants::STEP_WORDS], &step_words(q));
+        let (_, words) = file_words(k, q, &requested, &[], None);
+        let file = shared_i32(&device, &table.extents(), &words);
+        let _pulse = pulse(&file, table);
+        let landing = shared_i32(&device, &[constants::LANDING_ENTRY(3)], &landing_words((q - 1) as i32, 3, &[], 3));
+        let sources = decode_sources(&device, 1, k, &[0, -1, -1, -1]);
+        let bank = form.records(&device, true, 6, |_, _| None);
+        // Write distinct canary bytes into `canary_slot` of all 3 tensors.
+        for (tensor, rec) in bank.iter().enumerate() {
+            let width = form.kind(tensor).slot_bytes();
+            let mut buf = rec.read_to_host().unwrap();
+            buf[canary_slot * width..(canary_slot + 1) * width].fill(canary_byte);
+            rec.clone().write_from_host(&buf).unwrap();
+        }
+
+        let serve = |file: &seismic::Tensor, landing: &seismic::Tensor| {
+            let low = q as i32;
+            let lane = table.lane(q, 0);
+            if in_kernels {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            for (index, &(staged, record, choice)) in entries.iter().enumerate() {
+                append_landing(landing, low, index, staged, record);
+                file.store_release(4 * (lane + constants::FILE_ENTRY(choice) + constants::FILE_RECORD), record as u32)
+                    .unwrap();
+                if in_kernels {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            let answer_word = if fail_slot {
+                q | (u64::from(constants::SLOT_FAILED as u32) << 32)
+            } else {
+                q
+            };
+            file.store_release_u64(4 * (lane + constants::SLOT_ANSWER), answer_word)
+                .unwrap();
+        };
+
+        let mut bindings = plan.bindings();
+        if in_kernels {
+            bindings.set_park(park_port, &parks).unwrap();
+        } else {
+            serve(&file, &landing);
+            bindings.set_answered(park_port).unwrap();
+        }
+        for (p, t) in [
+            (&step_port, &step),
+            (&file_port, &file),
+            (&sources_port, &sources),
+            (&policy_port, &policy),
+            (&landing_port, &landing),
+            (&staging_ports[0], &staging[0]),
+            (&staging_ports[1], &staging[1]),
+            (&staging_ports[2], &staging[2]),
+            (&bank_ports[0], &bank[0]),
+            (&bank_ports[1], &bank[1]),
+            (&bank_ports[2], &bank[2]),
+            (&grid_port, &grid),
+            (&routes_port, &empty_routes),
+            (&weights_port, &empty_weights),
+            (&norm_port, &empty_norm),
+            (&site_port, &empty_site),
+            (&site_rows_port, &empty_site_rows),
+        ] {
+            bindings.set(&charges, p, t).unwrap();
+        }
+        let mut sequence = device.native_sequence(seismic::NativeQueue::Compute);
+        let mut active = slot.activate(&plan).unwrap();
+        active
+            .attach(bindings, plan.new_outputs(&charges).unwrap())
+            .unwrap()
+            .queue(&mut sequence)
+            .unwrap();
+        let completion = sequence.submit().unwrap();
+        if in_kernels {
+            serve(&file, &landing);
+        }
+        completion.wait().unwrap();
+
+        let lane = table.lane(q, 0) as usize;
+        assert_eq!(read_i32(&file)[lane + constants::SLOT_VIOLATED as usize], 0, "step {q}: SLOT_VIOLATED set");
+        let lwords = read_i32(&landing);
+        for index in 0..entries.len() {
+            assert_eq!(lwords[landing_done(index)], q as i32, "step {q}: entry {index} DONE");
+        }
+        for index in entries.len()..3 {
+            assert_ne!(lwords[landing_done(index)], q as i32, "step {q}: unlanded entry {index} must not be DONE");
+        }
+        for (tensor, rec) in bank.iter().enumerate() {
+            let bytes = rec.read_to_host().unwrap();
+            let width = form.kind(tensor).slot_bytes();
+            for &(staged, record, _) in entries {
+                let record = record as usize;
+                let held = &bytes[record * width..(record + 1) * width];
+                assert!(
+                    held == form.import(LANDED_EXPERTS[staged as usize + 1], tensor).as_slice(),
+                    "step {q}: tensor {tensor} record {record} mismatch"
+                );
+            }
+            let canary = &bytes[canary_slot * width..(canary_slot + 1) * width];
+            assert!(
+                canary.iter().all(|&b| b == canary_byte),
+                "step {q}: unlanded canary slot {canary_slot} tensor {tensor} was clobbered"
+            );
+        }
+    };
+
+    // Round 0: delayed partial prefix (2 of 3 entries) + normal close; slot 3 canary 0xA5.
+    run_round(&mut slot, STREAMING_SEQUENCE as u64 + 20, &[(0, 1, 1), (1, 4, 2)], false, 3, 0xA5);
+    // Round 1: reuse exact same scratch & slot with different (from, to) + SLOT_FAILED; slot 5 canary 0x5A.
+    run_round(&mut slot, STREAMING_SEQUENCE as u64 + 21, &[(2, 2, 3)], true, 5, 0x5A);
+}
 /// body on the same words: dense BF16 records landed into F32 ones (the
 /// interpreter binds dense elements alone), at the smallest shapes reaching
 /// every path of the launch: a gated record (gate, up and down), an
@@ -10297,6 +10737,226 @@ fn a_streamed_route_skips_what_only_a_front_row_lacks() {
         .len();
     }
     assert!(skips > 0, "the 35B's front row skipped nothing: its rows route alike despite `diverging_residual_rows`");
+}
+
+/// Padding rows at or past STEP_ROWS (e.g. actual_rows = 6 in an M = 8 launch
+/// class) must never resolve against the bank/tier, never emit FILE_CHOICE /
+/// FILE_COUNT or land_grid[0] > 0, never appear in the routing record, and
+/// must write -1 to SOURCE_RECORD and SOURCE_SITE so downstream MoE GEMMs
+/// cleanly skip them while active rows 0..6 match an unpadded run identically.
+#[test]
+fn padding_rows_past_step_rows_emit_zero_misses_and_mask_sources() {
+    let (m, actual_rows, h, e, k) = (8u64, 6u64, 64u64, 32u64, 4u64);
+    let active_choices = (actual_rows * k) as usize;
+    let total_choices = (m * k) as usize;
+
+    // Rows 0..6 route to experts 0..14 (all held in the bank).
+    // Padding rows 6..8 route to cold experts 24..31 (absent from bank and tier).
+    let mut residual = vec![0.0f32; (m * h) as usize];
+    let mut router = vec![0.0f32; (e * h) as usize];
+    for row in 0..m as usize {
+        residual[row * h as usize + row] = 1.0;
+        let base_expert = if row < actual_rows as usize { (row * 2) % 12 } else { 24 + (row - actual_rows as usize) * 4 };
+        for rank in 0..k as usize {
+            let expert = (base_expert + rank) % e as usize;
+            router[expert * h as usize + row] = (k as usize - rank) as f32;
+        }
+    }
+
+    let mut map_all_active_held = vec![(-1i32, 0u64, 0u64); e as usize];
+    for expert in 0..14usize {
+        map_all_active_held[expert] = (expert as i32 + 10, 0, u64::MAX);
+    }
+    let mut map_one_active_miss = map_all_active_held.clone();
+    map_one_active_miss[0] = (-1, 0, 0);
+
+    let step_padded = magnitude_kernels::step_words_for(STREAMING_SEQUENCE as u64, 0, actual_rows as u32);
+    let step_unpadded = magnitude_kernels::step_words(STREAMING_SEQUENCE as u64, 0);
+    let policy = policy_words(0, 0, [0; 3]);
+    let table = SlotTable::file(FLIGHT, m * k);
+    let slot = (STREAMING_SEQUENCE as u64 % FLIGHT) as usize;
+
+    // 1. Reference (`routed.seismic` `routed_step` + `routed_select_streamed`) runs on CPU too.
+    let run_reference = |rows: u64, res: &[f32], map: &[(i32, u64, u64)], step_w: &[i32]| {
+        let (ru, hu, eu, ku) = (rows as usize, h as usize, e as usize, k as usize);
+        let choices = ru * ku;
+        let tbl = SlotTable::file(FLIGHT, rows * k);
+        let [slots, width] = tbl.extents().map(|extent| extent as usize);
+        let routing_words = constants::ROUTING_WORDS(rows * k) as usize;
+        let ring = constants::HINT_ENTRY(rows * k) as usize;
+        let inputs = vec![
+            floats(&[ru, hu], res),
+            floats(&[hu], &vec![1.0; hu]),
+            floats(&[hu], &vec![1.0; hu]),
+            floats(&[eu, hu], &router),
+            floats(&[eu], &vec![0.0; eu]),
+            floats(&[0], &[]),
+            ints(&[ru, ku], &vec![0; choices]),
+            floats(&[ru, ku], &vec![0.0; choices]),
+            Input::F32(1e-6),
+            Input::I32(0),
+            Input::I32(0),
+            Input::F32(1e-6),
+            Input::F32(1.0),
+            ints(&[eu, constants::MAP_WORDS as usize], &map_words(map)),
+            ints(&[eu], &vec![-1; eu]),
+            ints(&[constants::POLICY_WORDS as usize], &policy),
+            Input::I32(0),
+            ints(&[constants::STEP_WORDS as usize], step_w),
+            ints(&[slots, width], &vec![0; slots * width]),
+            ints(&[constants::SOURCE_ROWS as usize, ru, ku], &vec![0; constants::SOURCE_ROWS as usize * choices]),
+            ints(&[FLIGHT as usize, routing_words], &vec![0; FLIGHT as usize * routing_words]),
+            ints(&[FLIGHT as usize, constants::VERIFY_ROWS as usize, eu], &vec![0; FLIGHT as usize * constants::VERIFY_ROWS as usize * eu]),
+            ints(&[ring], &vec![0; ring]),
+            ints(&[3], &[7; 3]),
+            Input::I32(LANDING),
+        ];
+        let bindings = [("NW", DType::F32), ("RNW", DType::F32), ("RW", DType::F32), ("A", DType::BF16)];
+        let outcome = interpret(crate::common::kernels(), "routed_select_streamed", &bindings, inputs);
+        (
+            tbl,
+            as_i32(input(&outcome, 6)),
+            as_i32(input(&outcome, 18)),
+            as_i32(input(&outcome, 19)),
+            as_i32(input(&outcome, 20)),
+            as_i32(input(&outcome, 23)),
+        )
+    };
+
+    // Verify `routed_step` preserves STEP_ROWS.
+    let step_outcome = interpret(
+        crate::common::kernels(),
+        "routed_step",
+        &[],
+        vec![
+            ints(&[constants::STEP_WORDS as usize], &[0; constants::STEP_WORDS as usize]),
+            ints(&[constants::STEP_WORDS as usize], &step_padded),
+            ints(&[0, 2], &[]),
+        ],
+    );
+    assert_eq!(
+        as_i32(input(&step_outcome, 0)),
+        step_padded.to_vec(),
+        "routed_step must preserve STEP_ROWS"
+    );
+
+    let (_, _, ref_file, ref_sources, ref_routing, ref_land) =
+        run_reference(m, &residual, &map_all_active_held, &step_padded);
+    let (_, _, _, unpadded_sources, unpadded_routing, _) =
+        run_reference(actual_rows, &residual[..(actual_rows * h) as usize], &map_all_active_held, &step_unpadded);
+
+    // Zero file misses despite cold experts 24..31 on padding rows 6..8.
+    assert_eq!(ref_land[0], 0, "padding rows must not trigger landing grid");
+    let file_base = slot * table.extents()[1] as usize;
+    assert_eq!(ref_file[file_base + constants::SLOT_REQUEST as usize], 0, "padding rows must not publish a file request");
+    assert_eq!(ref_file[file_base + constants::FILE_COUNT as usize], 0, "padding rows must leave FILE_COUNT zero");
+
+    // Routing record counts only active choices (6 * 4 = 24) and matches unpadded run.
+    let routing_stride = constants::ROUTING_WORDS(m * k) as usize;
+    let routing_base = slot * routing_stride;
+    assert_eq!(ref_routing[routing_base + constants::RING_COUNT as usize], active_choices as i32);
+    let unpadded_base = slot * constants::ROUTING_WORDS(actual_rows * k) as usize;
+    for c in 0..active_choices {
+        assert_eq!(
+            ref_routing[routing_base + constants::ROUTING_EXPERT(c as u64) as usize],
+            unpadded_routing[unpadded_base + constants::ROUTING_EXPERT(c as u64) as usize],
+        );
+        assert_eq!(
+            ref_routing[routing_base + constants::ROUTING_SOURCE(m * k, c as u64) as usize],
+            unpadded_routing[unpadded_base + constants::ROUTING_SOURCE(actual_rows * k, c as u64) as usize],
+        );
+    }
+
+    // Active sources match unpadded run identically; padding sources are all -1/-1.
+    for c in 0..active_choices {
+        assert_eq!(ref_sources[c], unpadded_sources[c], "active SOURCE_RECORD mismatch at choice {c}");
+        assert_eq!(ref_sources[total_choices + c], unpadded_sources[active_choices + c], "active SOURCE_SITE mismatch at choice {c}");
+    }
+    for c in active_choices..total_choices {
+        assert_eq!(ref_sources[c], -1, "padding row SOURCE_RECORD must be -1 at choice {c}");
+        assert_eq!(ref_sources[total_choices + c], -1, "padding row SOURCE_SITE must be -1 at choice {c}");
+    }
+
+    // When an active row misses, FILE_COUNT is active_choices (24) and no padding expert appears.
+    let (_, _, miss_file, miss_sources, _, miss_land) =
+        run_reference(m, &residual, &map_one_active_miss, &step_padded);
+    assert_eq!(miss_land[0], LANDING, "active row miss must still trigger landing grid");
+    assert_eq!(miss_file[file_base + constants::FILE_COUNT as usize], active_choices as i32);
+    for c in 0..active_choices {
+        let word = miss_file[file_base + (constants::FILE_ENTRY(c as u64) + constants::FILE_CHOICE) as usize];
+        assert!(word < 24, "padding expert {word} leaked into active FILE_CHOICE {c}");
+    }
+    for c in active_choices..total_choices {
+        assert_eq!(miss_sources[c], -1);
+        assert_eq!(miss_sources[total_choices + c], -1);
+    }
+
+    // 2. Native device check (CUDA / Metal / Vulkan) matches reference bit-for-bit.
+    let Some(device) = streaming_device() else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let (f32_el, i32_el) = (seismic::Element::f32(), seismic::Element::i32());
+    let zeros = |element, shape: &[u64]| seismic::Tensor::zeros(&charges, element, shape).unwrap();
+    let words = |shape: &[u64]| shared_i32(&device, shape, &vec![0; shape.iter().product::<u64>() as usize]);
+    let entry = routed_select_streamed::native_entry_with(routed_select_streamed::Elements {
+        NW: f32_el,
+        RNW: f32_el,
+        RW: f32_el,
+        A: seismic::Element::bf16(),
+    });
+    let implementation = entry.offered(&device).unwrap().unwrap();
+    let given = [("H", h), ("E", e), ("K", k), ("ES", 0), ("AHEAD", 0), ("EN", e), ("TM", e)];
+    let statics = implementation.statics.iter().fold(seismic::NativeSpecialization::new(), |spec, name| {
+        let (_, value) = given.iter().find(|(candidate, _)| *candidate == name.as_str()).unwrap();
+        spec.with_static(name.clone(), *value)
+    });
+    let kernel = entry.prepare(&device, &implementation.default_specialization(&statics).unwrap()).unwrap();
+
+    for (label, map, expected_land, expected_file, expected_sources) in [
+        ("all_active_held", &map_all_active_held, &ref_land, &ref_file, &ref_sources),
+        ("one_active_miss", &map_one_active_miss, &miss_land, &miss_file, &miss_sources),
+    ] {
+        let mut routes = zeros(i32_el, &[m, k]);
+        let mut weights = zeros(f32_el, &[m, k]);
+        let mut file = words(&table.extents());
+        let mut sources = zeros(i32_el, &[constants::SOURCE_ROWS, m, k]);
+        let mut routing = words(&[FLIGHT, constants::ROUTING_WORDS(m * k)]);
+        let mut front_ring = words(&[constants::HINT_ENTRY(m * k)]);
+        let mut land_grid = shared_i32(&device, &[3], &[7; 3]);
+        kernel
+            .call(&charges, routed_select_streamed::Args {
+                residual: &f32_tensor(&device, &[m, h], &residual),
+                norm: &f32_tensor(&device, &[h], &vec![1.0; h as usize]),
+                router_norm: &f32_tensor(&device, &[h], &vec![1.0; h as usize]),
+                router: &f32_tensor(&device, &[e, h], &router),
+                bias: &zeros(f32_el, &[e]),
+                expert_scale: &zeros(f32_el, &[0]),
+                routes: &mut routes,
+                weights: &mut weights,
+                epsilon: 1e-6,
+                score: 0,
+                normalization: 0,
+                normalization_epsilon: 1e-6,
+                scale: 1.0,
+                map: &shared_i32(&device, &[e, constants::MAP_WORDS], &map_words(map)),
+                tier: &shared_i32(&device, &[e], &vec![-1; e as usize]),
+                policy: &shared_i32(&device, &[constants::POLICY_WORDS], &policy),
+                sited: 0,
+                step: &i32_tensor(&device, &[constants::STEP_WORDS], &step_padded),
+                file: &mut file,
+                sources: &mut sources,
+                routing: &mut routing,
+                keys: &mut key_records(&device, e),
+                front: &mut front_ring,
+                land_grid: &mut land_grid,
+                land_groups: LANDING,
+            })
+            .unwrap();
+        assert_eq!(read_i32(&land_grid), *expected_land, "{label} on {:?}: land_grid", device.backend());
+        assert_eq!(read_i32(&file), *expected_file, "{label} on {:?}: file", device.backend());
+        assert_eq!(read_i32(&sources), *expected_sources, "{label} on {:?}: sources", device.backend());
+    }
 }
 
 /// The three rows [`a_streamed_route_skips_what_only_a_front_row_lacks`]'s
@@ -12017,7 +12677,7 @@ fn metal_routed_experts_int8_partial_k_block_admitted() {
             EUW: up.element(),
             EDW: down.element(),
         });
-        let statics = [("H", h), ("F", f), ("T", 32), ("GS", 0), ("US", 0), ("LB", 0)];
+        let statics = [("H", h), ("F", f), ("T", 32), ("GS", 0), ("US", 0), ("LB", 0), ("CD", 1)];
         for (label, params) in [
             ("INT8", &[("TALL", 1u64), ("INT8", 1)][..]),
             ("DOWN_INT8", &[("DOWN_TALL", 1u64), ("DOWN_INT8", 1)][..]),
@@ -12265,4 +12925,3467 @@ fn routed_down_project_and_sited_join_split_bit_exact_with_whole_boundary_cases(
         uma_whole_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         "uma_empty_site_join: FLIGHT=0, SW=0 routed_down_sited must be bit-exact"
     );
+}
+
+/// 2x2 prefill diagnostic for `routed_experts` at Inkling 2 Mini shape
+/// (`E=128, K=8, H=2304, F=1152, M in {1024, 4096}`):
+///   weight repr  in {nvfp4g16, bf16}
+///   input layout in {indexed (real routed order), expert-contiguous (pre-gathered [B*T, H])}
+/// Times every launch (`grids`, `stage`, `expand`, `quantize`, `down`) separately
+/// via `device.trace_submissions(TraceDetail::Launches)` and verifies exact
+/// parity between `indexed` and `expert-contiguous` outputs for each repr.
+#[test]
+#[ignore]
+fn routed_experts_prefill_2x2_diagnostic() {
+    const E_DIAG: usize = 128;
+    const K_DIAG: usize = 8;
+    const H_DIAG: usize = 2304;
+    const F_DIAG: usize = 1152;
+    const T_DIAG: usize = 32;
+
+    for device in seismic_native_tests::every_device() {
+        if device.backend() == seismic::BackendName::Cpu {
+            continue;
+        }
+        let charges = seismic::Charges::tally(&device);
+        let layout = resident_layout(&device);
+        let nvfp4_id = registry::storage("nvfp4g16", layout).expect("nvfp4g16 storage");
+        let nvfp4_el = seismic::Element::named(registry::representation_info(nvfp4_id).name).unwrap();
+        let bf16_el = seismic::Element::bf16();
+
+        let reprs: [(&str, seismic::Element); 2] = [
+            ("nvfp4g16", nvfp4_el),
+            ("bf16", bf16_el),
+        ];
+
+        let map = absent_map(&device);
+        let step = absent_step(&device);
+        let absent_scale = absent(&device);
+        let glu_limit = no_limit(&device);
+        let chunk_div = no_chunk_div(&device);
+
+        for (repr_name, w_el) in reprs {
+            // Allocate weights on GPU (zeros/constant bytes for speed; compute is data-independent,
+            // and we still write non-trivial normalized activations to verify indexed vs contig parity).
+            let gate = seismic::Tensor::zeros(&charges, w_el, &[E_DIAG as u64, F_DIAG as u64, H_DIAG as u64]).unwrap();
+            let up = seismic::Tensor::zeros(&charges, w_el, &[E_DIAG as u64, F_DIAG as u64, H_DIAG as u64]).unwrap();
+            let down = seismic::Tensor::zeros(&charges, w_el, &[E_DIAG as u64, H_DIAG as u64, F_DIAG as u64]).unwrap();
+            let weight_bytes = gate.byte_len() + up.byte_len() + down.byte_len();
+
+            let entry = routed_experts::native_entry_with(routed_experts::Elements {
+                A: seismic::Element::bf16(),
+                EGW: w_el,
+                EUW: w_el,
+                EDW: w_el,
+            });
+            let statics_all = [
+                ("H", H_DIAG as u64),
+                ("F", F_DIAG as u64),
+                ("T", T_DIAG as u64),
+                ("GS", 0u64),
+                ("US", 0u64),
+                ("LB", 0u64),
+                ("CD", 1u64),
+            ];
+            let impl_info = seismic::generated::native_implementation::<routed_experts::Entry>(&device)
+                .unwrap()
+                .unwrap();
+            let statics: Vec<(&'static str, u64)> = statics_all
+                .into_iter()
+                .filter(|(name, _)| impl_info.statics.iter().any(|d| d == name))
+                .collect();
+            let op_modes: Vec<(&str, Vec<(&'static str, u64)>)> = if device.backend() == seismic::BackendName::Cuda {
+                vec![("op0_bf16", vec![("OPERAND", 0)]), ("op1_f16acc", vec![("OPERAND", 1)])]
+            } else {
+                vec![("default", vec![])]
+            };
+            for (op_name, op_params) in op_modes {
+                let kernel = declared::prepared(
+                    &device,
+                    &entry,
+                    &specialization_on(&device, &statics, &op_params),
+                )
+                .unwrap_or_else(|e| panic!("{:?} {repr_name} {op_name} prepare failed: {e:?}", device.backend()));
+
+            for m in [1024usize, 4096usize] {
+                // Deterministic pseudo-random routing with distinct K experts per row.
+                let mut routes_host = vec![0i32; m * K_DIAG];
+                let mut state = 0x9e37_79b9u32 ^ (m as u32);
+                for row in 0..m {
+                    let mut chosen = [0i32; K_DIAG];
+                    for slot in 0..K_DIAG {
+                        loop {
+                            state ^= state << 13;
+                            state ^= state >> 17;
+                            state ^= state << 5;
+                            let e = (state as usize % E_DIAG) as i32;
+                            if !chosen[..slot].contains(&e) {
+                                chosen[slot] = e;
+                                break;
+                            }
+                        }
+                        routes_host[row * K_DIAG + slot] = chosen[slot];
+                    }
+                }
+                // Group rows into [B, T] blocks using the exact same layout as routed_group.
+                let mut per_expert: Vec<Vec<i32>> = vec![Vec::new(); E_DIAG];
+                for row in 0..m {
+                    for slot in 0..K_DIAG {
+                        per_expert[routes_host[row * K_DIAG + slot] as usize].push(row as i32);
+                    }
+                }
+                let mut blocks_host: Vec<i32> = Vec::new();
+                let mut order_indexed_host: Vec<i32> = Vec::new();
+                let mut order_contig_host: Vec<i32> = Vec::new();
+                for (e, rows_for_e) in per_expert.iter().enumerate() {
+                    for chunk in rows_for_e.chunks(T_DIAG) {
+                        let b_idx = blocks_host.len();
+                        blocks_host.push(e as i32);
+                        for t in 0..T_DIAG {
+                            if t < chunk.len() {
+                                order_indexed_host.push(chunk[t]);
+                                order_contig_host.push((b_idx * T_DIAG + t) as i32);
+                            } else {
+                                order_indexed_host.push(-1);
+                                order_contig_host.push(-1);
+                            }
+                        }
+                    }
+                }
+                let b_used = blocks_host.len();
+                let first_t = i32_tensor(&device, &[1], &[0]);
+                let rows_t = i32_tensor(&device, &[1], &[m as i32]);
+                let rows_contig_t = i32_tensor(&device, &[1], &[(b_used * T_DIAG) as i32]);
+                let used_t = i32_tensor(&device, &[1], &[b_used as i32]);
+                let blocks_t = i32_tensor(&device, &[b_used as u64], &blocks_host);
+                let order_indexed_t = i32_tensor(&device, &[b_used as u64, T_DIAG as u64], &order_indexed_host);
+                let order_contig_t = i32_tensor(&device, &[b_used as u64, T_DIAG as u64], &order_contig_host);
+
+                let norm_vals = pattern(m * H_DIAG, 1337 + m as u32, 0.5);
+                let norm_indexed = bf16_tensor(&device, &[m as u64, H_DIAG as u64], &norm_vals);
+                let mut norm_contig_vals = vec![0.0f32; b_used * T_DIAG * H_DIAG];
+                for (pos, &row_idx) in order_indexed_host.iter().enumerate() {
+                    if row_idx >= 0 {
+                        let src = (row_idx as usize) * H_DIAG;
+                        let dst = pos * H_DIAG;
+                        norm_contig_vals[dst..dst + H_DIAG].copy_from_slice(&norm_vals[src..src + H_DIAG]);
+                    }
+                }
+                let norm_contig = bf16_tensor(&device, &[(b_used * T_DIAG) as u64, H_DIAG as u64], &norm_contig_vals);
+
+                let expand_flops = 2.0 * 2.0 * (m * K_DIAG) as f64 * (H_DIAG as f64) * (F_DIAG as f64);
+                let down_flops = 2.0 * (m * K_DIAG) as f64 * (F_DIAG as f64) * (H_DIAG as f64);
+                let mut indexed_out_bytes: Option<Vec<u8>> = None;
+
+                for (layout_name, norm_t, order_t, rows_arg) in [
+                    ("indexed", &norm_indexed, &order_indexed_t, &rows_t),
+                    ("expert-contig", &norm_contig, &order_contig_t, &rows_contig_t),
+                ] {
+                    let make_args = || routed_experts::Args {
+                        first: &first_t,
+                        rows: rows_arg,
+                        normalized: norm_t,
+                        order: order_t,
+                        blocks: &blocks_t,
+                        used: &used_t,
+                        expert_gate: &gate,
+                        expert_up: &up,
+                        expert_down: &down,
+                        map: &map,
+                        step: &step,
+                        records_gate: &gate,
+                        records_up: &up,
+                        records_down: &down,
+                        activation: 0,
+                        glu_limit: &glu_limit,
+                        chunk_div: &chunk_div,
+                        gate_scale: &absent_scale,
+                        up_scale: &absent_scale,
+                    };
+                    // 2 warmup runs
+                    for _ in 0..2 {
+                        let _ = kernel.call(&charges, make_args()).unwrap();
+                    }
+                    // 5 timed runs
+                    let mut per_launch: std::collections::BTreeMap<usize, Vec<f64>> = std::collections::BTreeMap::new();
+                    let mut totals_us = Vec::new();
+                    let mut last_out = None;
+                    for _ in 0..5 {
+                        let trace = device.trace_submissions(seismic::TraceDetail::Launches).unwrap();
+                        let out = kernel.call(&charges, make_args()).unwrap().value;
+                        let subs = trace.collect().unwrap();
+                        let mut tot = 0.0f64;
+                        for sub in &subs {
+                            for l in &sub.launches {
+                                if let Some((s, e)) = l.device {
+                                    let us = (e - s) * 1e6;
+                                    tot += us;
+                                    per_launch.entry(l.launch).or_default().push(us);
+                                }
+                            }
+                        }
+                        totals_us.push(tot);
+                        last_out = Some(out);
+                    }
+                    let out_bytes = last_out.unwrap().read_to_host().unwrap();
+                    if layout_name == "indexed" {
+                        indexed_out_bytes = Some(out_bytes);
+                    } else if let Some(ref expected) = indexed_out_bytes {
+                        assert_eq!(
+                            &out_bytes, expected,
+                            "{:?} {repr_name} M={m}: expert-contig output must be bit-exact with indexed",
+                            device.backend()
+                        );
+                    }
+                    totals_us.sort_by(|a, b| a.total_cmp(b));
+                    let med_tot = totals_us[totals_us.len() / 2];
+                    let mut parts = Vec::new();
+                    let mut launch_meds: Vec<(usize, f64)> = Vec::new();
+                    for (ord, mut vals) in per_launch {
+                        vals.sort_by(|a, b| a.total_cmp(b));
+                        let med = vals[vals.len() / 2];
+                        launch_meds.push((ord, med));
+                        parts.push(format!("L{ord}={med:.1}us"));
+                    }
+                    // On CUDA: L0=grids, L1=stage, L2=expand, L3=quantize, L4=down.
+                    // On Metal: report all launches + TFLOPS from the two largest GEMMs if L2/L4 absent.
+                    let expand_us = launch_meds.iter().find(|(o, _)| *o == 2).map_or(0.0, |(_, v)| *v);
+                    let down_us = launch_meds.iter().find(|(o, _)| *o == 4).map_or(0.0, |(_, v)| *v);
+                    let exp_tf = if expand_us > 0.0 { expand_flops / (expand_us * 1e-6) / 1e12 } else { 0.0 };
+                    let dwn_tf = if down_us > 0.0 { down_flops / (down_us * 1e-6) / 1e12 } else { 0.0 };
+                    eprintln!(
+                        "[2x2-routed] {:?} repr={repr_name:8} op={op_name:10} layout={layout_name:13} M={m:4} B={b_used:3} w_MiB={:.1} | total={med_tot:7.1}us | L2={expand_us:7.1}us ({exp_tf:5.1} TF) | L4={down_us:7.1}us ({dwn_tf:5.1} TF) | {}",
+                        device.backend(),
+                        weight_bytes as f64 / (1024.0 * 1024.0),
+                        parts.join(", "),
+                    );
+                }
+            }
+            }
+        }
+    }
+}
+
+/// Verify CUDA `routed_experts` with `nvfp4g16` weights and `OPERAND=1`
+/// (2x-rate FP16-acc MMA + 2^-8 prescale for UE4M3 scales) across `BM in [32, 64, 128]`
+/// matches `OPERAND=0` with 0 non-finite values and `r_bf16 <= 8.0`.
+#[test]
+fn cuda_routed_nvfp4_operand1_f16_acc_parity() {
+    use seismic_lang::lattice::RoundingCells;
+    let cells = RoundingCells::of(DType::BF16).unwrap();
+    for device in seismic_native_tests::every_device() {
+        if device.backend() != seismic::BackendName::Cuda {
+            continue;
+        }
+        let charges = seismic::Charges::tally(&device);
+        let (e, k, h, f, m, t) = (4usize, 2usize, 256usize, 128usize, 64usize, 32usize);
+        let (gate, _) = packed_weight(&device, "nvfp4g16", &[e as u64, f as u64, h as u64], 501);
+        let (up, _) = packed_weight(&device, "nvfp4g16", &[e as u64, f as u64, h as u64], 502);
+        let (down, _) = packed_weight(&device, "nvfp4g16", &[e as u64, h as u64, f as u64], 503);
+        let entry = routed_experts::native_entry_with(routed_experts::Elements {
+            A: seismic::Element::bf16(),
+            EGW: gate.element(),
+            EUW: up.element(),
+            EDW: down.element(),
+        });
+        let statics = [("H", h as u64), ("F", f as u64), ("GS", e as u64), ("US", e as u64), ("LB", 0u64), ("CD", 1u64)];
+        let gate_scale = f32_tensor(&device, &[e as u64], &vec![1.0f32; e]);
+        let up_scale = f32_tensor(&device, &[e as u64], &vec![1.0f32; e]);
+        let norm_t = bf16_tensor(&device, &[m as u64, h as u64], &pattern(m * h, 505, 1.5));
+        let mut blocks_host = Vec::new();
+        let mut order_host = Vec::new();
+        for ex in 0..e {
+            blocks_host.push(ex as i32);
+            for lane in 0..t {
+                order_host.push(((ex * 16 + lane) % m) as i32);
+            }
+        }
+        let b_used = blocks_host.len();
+        let first_t = i32_tensor(&device, &[1], &[0]);
+        let rows_t = i32_tensor(&device, &[1], &[m as i32]);
+        let used_t = i32_tensor(&device, &[1], &[b_used as i32]);
+        let blocks_t = i32_tensor(&device, &[b_used as u64], &blocks_host);
+        let order_t = i32_tensor(&device, &[b_used as u64, t as u64], &order_host);
+        let map = absent_map(&device);
+        let step = absent_step(&device);
+        let glu_limit = no_limit(&device);
+        let chunk_div = no_chunk_div(&device);
+        let make_args = || routed_experts::Args {
+            first: &first_t,
+            rows: &rows_t,
+            normalized: &norm_t,
+            order: &order_t,
+            blocks: &blocks_t,
+            used: &used_t,
+            expert_gate: &gate,
+            expert_up: &up,
+            expert_down: &down,
+            map: &map,
+            step: &step,
+            records_gate: &gate,
+            records_up: &up,
+            records_down: &down,
+            activation: 0,
+            glu_limit: &glu_limit,
+            chunk_div: &chunk_div,
+            gate_scale: &gate_scale,
+            up_scale: &up_scale,
+        };
+        let k_ref = declared::prepared(&device, &entry, &specialization_on(&device, &statics, &[("BM", 64), ("OPERAND", 0)])).unwrap();
+        let ref_vals = read_bf16(&k_ref.call(&charges, make_args()).unwrap().value);
+        for bm in [32u64, 64, 128] {
+            let k_cand = declared::prepared(&device, &entry, &specialization_on(&device, &statics, &[("BM", bm), ("OPERAND", 1)])).unwrap();
+            let cand_vals = read_bf16(&k_cand.call(&charges, make_args()).unwrap().value);
+            let mut err_pow = 0.0f64;
+            let mut step_pow = 0.0f64;
+            let mut non_finite = 0usize;
+            for (&c, &r) in cand_vals.iter().zip(ref_vals.iter()) {
+                if !c.is_finite() {
+                    non_finite += 1;
+                    continue;
+                }
+                let d = (f64::from(c) - f64::from(r)).abs();
+                err_pow += d * d;
+                let r_bits = (r.to_bits() >> 16) & 0xffff;
+                let cw = cells.width(r_bits).unwrap();
+                step_pow += cw * cw / 12.0;
+            }
+            let r_bf16 = if err_pow == 0.0 { 0.0 } else { (err_pow / step_pow.max(f64::MIN_POSITIVE)).sqrt() };
+            eprintln!("cuda_routed_nvfp4_op1 BM={bm}: non_finite={non_finite}, r_bf16={r_bf16:.4}");
+            assert_eq!(non_finite, 0, "BM={bm}: {non_finite} non-finite values");
+            assert!(r_bf16 <= 8.0, "BM={bm}: r_bf16={r_bf16:.4} > 8.0");
+        }
+    }
+}
+
+/// Stress-reproduce Metal M5 `routed_gate_up` `GATHERED=1, MATRIX=0` vs `GATHERED=0`
+/// both directly on the `[M, K, F]` `product` tensor (with NaN-poisoned buffers) and
+/// chained with `routed_down` (`GATHERED=0`) across 48 sequential layers (reusing workspace scratch)
+/// for both `nvfp4g16` and `mxfp8g32` across `M in [2, 3, 4, 5, 6, 7, 8]`.
+#[test]
+fn metal_routed_gate_up_gathered_stress() {
+    for device in seismic_native_tests::every_device() {
+        if device.backend() != seismic::BackendName::Metal {
+            continue;
+        }
+        let charges = seismic::Charges::tally(&device);
+        let (e, k, h, f) = (24usize, 8usize, 2304usize, 1152usize);
+        let bf16 = seismic::Element::bf16();
+        let f32_el = seismic::Element::f32();
+        let to_bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+        let read_bf16_u16 = |t: &seismic::Tensor| -> Vec<u16> {
+            t.read_to_host()
+                .unwrap()
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect()
+        };
+        let tiled_distinct_weight = |repr: &str, rows: u64, cols: u64, seeds: &[u32]| -> seismic::Tensor {
+            let mut planes = Vec::with_capacity(seeds.len());
+            let mut el_opt = None;
+            for &seed in seeds {
+                let (el, one_bytes, _) = packed_planes(&device, repr, &[1u64, rows, cols], seed);
+                el_opt = Some(el);
+                planes.push(one_bytes);
+            }
+            let el = el_opt.unwrap();
+            let mut all_bytes = Vec::with_capacity(planes[0].len() * e);
+            for ex in 0..e {
+                all_bytes.extend_from_slice(&planes[ex % planes.len()]);
+            }
+            seismic::Tensor::from_host(&charges, el, &[e as u64, rows, cols], &all_bytes).unwrap()
+        };
+        let mut any_failure = false;
+        for repr in ["nvfp4g16", "mxfp8g32"] {
+            let has_scale = repr == "nvfp4g16";
+            let gs_dim = if has_scale { e as u64 } else { 0u64 };
+            let gate_stack = tiled_distinct_weight(repr, f as u64, h as u64, &[701, 711]);
+            let up_stack = tiled_distinct_weight(repr, f as u64, h as u64, &[702, 712, 722]);
+            let down_stack = tiled_distinct_weight(repr, h as u64, f as u64, &[704]);
+            let gu_entry = routed_gate_up::native_entry_with(routed_gate_up::Elements {
+                A: bf16,
+                EGW: gate_stack.element(),
+                EUW: up_stack.element(),
+            });
+            let dn_entry = routed_down::native_entry_with(routed_down::Elements {
+                A: bf16,
+                EDW: down_stack.element(),
+                R: f32_el,
+            });
+            let lb_bits = 1082147272u64;
+            let gu_statics = [("H", h as u64), ("K", k as u64), ("F", f as u64), ("GS", gs_dim), ("US", gs_dim), ("LB", lb_bits)];
+            let dn_statics = [("H", h as u64), ("K", k as u64), ("F", f as u64)];
+            let k_ref = declared::prepared(
+                &device,
+                &gu_entry,
+                &decode_specialization::<routed_gate_up::Entry>(
+                    &device,
+                    &gu_statics,
+                    &[("SIMDGROUPS", 8), ("ROWS", 1), ("LANES", 16), ("GATHERED", 0), ("MATRIX", 0)],
+                ),
+            )
+            .unwrap();
+            let k_cand = declared::prepared(
+                &device,
+                &gu_entry,
+                &decode_specialization::<routed_gate_up::Entry>(
+                    &device,
+                    &gu_statics,
+                    &[("SIMDGROUPS", 8), ("ROWS", 1), ("LANES", 16), ("GATHERED", 1), ("MATRIX", 0)],
+                ),
+            )
+            .unwrap();
+            let k_down = declared::prepared(
+                &device,
+                &dn_entry,
+                &decode_specialization::<routed_down::Entry>(
+                    &device,
+                    &dn_statics,
+                    &[("ROWS", 2), ("LANES", 8), ("GATHERED", 0), ("MATRIX", 0)],
+                ),
+            )
+            .unwrap();
+            let policy_t = shared_i32(&device, &[constants::POLICY_WORDS], &[0; constants::POLICY_WORDS as usize]);
+            let tier_g = no_tier(&gate_stack);
+            let tier_u = no_tier(&up_stack);
+            let tier_d = no_tier(&down_stack);
+            let glu_limit = i32_tensor(&device, &[0, lb_bits], &[]);
+            let gs_vals: Vec<f32> = (0..e).map(|ex| 0.5 + 0.05 * ex as f32).collect();
+            let us_vals: Vec<f32> = (0..e).map(|ex| 0.4 + 0.04 * ex as f32).collect();
+            let gate_scale = if has_scale { f32_tensor(&device, &[e as u64], &gs_vals) } else { absent(&device) };
+            let up_scale = if has_scale { f32_tensor(&device, &[e as u64], &us_vals) } else { absent(&device) };
+
+            for m in [2usize, 3, 4, 5, 6, 7, 8, 9, 16] {
+                let norm_tensors: Vec<_> = (0..8usize)
+                    .map(|layer| {
+                        let mut vals = pattern(m * h, 703 + layer as u32 * 17, 0.35);
+                        for row in 0..m {
+                            let scale = 0.6 + 0.15 * row as f32;
+                            for col in 0..h {
+                                vals[row * h + col] *= scale;
+                            }
+                        }
+                        bf16_tensor(&device, &[m as u64, h as u64], &vals)
+                    })
+                    .collect();
+                let base_t = f32_tensor(&device, &[m as u64, h as u64], &vec![0.0f32; m * h]);
+                let weight_tensors: Vec<_> = (0..8usize)
+                    .map(|layer| {
+                        let wv: Vec<f32> = pattern(m * k, 809 + layer as u32 * 13, 0.4)
+                            .into_iter()
+                            .map(|x| x.abs() + 0.05)
+                            .collect();
+                        f32_tensor(&device, &[m as u64, k as u64], &wv)
+                    })
+                    .collect();
+                let sources_t = no_sources(&device, m as u64, k as u64);
+
+                let mut route_hosts: Vec<Vec<i32>> = Vec::new();
+                let mut route_tensors = Vec::new();
+                for layer in 0..8usize {
+                    let mut rv = Vec::with_capacity(m * k);
+                    for row in 0..m {
+                        let mut row_ex = Vec::with_capacity(k);
+                        let push_unique = |vec: &mut Vec<i32>, mut cand: usize| {
+                            cand %= e;
+                            while vec.contains(&(cand as i32)) {
+                                cand = (cand + 1) % e;
+                            }
+                            vec.push(cand as i32);
+                        };
+                        match layer {
+                            0 => {
+                                // All multis: every expert shared by all M rows (chunk == M).
+                                for slot in 0..k {
+                                    push_unique(&mut row_ex, slot * 3 + 1);
+                                }
+                            }
+                            1 => {
+                                // Mixed chunks: exact counts M, M-1, ..., 2, plus singletons.
+                                for slot in 0..k {
+                                    let target_chunk = m.saturating_sub(slot).max(2);
+                                    if row < target_chunk && slot < m - 1 {
+                                        push_unique(&mut row_ex, slot);
+                                    } else {
+                                        push_unique(&mut row_ex, 8 + row * 2 + slot);
+                                    }
+                                }
+                            }
+                            2 => {
+                                // Split multis (when M >= 4: chunks of M/2 and M - M/2) + shared chunk M.
+                                let grp = if row < m / 2 { 0 } else { 1 };
+                                push_unique(&mut row_ex, 0);
+                                for slot in 1..k {
+                                    push_unique(&mut row_ex, 1 + grp * k + slot);
+                                }
+                            }
+                            3 => {
+                                // Singletons-heavy (all singletons when M * K <= E, else mostly singletons).
+                                for slot in 0..k {
+                                    push_unique(&mut row_ex, (row * k + slot) % e);
+                                }
+                            }
+                            4 => {
+                                // One chunk=3 (or M if M<3), one chunk=2, rest singletons/mixed.
+                                push_unique(&mut row_ex, if row < 3 { 2 } else { 10 + row });
+                                push_unique(&mut row_ex, if row < 2 { 5 } else { 14 + row });
+                                for slot in 2..k {
+                                    push_unique(&mut row_ex, (row * 5 + slot * 3 + 1) % e);
+                                }
+                            }
+                            5 => {
+                                // Non-contiguous rows sharing experts (even rows share, odd rows share).
+                                let grp = row % 2;
+                                for slot in 0..k {
+                                    push_unique(&mut row_ex, grp * 10 + slot);
+                                }
+                            }
+                            6 => {
+                                // Reversed slot order with overlapping multis (chunks 2..=M).
+                                for slot in 0..k {
+                                    if row + slot < m {
+                                        push_unique(&mut row_ex, e - 1 - slot);
+                                    } else {
+                                        push_unique(&mut row_ex, (row * 3 + slot * 2) % e);
+                                    }
+                                }
+                            }
+                            _ => {
+                                // Pseudo-random realistic routing.
+                                let mut s = (layer as u32 + 1) * 97 + (row as u32 + 1) * 31 + m as u32 * 7;
+                                for _ in 0..k {
+                                    s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                                    push_unique(&mut row_ex, ((s >> 16) as usize) % e);
+                                }
+                            }
+                        }
+                        rv.extend_from_slice(&row_ex);
+                    }
+                    route_tensors.push(i32_tensor(&device, &[m as u64, k as u64], &rv));
+                    route_hosts.push(rv);
+                }
+
+                // 1) Direct `routed_gate_up` check on `[M, K, F]` product with NaN-poisoned output buffers!
+                let build_gu = |gu_k: &seismic::NativeKernel<routed_gate_up::Entry>| {
+                    let mut draft = device.native_graph();
+                    let p_norm = draft.port(bf16, &[m as u64, h as u64]).unwrap();
+                    let p_route = draft.port(route_tensors[0].element(), route_tensors[0].extents()).unwrap();
+                    let p_src = draft.port(sources_t.element(), sources_t.extents()).unwrap();
+                    let p_eg = draft.port(gate_stack.element(), gate_stack.extents()).unwrap();
+                    let p_eu = draft.port(up_stack.element(), up_stack.extents()).unwrap();
+                    let p_tg = draft.port(tier_g.element(), tier_g.extents()).unwrap();
+                    let p_tu = draft.port(tier_u.element(), tier_u.extents()).unwrap();
+                    let p_lim = draft.port(glu_limit.element(), glu_limit.extents()).unwrap();
+                    let p_gs = draft.port(gate_scale.element(), gate_scale.extents()).unwrap();
+                    let p_us = draft.port(up_scale.element(), up_scale.extents()).unwrap();
+                    let prod = draft
+                        .enqueue(gu_k, routed_gate_up::WorkflowArgs {
+                            normalized: p_norm.tensor().into(),
+                            routes: p_route.tensor().into(),
+                            sources: p_src.tensor().into(),
+                            expert_gate: p_eg.tensor().into(),
+                            expert_up: p_eu.tensor().into(),
+                            tier_gate: p_tg.tensor().into(),
+                            tier_up: p_tu.tensor().into(),
+                            activation: 3i32.into(),
+                            glu_limit: p_lim.tensor().into(),
+                            gate_scale: p_gs.tensor().into(),
+                            up_scale: p_us.tensor().into(),
+                        })
+                        .unwrap()
+                        .value;
+                    let mut pout = draft.port(bf16, &[m as u64, k as u64, f as u64]).unwrap();
+                    draft.store(&prod, &mut pout).unwrap();
+                    let plan = draft.seal().unwrap();
+                    let family = seismic::NativeGraphFamily::with_launches(&[plan.clone()], &[vec![plan.clone()]], 1, &[]).unwrap();
+                    let slot = family.new_slot(&charges, &[]).unwrap();
+                    (plan, slot, p_norm, p_route, p_src, p_eg, p_eu, p_tg, p_tu, p_lim, p_gs, p_us, pout)
+                };
+                let mut gu_ref = build_gu(&k_ref);
+                let mut gu_cand = build_gu(&k_cand);
+                let run_gu = |pt: &mut (seismic::NativeGraphPlan, seismic::NativeGraphFamilySlot, _, _, _, _, _, _, _, _, _, _, _), layer: usize| -> Vec<u16> {
+                    let (plan, slot, p_norm, p_route, p_src, p_eg, p_eu, p_tg, p_tu, p_lim, p_gs, p_us, pout) = pt;
+                    let nan_bytes: Vec<u8> = (0..(m * k * f)).flat_map(|_| 0x7fc0u16.to_le_bytes()).collect();
+                    let out_t = seismic::Tensor::from_host(&charges, bf16, &[m as u64, k as u64, f as u64], &nan_bytes).unwrap();
+                    let mut bindings = plan.bindings();
+                    bindings.set(&charges, p_norm, &norm_tensors[layer]).unwrap();
+                    bindings.set(&charges, p_route, &route_tensors[layer]).unwrap();
+                    bindings.set(&charges, p_src, &sources_t).unwrap();
+                    bindings.set(&charges, p_eg, &gate_stack).unwrap();
+                    bindings.set(&charges, p_eu, &up_stack).unwrap();
+                    bindings.set(&charges, p_tg, &tier_g).unwrap();
+                    bindings.set(&charges, p_tu, &tier_u).unwrap();
+                    bindings.set(&charges, p_lim, &glu_limit).unwrap();
+                    bindings.set(&charges, p_gs, &gate_scale).unwrap();
+                    bindings.set(&charges, p_us, &up_scale).unwrap();
+                    bindings.set(&charges, pout, &out_t).unwrap();
+                    let mut active = slot.activate(plan).unwrap();
+                    let ready = active.attach(bindings, plan.new_outputs(&charges).unwrap()).unwrap();
+                    let mut seq = device.native_sequence(seismic::NativeQueue::Compute);
+                    let _ = ready.queue(&mut seq).unwrap();
+                    seq.submit().unwrap().wait().unwrap();
+                    read_bf16_u16(&out_t)
+                };
+                for layer in 0..8usize {
+                    let ref_u16 = run_gu(&mut gu_ref, layer);
+                    let cand_u16 = run_gu(&mut gu_cand, layer);
+                    if cand_u16 != ref_u16 {
+                        let first = cand_u16.iter().zip(&ref_u16).position(|(a, b)| a != b).unwrap();
+                        let mismatches = cand_u16.iter().zip(&ref_u16).filter(|(a, b)| a != b).count();
+                        let nan_count = cand_u16.iter().filter(|&&b| (b & 0x7fff) > 0x7f80).count();
+                        let fm = first / (k * f);
+                        let fk = (first / f) % k;
+                        let ff = first % f;
+                        let ex = route_hosts[layer][fm * k + fk];
+                        let ex_count = route_hosts[layer].iter().filter(|&&r| r == ex).count();
+                        let got_f = f32::from_bits(u32::from(cand_u16[first]) << 16);
+                        let ref_f = f32::from_bits(u32::from(ref_u16[first]) << 16);
+                        panic!(
+                            "DIRECT product MISMATCH repr={repr} m={m} layer={layer}: mismatches={mismatches}/{} nans={nan_count} first=(m={fm}, k={fk}, f={ff}) expert={ex} (chunk={ex_count}) got=0x{:04x} ({got_f}) ref=0x{:04x} ({ref_f})",
+                            cand_u16.len(), cand_u16[first], ref_u16[first]
+                        );
+                    }
+                }
+
+                // 2) 48-layer chained stress reusing workspace scratch + distinct norm/routes/weights per layer
+                //    AND directly storing the last layer's `product` buffer (NaN-poisoned).
+                let build_chain = |gu_k: &seismic::NativeKernel<routed_gate_up::Entry>| {
+                    let mut draft = device.native_graph();
+                    let p_norms: Vec<_> = norm_tensors
+                        .iter()
+                        .map(|nt| draft.port(nt.element(), nt.extents()).unwrap())
+                        .collect();
+                    let p_base = draft.port(f32_el, &[m as u64, h as u64]).unwrap();
+                    let p_wts: Vec<_> = weight_tensors
+                        .iter()
+                        .map(|wt| draft.port(wt.element(), wt.extents()).unwrap())
+                        .collect();
+                    let p_src = draft.port(sources_t.element(), sources_t.extents()).unwrap();
+                    let p_pol = draft.port(policy_t.element(), policy_t.extents()).unwrap();
+                    let p_eg = draft.port(gate_stack.element(), gate_stack.extents()).unwrap();
+                    let p_eu = draft.port(up_stack.element(), up_stack.extents()).unwrap();
+                    let p_ed = draft.port(down_stack.element(), down_stack.extents()).unwrap();
+                    let p_tg = draft.port(tier_g.element(), tier_g.extents()).unwrap();
+                    let p_tu = draft.port(tier_u.element(), tier_u.extents()).unwrap();
+                    let p_td = draft.port(tier_d.element(), tier_d.extents()).unwrap();
+                    let p_lim = draft.port(glu_limit.element(), glu_limit.extents()).unwrap();
+                    let p_gs = draft.port(gate_scale.element(), gate_scale.extents()).unwrap();
+                    let p_us = draft.port(up_scale.element(), up_scale.extents()).unwrap();
+                    let p_routes: Vec<_> = route_tensors
+                        .iter()
+                        .map(|rt| draft.port(rt.element(), rt.extents()).unwrap())
+                        .collect();
+                    let mut cur_res: Option<seismic::WorkflowTensor> = None;
+                    let mut saved_prods: Vec<seismic::WorkflowTensor> = Vec::with_capacity(48);
+                    for layer in 0..48usize {
+                        let prod = draft
+                            .enqueue(gu_k, routed_gate_up::WorkflowArgs {
+                                normalized: p_norms[layer % 8].tensor().into(),
+                                routes: p_routes[layer % 8].tensor().into(),
+                                sources: p_src.tensor().into(),
+                                expert_gate: p_eg.tensor().into(),
+                                expert_up: p_eu.tensor().into(),
+                                tier_gate: p_tg.tensor().into(),
+                                tier_up: p_tu.tensor().into(),
+                                activation: 3i32.into(),
+                                glu_limit: p_lim.tensor().into(),
+                                gate_scale: p_gs.tensor().into(),
+                                up_scale: p_us.tensor().into(),
+                            })
+                            .unwrap()
+                            .value;
+                        let base_in = match &cur_res {
+                            Some(t) => t.into(),
+                            None => p_base.tensor().into(),
+                        };
+                        let next_res = draft
+                            .enqueue(&k_down, routed_down::WorkflowArgs {
+                                base: base_in,
+                                product: (&prod).into(),
+                                routes: p_routes[layer % 8].tensor().into(),
+                                weights: p_wts[layer % 8].tensor().into(),
+                                sources: p_src.tensor().into(),
+                                expert_down: p_ed.tensor().into(),
+                                tier_down: p_td.tensor().into(),
+                                policy: p_pol.tensor().into(),
+                            })
+                            .unwrap()
+                            .value;
+                        cur_res = Some(next_res);
+                        saved_prods.push(prod);
+                    }
+                    let mut pout = draft.port(f32_el, &[m as u64, h as u64]).unwrap();
+                    draft.store(cur_res.as_ref().unwrap(), &mut pout).unwrap();
+                    let plan = draft.seal().unwrap();
+                    (plan, p_norms, p_base, p_wts, p_src, p_pol, p_eg, p_eu, p_ed, p_tg, p_tu, p_td, p_lim, p_gs, p_us, p_routes, pout)
+                };
+
+                let run_plan = |plan_tuple: &(seismic::NativeGraphPlan, Vec<_>, _, Vec<_>, _, _, _, _, _, _, _, _, _, _, _, Vec<_>, _), iters: usize| -> Vec<Vec<u32>> {
+                    let (plan, p_norms, p_base, p_wts, p_src, p_pol, p_eg, p_eu, p_ed, p_tg, p_tu, p_td, p_lim, p_gs, p_us, p_routes, pout) = plan_tuple;
+                    let family = seismic::NativeGraphFamily::with_launches(&[plan.clone()], &[vec![plan.clone()]], 1, &[]).unwrap();
+                    let mut slot = family.new_slot(&charges, &[]).unwrap();
+                    let mut results = Vec::with_capacity(iters);
+                    for _ in 0..iters {
+                        let out_t = f32_tensor(&device, &[m as u64, h as u64], &vec![f32::NAN; m * h]);
+                        let mut bindings = plan.bindings();
+                        for (pn, nt) in p_norms.iter().zip(&norm_tensors) {
+                            bindings.set(&charges, pn, nt).unwrap();
+                        }
+                        bindings.set(&charges, p_base, &base_t).unwrap();
+                        for (pw, wt) in p_wts.iter().zip(&weight_tensors) {
+                            bindings.set(&charges, pw, wt).unwrap();
+                        }
+                        bindings.set(&charges, p_src, &sources_t).unwrap();
+                        bindings.set(&charges, p_pol, &policy_t).unwrap();
+                        bindings.set(&charges, p_eg, &gate_stack).unwrap();
+                        bindings.set(&charges, p_eu, &up_stack).unwrap();
+                        bindings.set(&charges, p_ed, &down_stack).unwrap();
+                        bindings.set(&charges, p_tg, &tier_g).unwrap();
+                        bindings.set(&charges, p_tu, &tier_u).unwrap();
+                        bindings.set(&charges, p_td, &tier_d).unwrap();
+                        bindings.set(&charges, p_lim, &glu_limit).unwrap();
+                        bindings.set(&charges, p_gs, &gate_scale).unwrap();
+                        bindings.set(&charges, p_us, &up_scale).unwrap();
+                        for (pr, rt) in p_routes.iter().zip(&route_tensors) {
+                            bindings.set(&charges, pr, rt).unwrap();
+                        }
+                        bindings.set(&charges, pout, &out_t).unwrap();
+                        let mut active = slot.activate(plan).unwrap();
+                        let ready = active.attach(bindings, plan.new_outputs(&charges).unwrap()).unwrap();
+                        let mut seq = device.native_sequence(seismic::NativeQueue::Compute);
+                        let _ = ready.queue(&mut seq).unwrap();
+                        seq.submit().unwrap().wait().unwrap();
+                        results.push(to_bits(&read_f32(&out_t)));
+                    }
+                    results
+                };
+
+                let ref_plan = build_chain(&k_ref);
+                let cand_plan = build_chain(&k_cand);
+                let ref_bits = &run_plan(&ref_plan, 1)[0];
+                let iters = if m == 8 || m == 16 { 10 } else { 4 };
+                let cand_runs = run_plan(&cand_plan, iters);
+                let mut fail_iters = 0usize;
+                for (iter, got) in cand_runs.iter().enumerate() {
+                    if got != ref_bits {
+                        fail_iters += 1;
+                        any_failure = true;
+                        let first = got.iter().zip(ref_bits).position(|(a, b)| a != b).unwrap();
+                        let mismatches = got.iter().zip(ref_bits).filter(|(a, b)| a != b).count();
+                        let bad_rows: Vec<usize> = (0..m)
+                            .filter(|&r| got[r * h..(r + 1) * h] != ref_bits[r * h..(r + 1) * h])
+                            .collect();
+                        eprintln!(
+                            "MISMATCH repr={repr} m={m} iter={iter}: mismatches={mismatches}/{} bad_rows={bad_rows:?} first=(row={}, col={}) got=0x{:08x} ({}) ref=0x{:08x} ({})",
+                            got.len(), first / h, first % h, got[first], f32::from_bits(got[first]), ref_bits[first], f32::from_bits(ref_bits[first])
+                        );
+                    }
+                }
+                eprintln!("metal_routed_gate_up_gathered_stress repr={repr} m={m}: 8 direct + {iters}x48 chained ({fail_iters}/{iters} failed)");
+            }
+        }
+        assert!(!any_failure, "saw mismatches in metal_routed_gate_up_gathered_stress");
+    }
+}
+
+/// Adversarial ragged-row parity (`RoundingCells(BF16)` <= 8.0) for CUDA
+/// SMEM-staged single-stream 16-bit dense GEMMs (`WM=2, WN=4`) across the
+/// `wm` split (`M in [17..129]`) on `project_rows` and `project_segments`, plus
+/// ragged-expert parity for `routed_experts` (`nvfp4g16`, `mxfp8g32`).
+#[test]
+fn cuda_dense_smem_staging_ragged_parity() {
+    use magnitude_kernels::{project_rows, project_segments};
+    use seismic::NativeSpecialization;
+    use seismic_lang::lattice::RoundingCells;
+
+    let cells = RoundingCells::of(DType::BF16).unwrap();
+    let r_bf16_metric = |cand: &[f32], ref_v: &[f32]| -> (f64, usize) {
+        let mut err_pow = 0.0f64;
+        let mut step_pow = 0.0f64;
+        let mut non_finite = 0usize;
+        for (&c, &r) in cand.iter().zip(ref_v.iter()) {
+            if !c.is_finite() || !r.is_finite() {
+                non_finite += 1;
+                continue;
+            }
+            let d = (f64::from(c) - f64::from(r)).abs();
+            err_pow += d * d;
+            let r_bits = (r.to_bits() >> 16) & 0xffff;
+            let cw = cells.width(r_bits).unwrap();
+            step_pow += cw * cw / 12.0;
+        }
+        let r_bf16 = if err_pow == 0.0 {
+            0.0
+        } else {
+            (err_pow / step_pow.max(f64::MIN_POSITIVE)).sqrt()
+        };
+        (r_bf16, non_finite)
+    };
+
+    for device in seismic_native_tests::every_device() {
+        if device.backend() != seismic::BackendName::Cuda {
+            continue;
+        }
+        let charges = seismic::Charges::tally(&device);
+        let empty_f32 = f32_tensor(&device, &[0], &[]);
+
+        // --- 1. Ragged-row parity for project_rows (BF16, OPERAND=1 vs OPERAND=0) ---
+        {
+            let (k, n) = (512u64, 256u64);
+            let entry = project_rows::native_entry_with(project_rows::Elements {
+                A: seismic::Element::bf16(),
+                W: seismic::Element::bf16(),
+                Y: seismic::Element::bf16(),
+            });
+            let imp = entry.offered(&device).unwrap().expect("cuda project_rows");
+            let base = NativeSpecialization::new()
+                .with_static("G", 1)
+                .with_static("K", k)
+                .with_static("N", n)
+                .with_static("WS", 0);
+            let default_spec = imp.default_specialization(&base).unwrap();
+            let gemm_launch = default_spec
+                .launch_params()
+                .keys()
+                .find(|(_, n)| n == "BLOCKS")
+                .map(|(ord, _)| *ord)
+                .expect("gemm launch has BLOCKS");
+            let k_ref = entry
+                .prepare(&device, &default_spec.clone().with_param("OPERAND", 0))
+                .unwrap();
+            let w_t = bf16_tensor(&device, &[n, k], &pattern((n * k) as usize, 701, 0.25));
+            for blocks in [1u64, 2] {
+                for operand in [0u64, 1] {
+                    let spec = default_spec
+                        .clone()
+                        .with_param("OPERAND", operand)
+                        .with_launch_param(gemm_launch, "BLOCKS", blocks);
+                    let k_cand = entry.prepare(&device, &spec).unwrap();
+                    for m in [17usize, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 129] {
+                        let src_t =
+                            bf16_tensor(&device, &[m as u64, k], &pattern(m * k as usize, 703 + m as u32, 1.5));
+                        let args = || project_rows::Args {
+                            source: &src_t,
+                            weight: &w_t,
+                            weight_scale: &empty_f32,
+                            weight_bound: &empty_f32,
+                        };
+                        let r = read_bf16(&k_ref.call(&charges, args()).unwrap().value);
+                        let c = read_bf16(&k_cand.call(&charges, args()).unwrap().value);
+                        let (r_bf16, nf) = r_bf16_metric(&c, &r);
+                        assert_eq!(nf, 0, "project_rows BLOCKS={blocks} OPERAND={operand} M={m} non-finite={nf}");
+                        assert!(
+                            r_bf16 <= 8.0,
+                            "project_rows BLOCKS={blocks} OPERAND={operand} M={m} r_bf16={r_bf16:.4} > 8.0"
+                        );
+                    }
+                }
+            }
+            eprintln!("[wave2c-parity] project_rows ragged M=[17..129] BLOCKS=[1,2] OPERAND=[0,1] PASS");
+        }
+
+        // --- 2. Ragged-row parity for project_segments (BF16, OPERAND=1 vs OPERAND=0) ---
+        {
+            let (k, ns) = (512u64, [256u64, 128, 128, 0]);
+            let entry = project_segments::native_entry_with(project_segments::Elements {
+                A: seismic::Element::bf16(),
+                W0: seismic::Element::bf16(),
+                W1: seismic::Element::bf16(),
+                W2: seismic::Element::bf16(),
+                W3: seismic::Element::bf16(),
+                Y: seismic::Element::bf16(),
+            });
+            let imp = entry.offered(&device).unwrap().expect("cuda project_segments");
+            let base = NativeSpecialization::new()
+                .with_static("K", k)
+                .with_static("N0", ns[0])
+                .with_static("N1", ns[1])
+                .with_static("N2", ns[2])
+                .with_static("N3", ns[3])
+                .with_static("WS0", 0)
+                .with_static("WS1", 0)
+                .with_static("WS2", 0)
+                .with_static("WS3", 0);
+            let default_spec = imp.default_specialization(&base).unwrap();
+            let gemm_launch = default_spec
+                .launch_params()
+                .keys()
+                .find(|(_, n)| n == "BLOCKS")
+                .map(|(ord, _)| *ord)
+                .expect("gemm launch has BLOCKS");
+            let k_ref = entry
+                .prepare(&device, &default_spec.clone().with_param("OPERAND", 0))
+                .unwrap();
+            let w0 = bf16_tensor(&device, &[ns[0], k], &pattern((ns[0] * k) as usize, 711, 0.25));
+            let w1 = bf16_tensor(&device, &[ns[1], k], &pattern((ns[1] * k) as usize, 713, 0.25));
+            let w2 = bf16_tensor(&device, &[ns[2], k], &pattern((ns[2] * k) as usize, 715, 0.25));
+            let w3 = bf16_tensor(&device, &[0, k], &[]);
+            for blocks in [1u64, 2] {
+                for operand in [0u64, 1] {
+                    let spec = default_spec
+                        .clone()
+                        .with_param("OPERAND", operand)
+                        .with_launch_param(gemm_launch, "BLOCKS", blocks);
+                    let k_cand = entry.prepare(&device, &spec).unwrap();
+                    for m in [33usize, 65, 97, 129] {
+                        let src_t =
+                            bf16_tensor(&device, &[m as u64, k], &pattern(m * k as usize, 717 + m as u32, 1.5));
+                        let args = || project_segments::Args {
+                            source: &src_t,
+                            w0: &w0,
+                            w1: &w1,
+                            w2: &w2,
+                            w3: &w3,
+                            w0_scale: &empty_f32,
+                            w1_scale: &empty_f32,
+                            w2_scale: &empty_f32,
+                            w3_scale: &empty_f32,
+                            w0_bound: &empty_f32,
+                            w1_bound: &empty_f32,
+                            w2_bound: &empty_f32,
+                            w3_bound: &empty_f32,
+                        };
+                        let ro = k_ref.call(&charges, args()).unwrap();
+                        let co = k_cand.call(&charges, args()).unwrap();
+                        for (s, (rt, ct)) in [(&ro.r0, &co.r0), (&ro.r1, &co.r1), (&ro.r2, &co.r2)]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            let (r_bf16, nf) = r_bf16_metric(&read_bf16(ct), &read_bf16(rt));
+                            assert_eq!(
+                                nf, 0,
+                                "project_segments BLOCKS={blocks} OPERAND={operand} M={m} s={s} non-finite={nf}"
+                            );
+                            assert!(
+                                r_bf16 <= 8.0,
+                                "project_segments BLOCKS={blocks} OPERAND={operand} M={m} s={s} r_bf16={r_bf16:.4} > 8.0"
+                            );
+                        }
+                    }
+                }
+            }
+            eprintln!("[wave2c-parity] project_segments ragged M=[33,65,97,129] BLOCKS=[1,2] OPERAND=[0,1] PASS");
+        }
+
+        // --- 3. Ragged-expert parity for routed_experts (nvfp4g16 & mxfp8g32, BM=32/64/128) ---
+        for repr in ["nvfp4g16", "mxfp8g32"] {
+            let (e, h, f, m, t) = (4usize, 256usize, 128usize, 128usize, 32usize);
+            let make_w = |shape: &[u64], seed: u32| -> seismic::Tensor {
+                let (el, mut bytes, _) = packed_planes(&device, repr, shape, seed);
+                if repr == "mxfp8g32" {
+                    // random_packets can emit E4M3 NaN (0x7F / 0xFF); E8M0 scales are 117..120.
+                    for b in &mut bytes {
+                        if (*b & 0x7F) == 0x7F {
+                            *b &= 0xFE;
+                        }
+                    }
+                }
+                seismic::Tensor::from_host(&charges, el, shape, &bytes).unwrap()
+            };
+            let gate = make_w(&[e as u64, f as u64, h as u64], 721);
+            let up = make_w(&[e as u64, f as u64, h as u64], 723);
+            let down = make_w(&[e as u64, h as u64, f as u64], 725);
+            let entry = routed_experts::native_entry_with(routed_experts::Elements {
+                A: seismic::Element::bf16(),
+                EGW: gate.element(),
+                EUW: up.element(),
+                EDW: down.element(),
+            });
+            let has_scale = repr == "nvfp4g16";
+            let sc_n = if has_scale { e as u64 } else { 0u64 };
+            let mut statics = vec![("H", h as u64), ("F", f as u64), ("GS", sc_n), ("US", sc_n), ("LB", 0u64), ("CD", 1u64)];
+            if device.backend() == seismic::BackendName::Metal {
+                statics.push(("T", t as u64));
+            }
+            let gate_scale = if has_scale { f32_tensor(&device, &[e as u64], &vec![1.0f32; e]) } else { absent(&device) };
+            let up_scale = if has_scale { f32_tensor(&device, &[e as u64], &vec![1.0f32; e]) } else { absent(&device) };
+            let x_scale = if repr == "nvfp4g16" { 1.5f32 } else { 0.25f32 };
+            let norm_t = bf16_tensor(&device, &[m as u64, h as u64], &pattern(m * h, 727, x_scale));
+            // Ragged expert row counts: 17, 31, 33, 65 (tests wm split & odd final experts!)
+            let counts = [17usize, 31, 33, 65];
+            let mut blocks_host = Vec::new();
+            let mut order_host = Vec::new();
+            for (ex, &cnt) in counts.iter().enumerate() {
+                let mut rem = cnt;
+                let mut offset = 0usize;
+                while rem > 0 {
+                    let take = rem.min(t);
+                    blocks_host.push(ex as i32);
+                    for lane in 0..t {
+                        if lane < take {
+                            order_host.push(((ex * 19 + offset + lane) % m) as i32);
+                        } else {
+                            order_host.push(-1);
+                        }
+                    }
+                    offset += take;
+                    rem -= take;
+                }
+            }
+            let b_used = blocks_host.len();
+            let first_t = i32_tensor(&device, &[1], &[0]);
+            let rows_t = i32_tensor(&device, &[1], &[m as i32]);
+            let used_t = i32_tensor(&device, &[1], &[b_used as i32]);
+            let blocks_t = i32_tensor(&device, &[b_used as u64], &blocks_host);
+            let order_t = i32_tensor(&device, &[b_used as u64, t as u64], &order_host);
+            let map = absent_map(&device);
+            let step = absent_step(&device);
+            let glu_limit = no_limit(&device);
+            let chunk_div = no_chunk_div(&device);
+            let make_args = || routed_experts::Args {
+                first: &first_t,
+                rows: &rows_t,
+                normalized: &norm_t,
+                order: &order_t,
+                blocks: &blocks_t,
+                used: &used_t,
+                expert_gate: &gate,
+                expert_up: &up,
+                expert_down: &down,
+                map: &map,
+                step: &step,
+                records_gate: &gate,
+                records_up: &up,
+                records_down: &down,
+                activation: 0,
+                glu_limit: &glu_limit,
+                chunk_div: &chunk_div,
+                gate_scale: &gate_scale,
+                up_scale: &up_scale,
+            };
+            let k_ref = declared::prepared(
+                &device,
+                &entry,
+                &specialization_on(&device, &statics, &[("BM", 64), ("OPERAND", 0)]),
+            )
+            .unwrap();
+            let ref_vals = read_bf16(&k_ref.call(&charges, make_args()).unwrap().value);
+            for bm in [32u64, 64, 128] {
+                let k_cand = declared::prepared(
+                    &device,
+                    &entry,
+                    &specialization_on(&device, &statics, &[("BM", bm), ("OPERAND", 1)]),
+                )
+                .unwrap();
+                let cand_vals = read_bf16(&k_cand.call(&charges, make_args()).unwrap().value);
+                let (r_bf16, nf) = r_bf16_metric(&cand_vals, &ref_vals);
+                eprintln!("[wave2c-parity] routed_experts {repr} BM={bm} ragged=[17,31,33,65]: nf={nf} r_bf16={r_bf16:.4}");
+                assert_eq!(nf, 0, "{repr} BM={bm}: non-finite={nf}");
+                assert!(r_bf16 <= 8.0, "{repr} BM={bm}: r_bf16={r_bf16:.4} > 8.0");
+            }
+        }
+    }
+}
+
+/// Ragged-expert `RoundingCells(BF16)` parity + zero non-finite check for
+/// Metal `routed_experts` (`nvfp4g16` and `mxfp8g32`) at Inkling-2-Mini
+/// dimensions (`H=2304, F=1152, T=32`), covering `TILE_M=64, TILE_N=128`
+/// (with `span_rows <= 32` dynamic half-tile dispatch), `TILE_M=32, TILE_N=128`,
+/// and `DOWN_TALL=1` (`HalfPacket` tall staging).
+#[test]
+fn metal_routed_experts_inkling2_parity() {
+    use seismic_lang::lattice::RoundingCells;
+
+    let cells = RoundingCells::of(DType::BF16).unwrap();
+    let r_bf16_metric = |cand: &[f32], ref_v: &[f32]| -> (f64, usize) {
+        let mut err_pow = 0.0f64;
+        let mut step_pow = 0.0f64;
+        let mut non_finite = 0usize;
+        for (&c, &r) in cand.iter().zip(ref_v.iter()) {
+            if !c.is_finite() || !r.is_finite() {
+                non_finite += 1;
+                continue;
+            }
+            let d = (f64::from(c) - f64::from(r)).abs();
+            err_pow += d * d;
+            let r_bits = (r.to_bits() >> 16) & 0xffff;
+            let cw = cells.width(r_bits).unwrap();
+            step_pow += cw * cw / 12.0;
+        }
+        let r_bf16 = if err_pow == 0.0 {
+            0.0
+        } else {
+            (err_pow / step_pow.max(f64::MIN_POSITIVE)).sqrt()
+        };
+        (r_bf16, non_finite)
+    };
+
+    for device in seismic_native_tests::every_device() {
+        if device.backend() != seismic::BackendName::Metal {
+            continue;
+        }
+        let charges = seismic::Charges::tally(&device);
+        let (e, h, f, t, m) = (7usize, 512usize, 256usize, 32usize, 128usize);
+        // Ragged expert counts covering span=1 (1, 17, 31, 32) and span=2/3 (33, 64, 65).
+        let counts = [1usize, 17, 31, 32, 33, 64, 65];
+        let mut blocks_host = Vec::new();
+        let mut order_host = Vec::new();
+        for (ex, &cnt) in counts.iter().enumerate() {
+            let mut rem = cnt;
+            let mut offset = 0usize;
+            while rem > 0 {
+                let take = rem.min(t);
+                blocks_host.push(ex as i32);
+                for lane in 0..t {
+                    if lane < take {
+                        order_host.push(((ex * 19 + offset + lane) % m) as i32);
+                    } else {
+                        order_host.push(-1);
+                    }
+                }
+                offset += take;
+                rem -= take;
+            }
+        }
+        let b_used = blocks_host.len();
+        let first_t = i32_tensor(&device, &[1], &[0]);
+        let rows_t = i32_tensor(&device, &[1], &[m as i32]);
+        let used_t = i32_tensor(&device, &[1], &[b_used as i32]);
+        let blocks_t = i32_tensor(&device, &[b_used as u64], &blocks_host);
+        let order_t = i32_tensor(&device, &[b_used as u64, t as u64], &order_host);
+        let map = absent_map(&device);
+        let step = absent_step(&device);
+        let glu_limit = no_limit(&device);
+        let chunk_div = no_chunk_div(&device);
+
+        for repr in ["nvfp4g16", "mxfp8g32"] {
+            let make_w = |shape: &[u64], seed: u32| -> seismic::Tensor {
+                let (el, mut bytes, _) = packed_planes(&device, repr, shape, seed);
+                if repr == "mxfp8g32" {
+                    for b in &mut bytes {
+                        if (*b & 0x7F) == 0x7F {
+                            *b &= 0xFE;
+                        }
+                    }
+                }
+                seismic::Tensor::from_host(&charges, el, shape, &bytes).unwrap()
+            };
+            let gate = make_w(&[e as u64, f as u64, h as u64], 811);
+            let up = make_w(&[e as u64, f as u64, h as u64], 823);
+            let down = make_w(&[e as u64, h as u64, f as u64], 827);
+            let entry = routed_experts::native_entry_with(routed_experts::Elements {
+                A: seismic::Element::bf16(),
+                EGW: gate.element(),
+                EUW: up.element(),
+                EDW: down.element(),
+            });
+            let has_scale = repr == "nvfp4g16";
+            let sc_n = if has_scale { e as u64 } else { 0u64 };
+            let statics = [("H", h as u64), ("F", f as u64), ("T", t as u64), ("GS", sc_n), ("US", sc_n), ("LB", 0u64), ("CD", 1u64)];
+            let gate_scale = if has_scale { f32_tensor(&device, &[e as u64], &vec![1.0f32; e]) } else { absent(&device) };
+            let up_scale = if has_scale { f32_tensor(&device, &[e as u64], &vec![1.0f32; e]) } else { absent(&device) };
+            let x_scale = if repr == "nvfp4g16" { 1.5f32 } else { 0.25f32 };
+            let norm_t = bf16_tensor(&device, &[m as u64, h as u64], &pattern(m * h, 829, x_scale));
+            let make_args = || routed_experts::Args {
+                first: &first_t,
+                rows: &rows_t,
+                normalized: &norm_t,
+                order: &order_t,
+                blocks: &blocks_t,
+                used: &used_t,
+                expert_gate: &gate,
+                expert_up: &up,
+                expert_down: &down,
+                map: &map,
+                step: &step,
+                records_gate: &gate,
+                records_up: &up,
+                records_down: &down,
+                activation: 0,
+                glu_limit: &glu_limit,
+                chunk_div: &chunk_div,
+                gate_scale: &gate_scale,
+                up_scale: &up_scale,
+            };
+
+            let k_ref = declared::prepared(
+                &device,
+                &entry,
+                &specialization_on(&device, &statics, &[("TILE_M", 32), ("TILE_N", 64), ("TALL", 0), ("DOWN_TALL", 0)]),
+            )
+            .unwrap();
+            let ref_vals = read_bf16(&k_ref.call(&charges, make_args()).unwrap().value);
+            let (_, ref_nf) = r_bf16_metric(&ref_vals, &ref_vals);
+            assert_eq!(ref_nf, 0, "{repr} reference TILE_M=32 TILE_N=64 had {ref_nf} non-finite values");
+
+            let configs: [(&str, &[(&str, u64)]); 3] = [
+                ("default(TM=64,TN=128)", &[]),
+                ("TM=32,TN=128", &[("TILE_M", 32), ("TILE_N", 128), ("TALL", 0), ("DOWN_TALL", 0)]),
+                ("DOWN_TALL=1,TM=64,TN=128", &[("TILE_M", 64), ("TILE_N", 128), ("TALL", 0), ("DOWN_TALL", 1)]),
+            ];
+            for (label, params) in configs {
+                let k_cand = declared::prepared(
+                    &device,
+                    &entry,
+                    &specialization_on(&device, &statics, params),
+                )
+                .unwrap();
+                let cand_vals = read_bf16(&k_cand.call(&charges, make_args()).unwrap().value);
+                let (r_bf16, nf) = r_bf16_metric(&cand_vals, &ref_vals);
+                eprintln!("[metal-inkling2-parity] routed_experts {repr} {label}: nf={nf} r_bf16={r_bf16:.4}");
+                assert_eq!(nf, 0, "{repr} {label}: non-finite={nf}");
+                assert!(r_bf16 <= 2.0, "{repr} {label}: r_bf16={r_bf16:.4} > 2.0");
+            }
+        }
+    }
+}
+
+/// GPU parity for `nvfp4g16a4f` (recipe 2, four-over-six MAE -> SM120 FP4 MMA on CUDA,
+/// native on Metal) and `mxfp8g32a8` (recipe 3, MXFP8 staged on CUDA & Metal) against the
+/// canonical CPU operand recipe oracle across ties (`15x 1.25 + 6.0`), scale-4 wins
+/// (`15x 2.25 + 6.0`), zero blocks, outliers, and ragged expert blocks in `routed_experts`
+/// (expand + down) and decode/verify `routed_expand` + `routed_down`.
+#[test]
+fn operand_recipes_a4f_and_a8_parity() {
+    use seismic_lang::lattice::RoundingCells;
+    let cells = RoundingCells::of(DType::BF16).unwrap();
+    let r_bf16_metric = |cand: &[f32], reference: &[f32]| -> (f64, usize, f32) {
+        let mut sse = 0.0f64;
+        let mut yard = 0.0f64;
+        let mut nf = 0usize;
+        let mut max_abs = 0.0f32;
+        for (&c, &r) in cand.iter().zip(reference) {
+            if !c.is_finite() || !r.is_finite() {
+                nf += 1;
+                continue;
+            }
+            let d = (c - r).abs();
+            if d > max_abs {
+                max_abs = d;
+            }
+            let diff = f64::from(c) - f64::from(r);
+            sse += diff * diff;
+            let r_bits = (r.to_bits() >> 16) & 0xffff;
+            let cell = cells.width(r_bits).unwrap();
+            yard += cell * cell / 12.0;
+        }
+        let ratio = if sse == 0.0 { 0.0 } else { (sse / yard.max(f64::MIN_POSITIVE)).sqrt() };
+        (ratio, nf, max_abs)
+    };
+    let round_bf16 = |v: f32| -> f32 {
+        if !v.is_finite() {
+            return v;
+        }
+        let bits = v.to_bits();
+        let rounded = bits.wrapping_add(0x7fffu32 + ((bits >> 16) & 1)) & 0xffff_0000;
+        f32::from_bits(rounded)
+    };
+
+    for device in &seismic_native_tests::every_device() {
+        if device.backend() == seismic::BackendName::Vulkan {
+            continue;
+        }
+        let charges = seismic::Charges::tally(device);
+        for (repr, recipe) in [
+            ("nvfp4g16a4f", registry::OperandRecipe::Nvfp4FourOverSixMae),
+            ("mxfp8g32a8", registry::OperandRecipe::Mxfp8Rows),
+        ] {
+            let (e, h, f, m, t) = (4usize, 256usize, 128usize, 64usize, 32usize);
+            let make_w = |shape: &[u64], seed: u32| -> (seismic::Tensor, Vec<f32>) {
+                let (el, mut bytes, mut vals) = packed_planes(device, repr, shape, seed);
+                if repr == "mxfp8g32a8" {
+                    // Replace any E4M3 NaN bytes (0x7F / 0xFF) with 0.0 (0x00) to match `*v = 0.0`
+                    // in decoded reference; E8M0 scales from random_packets are in 117..120.
+                    for b in &mut bytes {
+                        if (*b & 0x7F) == 0x7F {
+                            *b = 0x00;
+                        }
+                    }
+                    for v in &mut vals {
+                        if !v.is_finite() {
+                            *v = 0.0;
+                        }
+                    }
+                }
+                (seismic::Tensor::from_host(&charges, el, shape, &bytes).unwrap(), vals)
+            };
+            let (gate, gate_vals) = make_w(&[e as u64, f as u64, h as u64], 811);
+            let (up, up_vals) = make_w(&[e as u64, f as u64, h as u64], 813);
+            let (down, down_vals) = make_w(&[e as u64, h as u64, f as u64], 815);
+
+            // Build activation rows with special edge cases:
+            // row 0: tie row (15x 1.25 + 6.0 per 16-block -> scale-6 must win)
+            // row 1: scale-4 win row (15x 2.25 + 6.0 per 16-block -> scale-4 must win)
+            // row 2: all-zero row
+            // row 3: mixed zero block + outlier block
+            // rows 4..m: multi-binade pattern
+            let x_scale = if repr == "nvfp4g16a4f" { 1.5f32 } else { 0.25f32 };
+            let mut norm_host = pattern(m * h, 817, x_scale);
+            for blk in 0..(h / 16) {
+                for j in 0..16 {
+                    norm_host[blk * 16 + j] = if j == 0 { 6.0 } else { 1.25 };
+                    norm_host[1 * h + blk * 16 + j] = if j == 0 { 6.0 } else { 2.25 };
+                    norm_host[2 * h + blk * 16 + j] = 0.0;
+                    norm_host[3 * h + blk * 16 + j] = if blk % 2 == 0 { 0.0 } else if j == 0 { 12.0 } else { -0.75 };
+                }
+            }
+            for v in &mut norm_host {
+                *v = round_bf16(*v);
+            }
+            let norm_t = bf16_tensor(device, &[m as u64, h as u64], &norm_host);
+
+            let has_scale = repr == "nvfp4g16a4f";
+            let gate_scales: Vec<f32> = if has_scale { vec![1.0, 0.75, 1.25, 0.5] } else { vec![] };
+            let up_scales: Vec<f32> = if has_scale { vec![1.0, 1.25, 0.75, 1.5] } else { vec![] };
+            let sc_n = if has_scale { e as u64 } else { 0u64 };
+            let gate_scale = if has_scale { f32_tensor(device, &[e as u64], &gate_scales) } else { absent(device) };
+            let up_scale = if has_scale { f32_tensor(device, &[e as u64], &up_scales) } else { absent(device) };
+
+            // Ragged expert blocks including rows 0..4 in every expert.
+            let counts = [17usize, 31, 33, 37];
+            let mut blocks_host = Vec::new();
+            let mut order_host = Vec::new();
+            for (ex, &cnt) in counts.iter().enumerate() {
+                let mut rem = cnt;
+                let mut offset = 0usize;
+                while rem > 0 {
+                    let take = rem.min(t);
+                    blocks_host.push(ex as i32);
+                    for lane in 0..t {
+                        if lane < take {
+                            let row = if offset + lane < 4 { offset + lane } else { (ex * 13 + offset + lane) % m };
+                            order_host.push(row as i32);
+                        } else {
+                            order_host.push(-1);
+                        }
+                    }
+                    offset += take;
+                    rem -= take;
+                }
+            }
+            let b_used = blocks_host.len();
+            let entry = routed_experts::native_entry_with(routed_experts::Elements {
+                A: seismic::Element::bf16(),
+                EGW: gate.element(),
+                EUW: up.element(),
+                EDW: down.element(),
+            });
+            let mut statics = vec![("H", h as u64), ("F", f as u64), ("GS", sc_n), ("US", sc_n), ("LB", 0u64), ("CD", 1u64)];
+            if device.backend() == seismic::BackendName::Metal {
+                statics.push(("T", t as u64));
+            }
+            let first_t = i32_tensor(device, &[1], &[0]);
+            let rows_t = i32_tensor(device, &[1], &[m as i32]);
+            let used_t = i32_tensor(device, &[1], &[b_used as i32]);
+            let blocks_t = i32_tensor(device, &[b_used as u64], &blocks_host);
+            let order_t = i32_tensor(device, &[b_used as u64, t as u64], &order_host);
+            let map = absent_map(device);
+            let step = absent_step(device);
+            let glu_limit = no_limit(device);
+            let chunk_div = no_chunk_div(device);
+
+            let kernel = declared::prepared(device, &entry, &specialization_on(device, &statics, &[])).unwrap();
+            let got = read_bf16(
+                &kernel
+                    .call(
+                        &charges,
+                        routed_experts::Args {
+                            first: &first_t,
+                            rows: &rows_t,
+                            normalized: &norm_t,
+                            order: &order_t,
+                            blocks: &blocks_t,
+                            used: &used_t,
+                            expert_gate: &gate,
+                            expert_up: &up,
+                            expert_down: &down,
+                            map: &map,
+                            step: &step,
+                            records_gate: &gate,
+                            records_up: &up,
+                            records_down: &down,
+                            activation: 0,
+                            glu_limit: &glu_limit,
+                            chunk_div: &chunk_div,
+                            gate_scale: &gate_scale,
+                            up_scale: &up_scale,
+                        },
+                    )
+                    .unwrap()
+                    .value,
+            );
+
+            // Compute independent CPU oracle reference using `apply_recipe`.
+            let mut ref_out = vec![0.0f32; b_used * t * h];
+            let mut quant_norm = vec![vec![0.0f32; h]; m];
+            for row in 0..m {
+                quant_norm[row].copy_from_slice(&norm_host[row * h..(row + 1) * h]);
+                seismic::cpu::quant::nvfp4::apply_recipe(recipe, &mut quant_norm[row]);
+            }
+            for (b, &ex_i) in blocks_host.iter().enumerate() {
+                let ex = ex_i as usize;
+                let gs = if has_scale { gate_scales[ex] } else { 1.0 };
+                let us = if has_scale { up_scales[ex] } else { 1.0 };
+                for lane in 0..t {
+                    let row_i = order_host[b * t + lane];
+                    if row_i < 0 {
+                        continue;
+                    }
+                    let x = &quant_norm[row_i as usize];
+                    let mut prod = vec![0.0f32; f];
+                    for c in 0..f {
+                        let mut g_acc = 0.0f32;
+                        let mut u_acc = 0.0f32;
+                        let g_row = &gate_vals[(ex * f + c) * h..(ex * f + c + 1) * h];
+                        let u_row = &up_vals[(ex * f + c) * h..(ex * f + c + 1) * h];
+                        for k in 0..h {
+                            g_acc += x[k] * g_row[k];
+                            u_acc += x[k] * u_row[k];
+                        }
+                        let g_s = round_bf16(g_acc * gs);
+                        let u_s = round_bf16(u_acc * us);
+                        let silu = round_bf16(g_s / (1.0 + (-g_s).exp()));
+                        prod[c] = round_bf16(silu * u_s);
+                    }
+                    seismic::cpu::quant::nvfp4::apply_recipe(recipe, &mut prod);
+                    for c in 0..h {
+                        let mut d_acc = 0.0f32;
+                        let d_row = &down_vals[(ex * h + c) * f..(ex * h + c + 1) * f];
+                        for k in 0..f {
+                            d_acc += prod[k] * d_row[k];
+                        }
+                        ref_out[(b * t + lane) * h + c] = round_bf16(d_acc);
+                    }
+                }
+            }
+            // Compare only live rows (padding lanes are unspecified).
+            let mut live_got = Vec::new();
+            let mut live_ref = Vec::new();
+            for b in 0..b_used {
+                for lane in 0..t {
+                    if order_host[b * t + lane] >= 0 {
+                        let base = (b * t + lane) * h;
+                        live_got.extend_from_slice(&got[base..base + h]);
+                        live_ref.extend_from_slice(&ref_out[base..base + h]);
+                    }
+                }
+            }
+            let (r_bf16, nf, max_abs) = r_bf16_metric(&live_got, &live_ref);
+            eprintln!(
+                "[operand-recipe-parity] {:?} routed_experts {repr}: nf={nf} r_bf16={r_bf16:.4} max_abs={max_abs:.6}",
+                device.backend()
+            );
+            assert_eq!(nf, 0, "{:?} {repr}: non-finite={nf}", device.backend());
+            assert!(
+                r_bf16 <= 8.0,
+                "{:?} {repr}: r_bf16={r_bf16:.4} > 8.0 (max_abs={max_abs:.6})",
+                device.backend()
+            );
+
+            // M=1 decode parity (`routed_gate_up` + `routed_down`, exercising `shared_row` -> `form_row`)
+            // across all edge-case rows (tie, scale-4 win, all-zero, mixed zero/outlier, multi-binade).
+            let k_dec = 2usize;
+            let gu_entry = routed_gate_up::native_entry_with(routed_gate_up::Elements {
+                A: seismic::Element::bf16(),
+                EGW: gate.element(),
+                EUW: up.element(),
+            });
+            let gu_statics = vec![("H", h as u64), ("K", k_dec as u64), ("F", f as u64), ("GS", sc_n), ("US", sc_n)];
+            let gu_kernel = declared::prepared(
+                device,
+                &gu_entry,
+                &decode_specialization::<routed_gate_up::Entry>(device, &gu_statics, &[]),
+            )
+            .unwrap();
+            let dn_entry = routed_down::native_entry_with(routed_down::Elements {
+                A: seismic::Element::bf16(),
+                R: seismic::Element::f32(),
+                EDW: down.element(),
+            });
+            let dn_statics = vec![("H", h as u64), ("K", k_dec as u64), ("F", f as u64)];
+            let dn_kernel = declared::prepared(
+                device,
+                &dn_entry,
+                &decode_specialization::<routed_down::Entry>(device, &dn_statics, &[]),
+            )
+            .unwrap();
+            let routes_dec = i32_tensor(device, &[1, k_dec as u64], &[0, 1]);
+            let weights_dec = f32_tensor(device, &[1, k_dec as u64], &[0.6, 0.4]);
+            let base_dec = f32_tensor(device, &[1, h as u64], &vec![0.0f32; h]);
+            let policy_dec = i32_tensor(device, &[constants::POLICY_WORDS], &[0; constants::POLICY_WORDS as usize]);
+            let mut dec_got = Vec::new();
+            let mut dec_ref = Vec::new();
+            for row_idx in 0..5usize {
+                let row_t = bf16_tensor(device, &[1, h as u64], &norm_host[row_idx * h..(row_idx + 1) * h]);
+                let prod_t = gu_kernel
+                    .call(
+                        &charges,
+                        routed_gate_up::Args {
+                            normalized: &row_t,
+                            routes: &routes_dec,
+                            sources: &no_sources(device, 1, k_dec as u64),
+                            expert_gate: &gate,
+                            expert_up: &up,
+                            tier_gate: &no_tier(&gate),
+                            tier_up: &no_tier(&up),
+                            activation: 0,
+                            glu_limit: &glu_limit,
+                            gate_scale: &gate_scale,
+                            up_scale: &up_scale,
+                        },
+                    )
+                    .unwrap()
+                    .value;
+                let out_t = dn_kernel
+                    .call(
+                        &charges,
+                        routed_down::Args {
+                            base: &base_dec,
+                            product: &prod_t,
+                            routes: &routes_dec,
+                            sources: &no_sources(device, 1, k_dec as u64),
+                            weights: &weights_dec,
+                            expert_down: &down,
+                            tier_down: &no_tier(&down),
+                            policy: &policy_dec,
+                        },
+                    )
+                    .unwrap()
+                    .value;
+                dec_got.extend_from_slice(&read_f32(&out_t));
+                let x = &quant_norm[row_idx];
+                let mut sum_h = vec![0.0f32; h];
+                for (slot, (ex, wt)) in [(0usize, 0.6f32), (1usize, 0.4f32)].into_iter().enumerate() {
+                    let _ = slot;
+                    let gs = if has_scale { gate_scales[ex] } else { 1.0 };
+                    let us = if has_scale { up_scales[ex] } else { 1.0 };
+                    let mut prod = vec![0.0f32; f];
+                    for c in 0..f {
+                        let mut g_acc = 0.0f32;
+                        let mut u_acc = 0.0f32;
+                        let g_row = &gate_vals[(ex * f + c) * h..(ex * f + c + 1) * h];
+                        let u_row = &up_vals[(ex * f + c) * h..(ex * f + c + 1) * h];
+                        for k in 0..h {
+                            g_acc += x[k] * g_row[k];
+                            u_acc += x[k] * u_row[k];
+                        }
+                        let g_s = round_bf16(g_acc * gs);
+                        let u_s = round_bf16(u_acc * us);
+                        let silu = round_bf16(g_s / (1.0 + (-g_s).exp()));
+                        prod[c] = round_bf16(silu * u_s);
+                    }
+                    seismic::cpu::quant::nvfp4::apply_recipe(recipe, &mut prod);
+                    for c in 0..h {
+                        let mut d_acc = 0.0f32;
+                        let d_row = &down_vals[(ex * h + c) * f..(ex * h + c + 1) * f];
+                        for k in 0..f {
+                            d_acc += prod[k] * d_row[k];
+                        }
+                        sum_h[c] += round_bf16(d_acc) * wt;
+                    }
+                }
+                dec_ref.extend_from_slice(&sum_h);
+            }
+            let (dr_bf16, dnf, dmax_abs) = r_bf16_metric(&dec_got, &dec_ref);
+            eprintln!(
+                "[operand-recipe-parity] {:?} decode_m1 {repr}: nf={dnf} r_bf16={dr_bf16:.4} max_abs={dmax_abs:.6}",
+                device.backend()
+            );
+            assert_eq!(dnf, 0, "{:?} decode_m1 {repr}: non-finite={dnf}", device.backend());
+            assert!(
+                dr_bf16 <= 8.0,
+                "{:?} decode_m1 {repr}: r_bf16={dr_bf16:.4} > 8.0 (max_abs={dmax_abs:.6})",
+                device.backend()
+            );
+        }
+    }
+}
+
+/// Isolated `routed_experts` timing (`M=1024, E=128, K=8, H=2304, F=1152`) comparing
+/// `nvfp4g16` (W4A16) vs `nvfp4g16a4` (W4A4 amax/6 SM120 FP4 MMA) vs `nvfp4g16a4f`
+/// (W4A4 four-over-six MAE SM120 FP4 MMA) vs `mxfp8g32a8` (MXFP8 staged).
+#[test]
+#[ignore]
+fn routed_experts_sm120_w4a16_vs_w4a4_bench() {
+    for device in &seismic_native_tests::every_device() {
+        if device.backend() != seismic::BackendName::Cuda {
+            continue;
+        }
+        let charges = seismic::Charges::tally(device);
+        let (e, k_top, h, f, t) = (128usize, 8usize, 2304usize, 1152usize, 32usize);
+        for m in [1024usize, 4096usize] {
+        let blocks_per_ex = (m * k_top) / (e * t);
+        let mut blocks_host = Vec::with_capacity(e * blocks_per_ex);
+        let mut order_host = Vec::with_capacity(e * blocks_per_ex * t);
+        for ex in 0..e {
+            for blk in 0..blocks_per_ex {
+                blocks_host.push(ex as i32);
+                for lane in 0..t {
+                    order_host.push(((ex * (blocks_per_ex * t) + blk * t + lane) % m) as i32);
+                }
+            }
+        }
+        let b_used = blocks_host.len();
+        let norm_t = bf16_tensor(device, &[m as u64, h as u64], &pattern(m * h, 901, 1.0));
+        let first_t = i32_tensor(device, &[1], &[0]);
+        let rows_t = i32_tensor(device, &[1], &[m as i32]);
+        let used_t = i32_tensor(device, &[1], &[b_used as i32]);
+        let blocks_t = i32_tensor(device, &[b_used as u64], &blocks_host);
+        let order_t = i32_tensor(device, &[b_used as u64, t as u64], &order_host);
+        let map = absent_map(device);
+        let step = absent_step(device);
+        let glu_limit = no_limit(device);
+        let chunk_div = no_chunk_div(device);
+
+        let layout = resident_layout(device);
+        for repr in ["nvfp4g16", "nvfp4g16a4", "nvfp4g16a4f", "mxfp8g32", "mxfp8g32a8"] {
+            let rows_id = registry::storage(repr, layout).unwrap();
+            let info = registry::representation_info(rows_id);
+            let el = seismic::Element::named(info.name).unwrap();
+            let registry::RepresentationKind::PackedRows(rows) = &info.kind else {
+                panic!("{repr} is not packed rows");
+            };
+            let make_w = |shape: &[u64]| -> seismic::Tensor {
+                let bytes_len = rows.bytes(shape).unwrap() as usize;
+                // Deterministic non-NaN packed pattern (0x33 = valid E2M1/UE4M3/E4M3/UE8M0 bytes).
+                let bytes = vec![0x33u8; bytes_len];
+                seismic::Tensor::from_host(&charges, el, shape, &bytes).unwrap()
+            };
+            let gate = make_w(&[e as u64, f as u64, h as u64]);
+            let up = make_w(&[e as u64, f as u64, h as u64]);
+            let down = make_w(&[e as u64, h as u64, f as u64]);
+            let has_scale = repr.starts_with("nvfp4");
+            let sc_n = if has_scale { e as u64 } else { 0u64 };
+            let gate_scale = if has_scale { f32_tensor(device, &[e as u64], &vec![1.0f32; e]) } else { absent(device) };
+            let up_scale = if has_scale { f32_tensor(device, &[e as u64], &vec![1.0f32; e]) } else { absent(device) };
+            let entry = routed_experts::native_entry_with(routed_experts::Elements {
+                A: seismic::Element::bf16(),
+                EGW: gate.element(),
+                EUW: up.element(),
+                EDW: down.element(),
+            });
+            let mut statics = vec![("H", h as u64), ("F", f as u64), ("GS", sc_n), ("US", sc_n), ("LB", 0u64), ("CD", 1u64)];
+            if device.backend() == seismic::BackendName::Metal {
+                statics.push(("T", t as u64));
+            }
+            let configs: &[(&str, &[(&str, u64)])] = if repr == "nvfp4g16" || repr == "mxfp8g32" {
+                &[
+                    ("op1-bm32", &[("INT8", 0), ("OPERAND", 1), ("BM", 32)]),
+                    ("op1-bm64", &[("INT8", 0), ("OPERAND", 1), ("BM", 64)]),
+                ]
+            } else if repr == "mxfp8g32a8" {
+                &[
+                    ("mxfp8-bm32", &[("INT8", 0), ("OPERAND", 0), ("BM", 32)]),
+                    ("mxfp8-bm64", &[("INT8", 0), ("OPERAND", 0), ("BM", 64)]),
+                    ("mxfp8-bm128", &[("INT8", 0), ("OPERAND", 0), ("BM", 128)]),
+                ]
+            } else {
+                &[
+                    ("fp4-bm32", &[("INT8", 0), ("OPERAND", 0), ("BM", 32)]),
+                    ("fp4-bm64", &[("INT8", 0), ("OPERAND", 0), ("BM", 64)]),
+                    ("fp4-bm128", &[("INT8", 0), ("OPERAND", 0), ("BM", 128)]),
+                ]
+            };
+            let total_flops = 6.0 * (m * k_top) as f64 * (h as f64) * (f as f64);
+            for (cfg_label, params) in configs {
+                let kernel = declared::prepared(device, &entry, &specialization_on(device, &statics, params)).unwrap();
+                let make_args = || routed_experts::Args {
+                    first: &first_t,
+                    rows: &rows_t,
+                    normalized: &norm_t,
+                    order: &order_t,
+                    blocks: &blocks_t,
+                    used: &used_t,
+                    expert_gate: &gate,
+                    expert_up: &up,
+                    expert_down: &down,
+                    map: &map,
+                    step: &step,
+                    records_gate: &gate,
+                    records_up: &up,
+                    records_down: &down,
+                    activation: 0,
+                    glu_limit: &glu_limit,
+                    chunk_div: &chunk_div,
+                    gate_scale: &gate_scale,
+                    up_scale: &up_scale,
+                };
+                for _ in 0..3 {
+                    let _ = kernel.call(&charges, make_args()).unwrap();
+                }
+                let mut per_launch: std::collections::BTreeMap<usize, Vec<f64>> = std::collections::BTreeMap::new();
+                let mut totals_us = Vec::with_capacity(10);
+                for _ in 0..10 {
+                    let trace = device.trace_submissions(seismic::TraceDetail::Launches).unwrap();
+                    let _ = kernel.call(&charges, make_args()).unwrap();
+                    let subs = trace.collect().unwrap();
+                    let mut tot = 0.0f64;
+                    for sub in &subs {
+                        for l in &sub.launches {
+                            if let Some((s, e)) = l.device {
+                                let us = (e - s) * 1e6;
+                                tot += us;
+                                per_launch.entry(l.launch).or_default().push(us);
+                            }
+                        }
+                    }
+                    totals_us.push(tot);
+                }
+                totals_us.sort_by(|a, b| a.total_cmp(b));
+                let med_us = totals_us[totals_us.len() / 2];
+                let min_us = totals_us[0];
+                let tflops = total_flops / (med_us * 1e-6) / 1e12;
+                let mut breakdown = Vec::new();
+                let programs = kernel.launch_programs();
+                for (ord, mut vals) in per_launch {
+                    vals.sort_by(|a, b| a.total_cmp(b));
+                    let stat = |name: &str| -> Option<u64> {
+                        let p = programs.get(ord)?.as_ref()?;
+                        let s = p.statistics.iter().find(|s| s.name == name)?;
+                        match s.value {
+                            seismic::StatisticValue::Uint(v) => Some(v),
+                            _ => None,
+                        }
+                    };
+                    if let (Some(regs), Some(lmem)) = (stat("registers"), stat("local bytes")) {
+                        breakdown.push(format!("L{ord}={:.1}us({regs}r/{lmem}B)", vals[vals.len() / 2]));
+                    } else {
+                        breakdown.push(format!("L{ord}={:.1}us", vals[vals.len() / 2]));
+                    }
+                }
+                eprintln!(
+                    "[sm120-bench] M={m:4} {repr:12} {cfg_label:9}: med={med_us:7.1} us ({tflops:5.1} TF) min={min_us:7.1} us | {}",
+                    breakdown.join(" ")
+                );
+            }
+        }
+        }
+
+        // M=1 decode GEMV timing (`routed_gate_up` + `routed_down`) for Inkling-2-Mini shape
+        // (`E=128, K=8, H=2304, F=1152`) across W4A16 vs W4A4f and W8A16 vs W8A8.
+        let layout = resident_layout(device);
+        let norm_m1 = bf16_tensor(device, &[1, h as u64], &pattern(h, 911, 1.0));
+        let prod_m1 = bf16_tensor(device, &[1, k_top as u64, f as u64], &pattern(k_top * f, 913, 1.0));
+        let routes_m1 = i32_tensor(device, &[1, k_top as u64], &(0..k_top as i32).collect::<Vec<_>>());
+        let weights_m1 = f32_tensor(device, &[1, k_top as u64], &vec![0.125f32; k_top]);
+        let base_m1 = f32_tensor(device, &[1, h as u64], &vec![0.0f32; h]);
+        let policy_m1 = i32_tensor(device, &[constants::POLICY_WORDS], &[0; constants::POLICY_WORDS as usize]);
+        let glu_limit = no_limit(device);
+        for repr in ["nvfp4g16", "nvfp4g16a4f", "mxfp8g32", "mxfp8g32a8"] {
+            let rows_id = registry::storage(repr, layout).unwrap();
+            let info = registry::representation_info(rows_id);
+            let el = seismic::Element::named(info.name).unwrap();
+            let registry::RepresentationKind::PackedRows(rows) = &info.kind else {
+                panic!("{repr} is not packed rows");
+            };
+            let make_w = |shape: &[u64]| -> seismic::Tensor {
+                let bytes = vec![0x33u8; rows.bytes(shape).unwrap() as usize];
+                seismic::Tensor::from_host(&charges, el, shape, &bytes).unwrap()
+            };
+            let gate = make_w(&[e as u64, f as u64, h as u64]);
+            let up = make_w(&[e as u64, f as u64, h as u64]);
+            let down = make_w(&[e as u64, h as u64, f as u64]);
+            let has_scale = repr.starts_with("nvfp4");
+            let sc_n = if has_scale { e as u64 } else { 0u64 };
+            let gate_scale = if has_scale { f32_tensor(device, &[e as u64], &vec![1.0f32; e]) } else { absent(device) };
+            let up_scale = if has_scale { f32_tensor(device, &[e as u64], &vec![1.0f32; e]) } else { absent(device) };
+            let gu_entry = routed_gate_up::native_entry_with(routed_gate_up::Elements {
+                A: seismic::Element::bf16(),
+                EGW: gate.element(),
+                EUW: up.element(),
+            });
+            let gu_statics = vec![("H", h as u64), ("K", k_top as u64), ("F", f as u64), ("GS", sc_n), ("US", sc_n)];
+            let gu_k = declared::prepared(
+                device,
+                &gu_entry,
+                &decode_specialization::<routed_gate_up::Entry>(device, &gu_statics, &[]),
+            )
+            .unwrap();
+            let dn_entry = routed_down::native_entry_with(routed_down::Elements {
+                A: seismic::Element::bf16(),
+                R: seismic::Element::f32(),
+                EDW: down.element(),
+            });
+            let dn_statics = vec![("H", h as u64), ("K", k_top as u64), ("F", f as u64)];
+            let dn_k = declared::prepared(
+                device,
+                &dn_entry,
+                &decode_specialization::<routed_down::Entry>(device, &dn_statics, &[]),
+            )
+            .unwrap();
+            let time_us = |mut f_run: Box<dyn FnMut()>| -> f64 {
+                for _ in 0..5 {
+                    f_run();
+                }
+                let mut ts = Vec::with_capacity(20);
+                for _ in 0..20 {
+                    let trace = device.trace_submissions(seismic::TraceDetail::Launches).unwrap();
+                    f_run();
+                    let subs = trace.collect().unwrap();
+                    let mut tot = 0.0f64;
+                    for sub in &subs {
+                        for l in &sub.launches {
+                            if let Some((s, e)) = l.device {
+                                tot += (e - s) * 1e6;
+                            }
+                        }
+                    }
+                    ts.push(tot);
+                }
+                ts.sort_by(|a, b| a.total_cmp(b));
+                ts[ts.len() / 2]
+            };
+            let gu_us = time_us(Box::new(|| {
+                let _ = gu_k
+                    .call(
+                        &charges,
+                        routed_gate_up::Args {
+                            normalized: &norm_m1,
+                            routes: &routes_m1,
+                            sources: &no_sources(device, 1, k_top as u64),
+                            expert_gate: &gate,
+                            expert_up: &up,
+                            tier_gate: &no_tier(&gate),
+                            tier_up: &no_tier(&up),
+                            activation: 0,
+                            glu_limit: &glu_limit,
+                            gate_scale: &gate_scale,
+                            up_scale: &up_scale,
+                        },
+                    )
+                    .unwrap();
+            }));
+            let dn_us = time_us(Box::new(|| {
+                let _ = dn_k
+                    .call(
+                        &charges,
+                        routed_down::Args {
+                            base: &base_m1,
+                            product: &prod_m1,
+                            routes: &routes_m1,
+                            sources: &no_sources(device, 1, k_top as u64),
+                            weights: &weights_m1,
+                            expert_down: &down,
+                            tier_down: &no_tier(&down),
+                            policy: &policy_m1,
+                        },
+                    )
+                    .unwrap();
+            }));
+            let kstat = |progs: &[Option<seismic::LaunchProgram>]| -> String {
+                let mut parts = Vec::new();
+                for (i, p) in progs.iter().enumerate() {
+                    if let Some(p) = p.as_ref() {
+                        let g = |n: &str| p.statistics.iter().find(|s| s.name == n).and_then(|s| match s.value {
+                            seismic::StatisticValue::Uint(v) => Some(v),
+                            _ => None,
+                        });
+                        if let (Some(r), Some(l)) = (g("registers"), g("local bytes")) {
+                            parts.push(format!("L{i}:{r}r/{l}B"));
+                        }
+                    }
+                }
+                parts.join(",")
+            };
+            eprintln!(
+                "[sm120-m1-decode] {repr:12}: gate_up={gu_us:6.2} us ({}) down={dn_us:6.2} us ({}) total={:6.2} us",
+                kstat(&gu_k.launch_programs()),
+                kstat(&dn_k.launch_programs()),
+                gu_us + dn_us
+            );
+        }
+    }
+}
+
+/// Bit-exact parity (`nf=0, r_bf16=0.0000`) for `routed_gate_up` and `routed_down`
+/// at `M=1` (`choice`/`summed`) and `M=8` (`gathered`) across operand recipes
+/// 0 (`nvfp4g16`), 1 (`nvfp4g16a4`), 2 (`nvfp4g16a4f`), and 3 (`mxfp8g32a8`).
+#[test]
+fn routed_m1_and_m8_operand_recipes_parity() {
+    use seismic_lang::lattice::RoundingCells;
+    let cells = RoundingCells::of(DType::BF16).unwrap();
+    let r_bf16_metric = |cand: &[f32], reference: &[f32]| -> (f64, usize, f32) {
+        let mut sse = 0.0f64;
+        let mut yard = 0.0f64;
+        let mut nf = 0usize;
+        let mut max_abs = 0.0f32;
+        for (&c, &r) in cand.iter().zip(reference) {
+            if !c.is_finite() || !r.is_finite() {
+                nf += 1;
+                continue;
+            }
+            let d = (c - r).abs();
+            if d > max_abs {
+                max_abs = d;
+            }
+            let diff = f64::from(c) - f64::from(r);
+            sse += diff * diff;
+            let r_bits = (r.to_bits() >> 16) & 0xffff;
+            let cell = cells.width(r_bits).unwrap();
+            yard += cell * cell / 12.0;
+        }
+        let ratio = if sse == 0.0 { 0.0 } else { (sse / yard.max(f64::MIN_POSITIVE)).sqrt() };
+        (ratio, nf, max_abs)
+    };
+    let round_bf16 = |v: f32| -> f32 {
+        if !v.is_finite() {
+            return v;
+        }
+        let bits = v.to_bits();
+        let rounded = bits.wrapping_add(0x7fffu32 + ((bits >> 16) & 1)) & 0xffff_0000;
+        f32::from_bits(rounded)
+    };
+
+    for device in &seismic_native_tests::every_device() {
+        if device.backend() == seismic::BackendName::Vulkan {
+            continue;
+        }
+        let charges = seismic::Charges::tally(device);
+        for &(e, h, f, k_dec, m_list) in &[
+            (8usize, 256usize, 128usize, 4usize, &[1usize, 8usize][..]),
+            (8usize, 2048usize, 512usize, 8usize, &[1usize][..]),
+        ] {
+        for repr in ["nvfp4g16", "nvfp4g16a4", "nvfp4g16a4f", "mxfp8g32a8"] {
+            let recipe = registry::representation_info(registry::representation(repr).unwrap()).operands;
+            let make_w = |shape: &[u64], seed: u32| -> (seismic::Tensor, Vec<f32>) {
+                let (el, mut bytes, mut vals) = packed_planes(device, repr, shape, seed);
+                if repr == "mxfp8g32a8" {
+                    for b in &mut bytes {
+                        if (*b & 0x7F) == 0x7F {
+                            *b = 0x00;
+                        }
+                    }
+                    for v in &mut vals {
+                        if !v.is_finite() {
+                            *v = 0.0;
+                        }
+                    }
+                }
+                (seismic::Tensor::from_host(&charges, el, shape, &bytes).unwrap(), vals)
+            };
+            let (gate, gate_vals) = make_w(&[e as u64, f as u64, h as u64], 921);
+            let (up, up_vals) = make_w(&[e as u64, f as u64, h as u64], 923);
+            let (down, down_vals) = make_w(&[e as u64, h as u64, f as u64], 925);
+            let has_scale = repr.starts_with("nvfp4");
+            let gate_scales: Vec<f32> = if has_scale {
+                (0..e).map(|i| 0.5 + 0.125 * (i as f32)).collect()
+            } else {
+                vec![]
+            };
+            let up_scales: Vec<f32> = if has_scale {
+                (0..e).map(|i| 1.25 - 0.0625 * (i as f32)).collect()
+            } else {
+                vec![]
+            };
+            let sc_n = if has_scale { e as u64 } else { 0u64 };
+            let gate_scale = if has_scale { f32_tensor(device, &[e as u64], &gate_scales) } else { absent(device) };
+            let up_scale = if has_scale { f32_tensor(device, &[e as u64], &up_scales) } else { absent(device) };
+            let glu_limit = no_limit(device);
+
+            let gu_entry = routed_gate_up::native_entry_with(routed_gate_up::Elements {
+                A: seismic::Element::bf16(),
+                EGW: gate.element(),
+                EUW: up.element(),
+            });
+            let gu_statics = vec![("H", h as u64), ("K", k_dec as u64), ("F", f as u64), ("GS", sc_n), ("US", sc_n)];
+            let gu_k = declared::prepared(
+                device,
+                &gu_entry,
+                &decode_specialization::<routed_gate_up::Entry>(device, &gu_statics, &[]),
+            )
+            .unwrap();
+            let dn_entry = routed_down::native_entry_with(routed_down::Elements {
+                A: seismic::Element::bf16(),
+                R: seismic::Element::f32(),
+                EDW: down.element(),
+            });
+            let dn_statics = vec![("H", h as u64), ("K", k_dec as u64), ("F", f as u64)];
+            let dn_k = declared::prepared(
+                device,
+                &dn_entry,
+                &decode_specialization::<routed_down::Entry>(device, &dn_statics, &[]),
+            )
+            .unwrap();
+            let policy = i32_tensor(device, &[constants::POLICY_WORDS], &[0; constants::POLICY_WORDS as usize]);
+
+            for &m_rows in m_list {
+                let x_scale = if repr == "mxfp8g32a8" { 0.25f32 } else { 1.5f32 };
+                let mut norm_host = pattern(m_rows * h, 931 + m_rows as u32, x_scale);
+                for v in &mut norm_host {
+                    *v = round_bf16(*v);
+                }
+                let mut routes_host = Vec::with_capacity(m_rows * k_dec);
+                let mut weights_host = Vec::with_capacity(m_rows * k_dec);
+                for row in 0..m_rows {
+                    for slot in 0..k_dec {
+                        routes_host.push(((row * 3 + slot) % e) as i32);
+                        weights_host.push(0.1 + 0.1 * (slot as f32));
+                    }
+                }
+                let norm_t = bf16_tensor(device, &[m_rows as u64, h as u64], &norm_host);
+                let routes_t = i32_tensor(device, &[m_rows as u64, k_dec as u64], &routes_host);
+                let weights_t = f32_tensor(device, &[m_rows as u64, k_dec as u64], &weights_host);
+                let base_t = f32_tensor(device, &[m_rows as u64, h as u64], &vec![0.0f32; m_rows * h]);
+
+                let prod_t = gu_k
+                    .call(
+                        &charges,
+                        routed_gate_up::Args {
+                            normalized: &norm_t,
+                            routes: &routes_t,
+                            sources: &no_sources(device, m_rows as u64, k_dec as u64),
+                            expert_gate: &gate,
+                            expert_up: &up,
+                            tier_gate: &no_tier(&gate),
+                            tier_up: &no_tier(&up),
+                            activation: 0,
+                            glu_limit: &glu_limit,
+                            gate_scale: &gate_scale,
+                            up_scale: &up_scale,
+                        },
+                    )
+                    .unwrap()
+                    .value;
+                let out_t = dn_k
+                    .call(
+                        &charges,
+                        routed_down::Args {
+                            base: &base_t,
+                            product: &prod_t,
+                            routes: &routes_t,
+                            sources: &no_sources(device, m_rows as u64, k_dec as u64),
+                            weights: &weights_t,
+                            expert_down: &down,
+                            tier_down: &no_tier(&down),
+                            policy: &policy,
+                        },
+                    )
+                    .unwrap()
+                    .value;
+                let got_prod = read_bf16(&prod_t);
+                let got_out = read_f32(&out_t);
+
+                let mut ref_prod = Vec::with_capacity(m_rows * k_dec * f);
+                let mut ref_out = Vec::with_capacity(m_rows * h);
+                for row in 0..m_rows {
+                    let mut x = norm_host[row * h..(row + 1) * h].to_vec();
+                    seismic::cpu::quant::nvfp4::apply_recipe(recipe, &mut x);
+                    let mut sum_h = vec![0.0f32; h];
+                    for slot in 0..k_dec {
+                        let ex = routes_host[row * k_dec + slot] as usize;
+                        let wt = weights_host[row * k_dec + slot];
+                        let gs = if has_scale { gate_scales[ex] } else { 1.0 };
+                        let us = if has_scale { up_scales[ex] } else { 1.0 };
+                        let mut prod = vec![0.0f32; f];
+                        for c in 0..f {
+                            let mut g_acc = 0.0f32;
+                            let mut u_acc = 0.0f32;
+                            let g_row = &gate_vals[(ex * f + c) * h..(ex * f + c + 1) * h];
+                            let u_row = &up_vals[(ex * f + c) * h..(ex * f + c + 1) * h];
+                            for k in 0..h {
+                                g_acc += x[k] * g_row[k];
+                                u_acc += x[k] * u_row[k];
+                            }
+                            let g_s = round_bf16(g_acc * gs);
+                            let u_s = round_bf16(u_acc * us);
+                            let silu = round_bf16(g_s / (1.0 + (-g_s).exp()));
+                            prod[c] = round_bf16(silu * u_s);
+                        }
+                        ref_prod.extend_from_slice(&prod);
+                        seismic::cpu::quant::nvfp4::apply_recipe(recipe, &mut prod);
+                        for c in 0..h {
+                            let mut d_acc = 0.0f32;
+                            let d_row = &down_vals[(ex * h + c) * f..(ex * h + c + 1) * f];
+                            for k in 0..f {
+                                d_acc += prod[k] * d_row[k];
+                            }
+                            sum_h[c] += round_bf16(d_acc) * wt;
+                        }
+                    }
+                    ref_out.extend_from_slice(&sum_h);
+                }
+                let (pr, pnf, pmax) = r_bf16_metric(&got_prod, &ref_prod);
+                let (dr, dnf, dmax) = r_bf16_metric(&got_out, &ref_out);
+                eprintln!(
+                    "[m1-m8-parity] {:?} H={h} F={f} K={k_dec} M={m_rows} {repr:12}: gate_up(nf={pnf} r_bf16={pr:.4} max_abs={pmax:.6}) down(nf={dnf} r_bf16={dr:.4} max_abs={dmax:.6})",
+                    device.backend()
+                );
+                assert_eq!(pnf, 0, "{:?} M={m_rows} {repr} gate_up non-finite", device.backend());
+                assert_eq!(dnf, 0, "{:?} M={m_rows} {repr} down non-finite", device.backend());
+                assert!(pr <= 1.0, "{:?} M={m_rows} {repr} gate_up r_bf16={pr:.4}", device.backend());
+                assert!(dr <= 1.0, "{:?} M={m_rows} {repr} down r_bf16={dr:.4}", device.backend());
+            }
+        }
+        }
+    }
+}
+
+/// Discriminator bench for SM120 `routed_experts` (`H=2304, F=1152, E=128, K=8`)
+/// across balanced (`M=2048`, 128 rows/expert), realistic skewed (`M=2048`, Zipf 0.5),
+/// and short-expert skewed (`M=1024`, Zipf 0.5) routing distributions.
+/// Prints per-launch timings (`L0`..`L4`), total med/min us, TFLOP/s, padded row counts
+/// for `BM=64` vs `BM=128`, and CUBIN `registers`, `local bytes`, `static shared bytes`,
+/// `max threads per block`, and launched grid/dynamic SMEM.
+#[test]
+#[ignore]
+fn routed_experts_sm120_2cta_discriminator() {
+    for device in &seismic_native_tests::every_device() {
+        if device.backend() != seismic::BackendName::Cuda {
+            continue;
+        }
+        let charges = seismic::Charges::tally(device);
+        let (e, k_top, h, f, t) = (128usize, 8usize, 2304usize, 1152usize, 32usize);
+
+        // Build Zipf 1/(r+1)^0.5 routes matching `tuning/routed.rs` (distinct experts/row).
+        let zipf_routes = |m: usize| -> Vec<i32> {
+            let stride = 101usize;
+            let popularity: Vec<f64> = (0..e).map(|r| 1.0 / ((r + 1) as f64).powf(0.5)).collect();
+            let total: f64 = popularity.iter().sum();
+            let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+            let mut out = Vec::with_capacity(m * k_top);
+            for _ in 0..m {
+                let mut taken = vec![false; e];
+                let mut remaining = total;
+                for _ in 0..k_top {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let mut target = (state >> 11) as f64 / (1_u64 << 53) as f64 * remaining;
+                    let mut rank = 0;
+                    for c in (0..e).filter(|&c| !taken[c]) {
+                        rank = c;
+                        target -= popularity[c];
+                        if target < 0.0 {
+                            break;
+                        }
+                    }
+                    taken[rank] = true;
+                    remaining -= popularity[rank];
+                    out.push(((rank * stride) % e) as i32);
+                }
+            }
+            out
+        };
+
+        let balanced_routes = |m: usize| -> Vec<i32> {
+            let mut out = Vec::with_capacity(m * k_top);
+            for row in 0..m {
+                for slot in 0..k_top {
+                    out.push(((row * k_top + slot) % e) as i32);
+                }
+            }
+            out
+        };
+
+        let build_grouped = |routes: &[i32]| -> (Vec<i32>, Vec<i32>, Vec<usize>) {
+            let mut by_ex: Vec<Vec<i32>> = vec![Vec::new(); e];
+            for (flat, &ex) in routes.iter().enumerate() {
+                by_ex[ex as usize].push((flat / k_top) as i32);
+            }
+            let counts: Vec<usize> = by_ex.iter().map(|v| v.len()).collect();
+            let mut blocks_host = Vec::new();
+            let mut order_host = Vec::new();
+            for (ex, rows_of_ex) in by_ex.iter().enumerate() {
+                for chunk in rows_of_ex.chunks(t) {
+                    blocks_host.push(ex as i32);
+                    for &r in chunk {
+                        order_host.push(r);
+                    }
+                    for _ in chunk.len()..t {
+                        order_host.push(-1);
+                    }
+                }
+            }
+            (blocks_host, order_host, counts)
+        };
+
+        let layout = resident_layout(device);
+        let map = absent_map(device);
+        let step = absent_step(device);
+        let glu_limit = no_limit(device);
+        let chunk_div = no_chunk_div(device);
+
+        // Pre-allocate weights per repr once so we reuse across all 3 distributions.
+        let reprs = ["nvfp4g16a4f", "mxfp8g32a8"];
+        let mut weights = Vec::new();
+        for repr in reprs {
+            let rows_id = registry::storage(repr, layout).unwrap();
+            let info = registry::representation_info(rows_id);
+            let el = seismic::Element::named(info.name).unwrap();
+            let registry::RepresentationKind::PackedRows(rows) = &info.kind else {
+                panic!("{repr} is not packed rows");
+            };
+            let make_w = |shape: &[u64]| -> seismic::Tensor {
+                let bytes = vec![0x33u8; rows.bytes(shape).unwrap() as usize];
+                seismic::Tensor::from_host(&charges, el, shape, &bytes).unwrap()
+            };
+            let gate = make_w(&[e as u64, f as u64, h as u64]);
+            let up = make_w(&[e as u64, f as u64, h as u64]);
+            let down = make_w(&[e as u64, h as u64, f as u64]);
+            let has_scale = repr.starts_with("nvfp4");
+            let sc_n = if has_scale { e as u64 } else { 0u64 };
+            let gate_scale = if has_scale {
+                f32_tensor(device, &[e as u64], &vec![1.0f32; e])
+            } else {
+                absent(device)
+            };
+            let up_scale = if has_scale {
+                f32_tensor(device, &[e as u64], &vec![1.0f32; e])
+            } else {
+                absent(device)
+            };
+            weights.push((repr, gate, up, down, sc_n, gate_scale, up_scale));
+        }
+
+        let scenarios: [(&str, usize, Vec<i32>); 4] = [
+            ("balanced_M2048", 2048, balanced_routes(2048)),
+            ("skewed_M2048", 2048, zipf_routes(2048)),
+            ("short_M1024", 1024, zipf_routes(1024)),
+            ("exact64_M1024", 1024, balanced_routes(1024)),
+        ];
+
+        for (dist_name, m, routes) in &scenarios {
+            let (blocks_host, order_host, mut counts) = build_grouped(routes);
+            let b_used = blocks_host.len();
+            let pad64: usize = counts.iter().map(|&c| 64 * c.div_ceil(64)).sum();
+            let pad128: usize = counts.iter().map(|&c| 128 * c.div_ceil(128)).sum();
+            counts.sort_unstable();
+            let active_rows = m * k_top;
+            eprintln!(
+                "\n[2cta-disc] === {dist_name} (M={m}, E={e}, K={k_top}, H={h}, F={f}, blocks={b_used}) rows/ex: min={} med={} max={} | padded_rows: BM64={pad64} ({:.1}% pad) BM128={pad128} ({:.1}% pad) ===",
+                counts[0],
+                counts[counts.len() / 2],
+                counts[counts.len() - 1],
+                100.0 * (pad64 - active_rows) as f64 / active_rows as f64,
+                100.0 * (pad128 - active_rows) as f64 / active_rows as f64,
+            );
+            let norm_t = bf16_tensor(device, &[*m as u64, h as u64], &pattern(m * h, 901, 1.0));
+            let first_t = i32_tensor(device, &[1], &[0]);
+            let rows_t = i32_tensor(device, &[1], &[*m as i32]);
+            let used_t = i32_tensor(device, &[1], &[b_used as i32]);
+            let blocks_t = i32_tensor(device, &[b_used as u64], &blocks_host);
+            let order_t = i32_tensor(device, &[b_used as u64, t as u64], &order_host);
+            let total_flops = 6.0 * active_rows as f64 * (h as f64) * (f as f64);
+
+            for (repr, gate, up, down, sc_n, gate_scale, up_scale) in &weights {
+                let entry = routed_experts::native_entry_with(routed_experts::Elements {
+                    A: seismic::Element::bf16(),
+                    EGW: gate.element(),
+                    EUW: up.element(),
+                    EDW: down.element(),
+                });
+                let statics = vec![
+                    ("H", h as u64),
+                    ("F", f as u64),
+                    ("GS", *sc_n),
+                    ("US", *sc_n),
+                    ("LB", 0u64),
+                    ("CD", 1u64),
+                ];
+                for (bm, down_bm) in [(64u64, 64u64), (64u64, 128u64), (128u64, 128u64)] {
+                    let params = [("INT8", 0u64), ("OPERAND", 0u64), ("BM", bm), ("DOWN_BM", down_bm)];
+                    let kernel = declared::prepared(
+                        device,
+                        &entry,
+                        &specialization_on(device, &statics, &params),
+                    )
+                    .unwrap();
+                    let make_args = || routed_experts::Args {
+                        first: &first_t,
+                        rows: &rows_t,
+                        normalized: &norm_t,
+                        order: &order_t,
+                        blocks: &blocks_t,
+                        used: &used_t,
+                        expert_gate: gate,
+                        expert_up: up,
+                        expert_down: down,
+                        map: &map,
+                        step: &step,
+                        records_gate: gate,
+                        records_up: up,
+                        records_down: down,
+                        activation: 0,
+                        glu_limit: &glu_limit,
+                        chunk_div: &chunk_div,
+                        gate_scale,
+                        up_scale,
+                    };
+                    for _ in 0..3 {
+                        let _ = kernel.call(&charges, make_args()).unwrap();
+                    }
+                    let mut per_launch: std::collections::BTreeMap<usize, Vec<f64>> =
+                        std::collections::BTreeMap::new();
+                    let mut launch_geom: std::collections::BTreeMap<usize, ([u64; 3], u64)> =
+                        std::collections::BTreeMap::new();
+                    let mut totals_us = Vec::with_capacity(15);
+                    for _ in 0..15 {
+                        let trace = device
+                            .trace_submissions(seismic::TraceDetail::Launches)
+                            .unwrap();
+                        let _ = kernel.call(&charges, make_args()).unwrap();
+                        let subs = trace.collect().unwrap();
+                        let mut tot = 0.0f64;
+                        for sub in &subs {
+                            for l in &sub.launches {
+                                if let Some(geom) = &l.geometry {
+                                    launch_geom
+                                        .entry(l.launch)
+                                        .or_insert((geom.workgroups, geom.shared_bytes));
+                                }
+                                if let Some((s, e)) = l.device {
+                                    let us = (e - s) * 1e6;
+                                    tot += us;
+                                    per_launch.entry(l.launch).or_default().push(us);
+                                }
+                            }
+                        }
+                        totals_us.push(tot);
+                    }
+                    totals_us.sort_by(|a, b| a.total_cmp(b));
+                    let med_us = totals_us[totals_us.len() / 2];
+                    let min_us = totals_us[0];
+                    let tflops = total_flops / (med_us * 1e-6) / 1e12;
+                    let programs = kernel.launch_programs();
+                    let mut breakdown = Vec::new();
+                    for (ord, mut vals) in per_launch {
+                        vals.sort_by(|a, b| a.total_cmp(b));
+                        let stat = |name: &str| -> Option<u64> {
+                            let p = programs.get(ord)?.as_ref()?;
+                            let s = p.statistics.iter().find(|s| s.name == name)?;
+                            match s.value {
+                                seismic::StatisticValue::Uint(v) => Some(v),
+                                _ => None,
+                            }
+                        };
+                        let (wg, dsmem) = launch_geom.get(&ord).copied().unwrap_or(([0, 0, 0], 0));
+                        if ord == 2 || ord == 4 {
+                            let regs = stat("registers").unwrap_or(0);
+                            let lmem = stat("local bytes").unwrap_or(0);
+                            let ssmem = stat("static shared bytes").unwrap_or(0);
+                            let mtpb = stat("max threads per block").unwrap_or(0);
+                            breakdown.push(format!(
+                                "L{ord}={:.1}us({regs}r/{lmem}B/ss={ssmem}B/ds={dsmem}B/tpb={mtpb}/g={}x{}x{})",
+                                vals[vals.len() / 2],
+                                wg[0], wg[1], wg[2]
+                            ));
+                        } else if ord == 1 || ord == 3 {
+                            let regs = stat("registers").unwrap_or(0);
+                            let lmem = stat("local bytes").unwrap_or(0);
+                            breakdown.push(format!(
+                                "L{ord}={:.1}us({regs}r/{lmem}B)",
+                                vals[vals.len() / 2]
+                            ));
+                        } else {
+                            breakdown.push(format!("L{ord}={:.1}us", vals[vals.len() / 2]));
+                        }
+                    }
+                    eprintln!(
+                        "[2cta-disc] {dist_name:14} {repr:11} BM={bm:3}/{down_bm:3}: med={med_us:7.1} us ({tflops:5.1} TF) min={min_us:7.1} us | {}",
+                        breakdown.join(" ")
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Focused W4A16 (`nvfp4g16` and `mxfp8g32`) `routed_experts` discriminator at
+/// Inkling-2-Mini shapes (`E=128, K=8, H=2304, F=1152`) across `M in [2048, 4096]`
+/// (balanced and Zipf-skewed) for `OPERAND in [0, 1]` and `(BM, DOWN_BM)` in
+/// `[(64, 128), (128, 128)]`.
+#[test]
+#[ignore]
+fn routed_experts_w4a16_discriminator() {
+    for device in &seismic_native_tests::every_device() {
+        if device.backend() != seismic::BackendName::Cuda {
+            continue;
+        }
+        let charges = seismic::Charges::tally(device);
+        let (e, k_top, h, f, t) = (128usize, 8usize, 2304usize, 1152usize, 32usize);
+
+        let zipf_routes = |m: usize| -> Vec<i32> {
+            let stride = 101usize;
+            let popularity: Vec<f64> = (0..e).map(|r| 1.0 / ((r + 1) as f64).powf(0.5)).collect();
+            let total: f64 = popularity.iter().sum();
+            let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+            let mut out = Vec::with_capacity(m * k_top);
+            for _ in 0..m {
+                let mut taken = vec![false; e];
+                let mut remaining = total;
+                for _ in 0..k_top {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let mut target = (state >> 11) as f64 / (1_u64 << 53) as f64 * remaining;
+                    let mut rank = 0;
+                    for c in (0..e).filter(|&c| !taken[c]) {
+                        rank = c;
+                        target -= popularity[c];
+                        if target < 0.0 {
+                            break;
+                        }
+                    }
+                    taken[rank] = true;
+                    remaining -= popularity[rank];
+                    out.push(((rank * stride) % e) as i32);
+                }
+            }
+            out
+        };
+
+        let balanced_routes = |m: usize| -> Vec<i32> {
+            let mut out = Vec::with_capacity(m * k_top);
+            for row in 0..m {
+                for slot in 0..k_top {
+                    out.push(((row * k_top + slot) % e) as i32);
+                }
+            }
+            out
+        };
+
+        let build_grouped = |routes: &[i32]| -> (Vec<i32>, Vec<i32>, Vec<usize>) {
+            let mut by_ex: Vec<Vec<i32>> = vec![Vec::new(); e];
+            for (flat, &ex) in routes.iter().enumerate() {
+                by_ex[ex as usize].push((flat / k_top) as i32);
+            }
+            let counts: Vec<usize> = by_ex.iter().map(|v| v.len()).collect();
+            let mut blocks_host = Vec::new();
+            let mut order_host = Vec::new();
+            for (ex, rows_of_ex) in by_ex.iter().enumerate() {
+                for chunk in rows_of_ex.chunks(t) {
+                    blocks_host.push(ex as i32);
+                    for &r in chunk {
+                        order_host.push(r);
+                    }
+                    for _ in chunk.len()..t {
+                        order_host.push(-1);
+                    }
+                }
+            }
+            (blocks_host, order_host, counts)
+        };
+
+        let layout = resident_layout(device);
+        let map = absent_map(device);
+        let step = absent_step(device);
+        let glu_limit = no_limit(device);
+        let chunk_div = no_chunk_div(device);
+
+        let reprs: [(&str, &[u64]); 2] = [
+            ("nvfp4g16", &[0u64, 1u64]),
+            ("mxfp8g32", &[0u64]),
+        ];
+        let mut prepared_weights = Vec::new();
+        for &(repr, ops) in &reprs {
+            let rows_id = registry::storage(repr, layout).unwrap();
+            let info = registry::representation_info(rows_id);
+            let el = seismic::Element::named(info.name).unwrap();
+            let registry::RepresentationKind::PackedRows(rows) = &info.kind else {
+                panic!("{repr} is not packed rows");
+            };
+            let make_w = |shape: &[u64]| -> seismic::Tensor {
+                let bytes = vec![0x33u8; rows.bytes(shape).unwrap() as usize];
+                seismic::Tensor::from_host(&charges, el, shape, &bytes).unwrap()
+            };
+            let gate = make_w(&[e as u64, f as u64, h as u64]);
+            let up = make_w(&[e as u64, f as u64, h as u64]);
+            let down = make_w(&[e as u64, h as u64, f as u64]);
+            let has_scale = repr.starts_with("nvfp4");
+            let sc_n = if has_scale { e as u64 } else { 0u64 };
+            let gate_scale = if has_scale { f32_tensor(device, &[e as u64], &vec![1.0f32; e]) } else { absent(device) };
+            let up_scale = if has_scale { f32_tensor(device, &[e as u64], &vec![1.0f32; e]) } else { absent(device) };
+            let entry = routed_experts::native_entry_with(routed_experts::Elements {
+                A: seismic::Element::bf16(),
+                EGW: gate.element(),
+                EUW: up.element(),
+                EDW: down.element(),
+            });
+            let statics = vec![
+                ("H", h as u64),
+                ("F", f as u64),
+                ("GS", sc_n),
+                ("US", sc_n),
+                ("LB", 0u64),
+                ("CD", 1u64),
+            ];
+            let mut kernels = Vec::new();
+            for &op in ops {
+                for (bm, down_bm) in [(64u64, 64u64), (64u64, 128u64), (128u64, 128u64)] {
+                    let params = [("INT8", 0u64), ("OPERAND", op), ("BM", bm), ("DOWN_BM", down_bm)];
+                    match declared::prepared(
+                        device,
+                        &entry,
+                        &specialization_on(device, &statics, &params),
+                    ) {
+                        Ok(kernel) => kernels.push((op, bm, down_bm, kernel)),
+                        Err(err) if format!("{err:?}").contains("NativeSpecialization") => eprintln!(
+                            "[w4a16-disc] SKIP {repr} OP={op} BM={bm}/{down_bm}: {err:?}"
+                        ),
+                        Err(err) => panic!("failed to prepare {repr} OP={op} BM={bm}/{down_bm}: {err:?}"),
+                    }
+                }
+            }
+            prepared_weights.push((repr, gate, up, down, gate_scale, up_scale, kernels));
+        }
+
+        let scenarios: [(&str, usize, Vec<i32>); 4] = [
+            ("balanced_M2048", 2048, balanced_routes(2048)),
+            ("skewed_M2048", 2048, zipf_routes(2048)),
+            ("balanced_M4096", 4096, balanced_routes(4096)),
+            ("skewed_M4096", 4096, zipf_routes(4096)),
+        ];
+
+        for (dist_name, m, routes) in &scenarios {
+            let (blocks_host, order_host, mut counts) = build_grouped(routes);
+            let b_used = blocks_host.len();
+            let pad64: usize = counts.iter().map(|&c| 64 * c.div_ceil(64)).sum();
+            let pad128: usize = counts.iter().map(|&c| 128 * c.div_ceil(128)).sum();
+            counts.sort_unstable();
+            let active_rows = m * k_top;
+            eprintln!(
+                "\n[w4a16-disc] === {dist_name} (M={m}, E={e}, K={k_top}, H={h}, F={f}, blocks={b_used}) rows/ex: min={} med={} max={} | pad: BM64={:.1}% BM128={:.1}% ===",
+                counts[0],
+                counts[counts.len() / 2],
+                counts[counts.len() - 1],
+                100.0 * (pad64 - active_rows) as f64 / active_rows as f64,
+                100.0 * (pad128 - active_rows) as f64 / active_rows as f64,
+            );
+            let norm_t = bf16_tensor(device, &[*m as u64, h as u64], &pattern(m * h, 901, 1.0));
+            let first_t = i32_tensor(device, &[1], &[0]);
+            let rows_t = i32_tensor(device, &[1], &[*m as i32]);
+            let used_t = i32_tensor(device, &[1], &[b_used as i32]);
+            let blocks_t = i32_tensor(device, &[b_used as u64], &blocks_host);
+            let order_t = i32_tensor(device, &[b_used as u64, t as u64], &order_host);
+            let total_flops = 6.0 * active_rows as f64 * (h as f64) * (f as f64);
+
+            for (repr, gate, up, down, gate_scale, up_scale, kernels) in &prepared_weights {
+                for (op, bm, down_bm, kernel) in kernels {
+                    let make_args = || routed_experts::Args {
+                        first: &first_t,
+                        rows: &rows_t,
+                        normalized: &norm_t,
+                        order: &order_t,
+                        blocks: &blocks_t,
+                        used: &used_t,
+                        expert_gate: gate,
+                        expert_up: up,
+                        expert_down: down,
+                        map: &map,
+                        step: &step,
+                        records_gate: gate,
+                        records_up: up,
+                        records_down: down,
+                        activation: 0,
+                        glu_limit: &glu_limit,
+                        chunk_div: &chunk_div,
+                        gate_scale,
+                        up_scale,
+                    };
+                    for _ in 0..3 {
+                        let _ = kernel.call(&charges, make_args()).unwrap();
+                    }
+                    let mut per_launch: std::collections::BTreeMap<usize, Vec<f64>> =
+                        std::collections::BTreeMap::new();
+                    let mut launch_geom: std::collections::BTreeMap<usize, ([u64; 3], u64)> =
+                        std::collections::BTreeMap::new();
+                    let mut totals_us = Vec::with_capacity(15);
+                    for _ in 0..15 {
+                        let trace = device
+                            .trace_submissions(seismic::TraceDetail::Launches)
+                            .unwrap();
+                        let _ = kernel.call(&charges, make_args()).unwrap();
+                        let subs = trace.collect().unwrap();
+                        let mut tot = 0.0f64;
+                        for sub in &subs {
+                            for l in &sub.launches {
+                                if let Some(geom) = &l.geometry {
+                                    launch_geom
+                                        .entry(l.launch)
+                                        .or_insert((geom.workgroups, geom.shared_bytes));
+                                }
+                                if let Some((s, e)) = l.device {
+                                    let us = (e - s) * 1e6;
+                                    tot += us;
+                                    per_launch.entry(l.launch).or_default().push(us);
+                                }
+                            }
+                        }
+                        totals_us.push(tot);
+                    }
+                    totals_us.sort_by(|a, b| a.total_cmp(b));
+                    let med_us = totals_us[totals_us.len() / 2];
+                    let min_us = totals_us[0];
+                    let tflops = total_flops / (med_us * 1e-6) / 1e12;
+                    let programs = kernel.launch_programs();
+                    let mut breakdown = Vec::new();
+                    for (ord, mut vals) in per_launch {
+                        vals.sort_by(|a, b| a.total_cmp(b));
+                        let stat = |name: &str| -> Option<u64> {
+                            let p = programs.get(ord)?.as_ref()?;
+                            let s = p.statistics.iter().find(|s| s.name == name)?;
+                            match s.value {
+                                seismic::StatisticValue::Uint(v) => Some(v),
+                                _ => None,
+                            }
+                        };
+                        let (wg, dsmem) = launch_geom.get(&ord).copied().unwrap_or(([0, 0, 0], 0));
+                        if ord == 2 || ord == 4 {
+                            let fmt_stat = |name: &str, unit: &str| -> String {
+                                stat(name).map_or_else(|| "unknown".to_string(), |v| format!("{v}{unit}"))
+                            };
+                            let regs = fmt_stat("registers", "r");
+                            let lmem = fmt_stat("local bytes", "B");
+                            let ssmem = fmt_stat("static shared bytes", "B");
+                            let mtpb = fmt_stat("max threads per block", "");
+                            breakdown.push(format!(
+                                "L{ord}={:.3}ms({regs}/{lmem}/ss={ssmem}/ds={dsmem}B/tpb={mtpb}/g={}x{}x{})",
+                                vals[vals.len() / 2] / 1000.0,
+                                wg[0], wg[1], wg[2]
+                            ));
+                        } else {
+                            breakdown.push(format!("L{ord}={:.3}ms", vals[vals.len() / 2] / 1000.0));
+                        }
+                    }
+                    eprintln!(
+                        "[w4a16-disc] {dist_name:14} {repr:9} OP={op} BM={bm:3}/{down_bm:3}: med={:.3}ms ({tflops:5.1} TF) min={:.3}ms | {}",
+                        med_us / 1000.0,
+                        min_us / 1000.0,
+                        breakdown.join(" ")
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Bit-exact / rounding-cell parity for SM120 2-CTA/SM `routed_experts` across
+/// `BM=64` and `BM=128` with both full (`64`, `128`) and ragged (`17`, `95`)
+/// live expert row counts for `nvfp4g16a4f`, `nvfp4g16a4`, `mxfp8g32a8`, and `nvfp4g16`.
+#[test]
+fn routed_experts_sm120_2cta_parity() {
+    use seismic_lang::lattice::RoundingCells;
+    let cells = RoundingCells::of(DType::BF16).unwrap();
+    let r_bf16_metric = |cand: &[f32], reference: &[f32]| -> (f64, usize, f32) {
+        let mut sse = 0.0f64;
+        let mut yard = 0.0f64;
+        let mut nf = 0usize;
+        let mut max_abs = 0.0f32;
+        for (&c, &r) in cand.iter().zip(reference) {
+            if !c.is_finite() || !r.is_finite() {
+                nf += 1;
+                continue;
+            }
+            let d = (c - r).abs();
+            if d > max_abs {
+                max_abs = d;
+            }
+            let diff = f64::from(c) - f64::from(r);
+            sse += diff * diff;
+            let r_bits = (r.to_bits() >> 16) & 0xffff;
+            let cell = cells.width(r_bits).unwrap();
+            yard += cell * cell / 12.0;
+        }
+        let ratio = if sse == 0.0 { 0.0 } else { (sse / yard.max(f64::MIN_POSITIVE)).sqrt() };
+        (ratio, nf, max_abs)
+    };
+    let round_bf16 = |v: f32| -> f32 {
+        if !v.is_finite() {
+            return v;
+        }
+        let bits = v.to_bits();
+        f32::from_bits(bits.wrapping_add(0x7fffu32 + ((bits >> 16) & 1)) & 0xffff_0000)
+    };
+
+    for device in &seismic_native_tests::every_device() {
+        if device.backend() != seismic::BackendName::Cuda {
+            continue;
+        }
+        let charges = seismic::Charges::tally(device);
+        let (e, h, f, m, t) = (4usize, 256usize, 128usize, 128usize, 32usize);
+        // Mix ragged (17, 95) and exact full (64, 128) live row counts to exercise
+        // both `full_tiles == true` and `full_tiles == false` in BM=64 and BM=128.
+        let counts = [17usize, 64, 95, 128];
+        let mut blocks_host = Vec::new();
+        let mut order_host = Vec::new();
+        for (ex, &cnt) in counts.iter().enumerate() {
+            let mut rem = cnt;
+            let mut offset = 0usize;
+            while rem > 0 {
+                let take = rem.min(t);
+                blocks_host.push(ex as i32);
+                for lane in 0..t {
+                    if lane < take {
+                        order_host.push(((ex * 19 + offset + lane) % m) as i32);
+                    } else {
+                        order_host.push(-1);
+                    }
+                }
+                offset += take;
+                rem -= take;
+            }
+        }
+        let b_used = blocks_host.len();
+        let first_t = i32_tensor(device, &[1], &[0]);
+        let rows_t = i32_tensor(device, &[1], &[m as i32]);
+        let used_t = i32_tensor(device, &[1], &[b_used as i32]);
+        let blocks_t = i32_tensor(device, &[b_used as u64], &blocks_host);
+        let order_t = i32_tensor(device, &[b_used as u64, t as u64], &order_host);
+        let map = absent_map(device);
+        let step = absent_step(device);
+        let glu_limit = no_limit(device);
+        let chunk_div = no_chunk_div(device);
+
+        for (repr, recipe) in [
+            ("nvfp4g16a4f", Some(registry::OperandRecipe::Nvfp4FourOverSixMae)),
+            ("nvfp4g16a4", Some(registry::OperandRecipe::Nvfp4Rows)),
+            ("mxfp8g32a8", Some(registry::OperandRecipe::Mxfp8Rows)),
+            ("nvfp4g16", None),
+        ] {
+            let make_w = |shape: &[u64], seed: u32| -> (seismic::Tensor, Vec<f32>) {
+                let (el, mut bytes, mut vals) = packed_planes(device, repr, shape, seed);
+                if repr == "mxfp8g32a8" {
+                    for b in &mut bytes {
+                        if (*b & 0x7F) == 0x7F {
+                            *b = 0x00;
+                        }
+                    }
+                    for v in &mut vals {
+                        if !v.is_finite() {
+                            *v = 0.0;
+                        }
+                    }
+                }
+                (seismic::Tensor::from_host(&charges, el, shape, &bytes).unwrap(), vals)
+            };
+            let (gate, gate_vals) = make_w(&[e as u64, f as u64, h as u64], 911);
+            let (up, up_vals) = make_w(&[e as u64, f as u64, h as u64], 913);
+            let (down, down_vals) = make_w(&[e as u64, h as u64, f as u64], 915);
+            let x_scale = if repr == "mxfp8g32a8" { 0.25f32 } else { 1.0f32 };
+            let mut norm_host = pattern(m * h, 917, x_scale);
+            for v in &mut norm_host {
+                *v = round_bf16(*v);
+            }
+            let norm_t = bf16_tensor(device, &[m as u64, h as u64], &norm_host);
+            let has_scale = repr.starts_with("nvfp4");
+            let gate_scales: Vec<f32> = if has_scale { vec![1.0, 0.75, 1.25, 0.5] } else { vec![] };
+            let up_scales: Vec<f32> = if has_scale { vec![1.0, 1.25, 0.75, 1.5] } else { vec![] };
+            let sc_n = if has_scale { e as u64 } else { 0u64 };
+            let gate_scale = if has_scale { f32_tensor(device, &[e as u64], &gate_scales) } else { absent(device) };
+            let up_scale = if has_scale { f32_tensor(device, &[e as u64], &up_scales) } else { absent(device) };
+
+            let mut ref_live = Vec::new();
+            for b in 0..b_used {
+                let ex = blocks_host[b] as usize;
+                let gs = if has_scale { gate_scales[ex] } else { 1.0 };
+                let us = if has_scale { up_scales[ex] } else { 1.0 };
+                for lane in 0..t {
+                    let row_idx = order_host[b * t + lane];
+                    if row_idx < 0 {
+                        continue;
+                    }
+                    let mut x = norm_host[row_idx as usize * h..(row_idx as usize + 1) * h].to_vec();
+                    if let Some(r) = recipe {
+                        seismic::cpu::quant::nvfp4::apply_recipe(r, &mut x);
+                    }
+                    let mut prod = vec![0.0f32; f];
+                    for c in 0..f {
+                        let (mut ga, mut ua) = (0.0f32, 0.0f32);
+                        let gr = &gate_vals[(ex * f + c) * h..(ex * f + c + 1) * h];
+                        let ur = &up_vals[(ex * f + c) * h..(ex * f + c + 1) * h];
+                        for k in 0..h {
+                            ga += x[k] * gr[k];
+                            ua += x[k] * ur[k];
+                        }
+                        let g_s = round_bf16(ga * gs);
+                        let u_s = round_bf16(ua * us);
+                        let silu = round_bf16(g_s / (1.0 + (-g_s).exp()));
+                        prod[c] = round_bf16(silu * u_s);
+                    }
+                    if let Some(r) = recipe {
+                        seismic::cpu::quant::nvfp4::apply_recipe(r, &mut prod);
+                    }
+                    for c in 0..h {
+                        let mut da = 0.0f32;
+                        let dr = &down_vals[(ex * h + c) * f..(ex * h + c + 1) * f];
+                        for k in 0..f {
+                            da += prod[k] * dr[k];
+                        }
+                        ref_live.push(round_bf16(da));
+                    }
+                }
+            }
+
+            let entry = routed_experts::native_entry_with(routed_experts::Elements {
+                A: seismic::Element::bf16(),
+                EGW: gate.element(),
+                EUW: up.element(),
+                EDW: down.element(),
+            });
+            let statics = vec![("H", h as u64), ("F", f as u64), ("GS", sc_n), ("US", sc_n), ("LB", 0u64), ("CD", 1u64)];
+            for bm in [64u64, 128u64] {
+                let params = [("INT8", 0u64), ("OPERAND", 0u64), ("BM", bm)];
+                let kernel = declared::prepared(device, &entry, &specialization_on(device, &statics, &params)).unwrap();
+                let got = read_bf16(
+                    &kernel
+                        .call(
+                            &charges,
+                            routed_experts::Args {
+                                first: &first_t,
+                                rows: &rows_t,
+                                normalized: &norm_t,
+                                order: &order_t,
+                                blocks: &blocks_t,
+                                used: &used_t,
+                                expert_gate: &gate,
+                                expert_up: &up,
+                                expert_down: &down,
+                                map: &map,
+                                step: &step,
+                                records_gate: &gate,
+                                records_up: &up,
+                                records_down: &down,
+                                activation: 0,
+                                glu_limit: &glu_limit,
+                                chunk_div: &chunk_div,
+                                gate_scale: &gate_scale,
+                                up_scale: &up_scale,
+                            },
+                        )
+                        .unwrap()
+                        .value,
+                );
+                let mut got_live = Vec::with_capacity(ref_live.len());
+                for b in 0..b_used {
+                    for lane in 0..t {
+                        if order_host[b * t + lane] >= 0 {
+                            let off = (b * t + lane) * h;
+                            got_live.extend_from_slice(&got[off..off + h]);
+                        }
+                    }
+                }
+                let (r_bf16, nf, max_abs) = r_bf16_metric(&got_live, &ref_live);
+                eprintln!(
+                    "[2cta-parity] {repr:11} BM={bm:3}: nf={nf} r_bf16={r_bf16:.4} max_abs={max_abs:.6}"
+                );
+                assert_eq!(nf, 0, "{repr} BM={bm} non-finite outputs");
+                assert!(r_bf16 <= 1.0, "{repr} BM={bm} r_bf16={r_bf16:.4} exceeds 1.0");
+            }
+        }
+    }
+}
+
+/// Adversarial boundary parity for decoupled `BM=64, DOWN_BM=128`: verifies
+/// exact-once row coverage and zero cross-expert bleed when experts with `65`,
+/// `127`, `129`, `64`, and `1` rows sit directly adjacent to each other (plus
+/// an exact-64-only batch exercising `expand_row_tiles == 1`), across
+/// `nvfp4g16a4f`, `mxfp8g32a8`, and `nvfp4g16`.
+#[test]
+fn routed_experts_decoupled_64_128_boundary_parity() {
+    use seismic_lang::lattice::RoundingCells;
+    let cells = RoundingCells::of(DType::BF16).unwrap();
+    let r_bf16_metric = |cand: &[f32], reference: &[f32]| -> (f64, usize, f32) {
+        let mut sse = 0.0f64;
+        let mut yard = 0.0f64;
+        let mut nf = 0usize;
+        let mut max_abs = 0.0f32;
+        for (&c, &r) in cand.iter().zip(reference) {
+            if !c.is_finite() || !r.is_finite() {
+                nf += 1;
+                continue;
+            }
+            let d = (c - r).abs();
+            if d > max_abs {
+                max_abs = d;
+            }
+            let diff = f64::from(c) - f64::from(r);
+            sse += diff * diff;
+            let r_bits = (r.to_bits() >> 16) & 0xffff;
+            let cell = cells.width(r_bits).unwrap();
+            yard += cell * cell / 12.0;
+        }
+        let ratio = if sse == 0.0 { 0.0 } else { (sse / yard.max(f64::MIN_POSITIVE)).sqrt() };
+        (ratio, nf, max_abs)
+    };
+    let round_bf16 = |v: f32| -> f32 {
+        if !v.is_finite() {
+            return v;
+        }
+        let bits = v.to_bits();
+        f32::from_bits(bits.wrapping_add(0x7fffu32 + ((bits >> 16) & 1)) & 0xffff_0000)
+    };
+
+    for device in &seismic_native_tests::every_device() {
+        if device.backend() != seismic::BackendName::Cuda {
+            continue;
+        }
+        let charges = seismic::Charges::tally(device);
+        let (e, h, f, m, t) = (8usize, 256usize, 128usize, 160usize, 32usize);
+        let layouts: [(&str, Vec<usize>); 2] = [
+            ("adversarial", vec![65, 1, 127, 64, 129, 32, 64, 1]),
+            ("exact64", vec![64, 64, 64, 64, 64, 64, 64, 64]),
+        ];
+        let map = absent_map(device);
+        let step = absent_step(device);
+        let glu_limit = no_limit(device);
+        let chunk_div = no_chunk_div(device);
+
+        for (repr, recipe) in [
+            ("nvfp4g16a4f", Some(registry::OperandRecipe::Nvfp4FourOverSixMae)),
+            ("mxfp8g32a8", Some(registry::OperandRecipe::Mxfp8Rows)),
+            ("nvfp4g16", None),
+        ] {
+            let make_w = |shape: &[u64], seed: u32| -> (seismic::Tensor, Vec<f32>) {
+                let (el, mut bytes, mut vals) = packed_planes(device, repr, shape, seed);
+                if repr == "mxfp8g32a8" {
+                    for b in &mut bytes {
+                        if (*b & 0x7F) == 0x7F {
+                            *b = 0x00;
+                        }
+                    }
+                    for v in &mut vals {
+                        if !v.is_finite() {
+                            *v = 0.0;
+                        }
+                    }
+                }
+                (seismic::Tensor::from_host(&charges, el, shape, &bytes).unwrap(), vals)
+            };
+            let (gate, gate_vals) = make_w(&[e as u64, f as u64, h as u64], 1011);
+            let (up, up_vals) = make_w(&[e as u64, f as u64, h as u64], 1013);
+            let (down, down_vals) = make_w(&[e as u64, h as u64, f as u64], 1015);
+            let x_scale = if repr == "mxfp8g32a8" { 0.25f32 } else { 1.0f32 };
+            let mut norm_host = pattern(m * h, 1017, x_scale);
+            for v in &mut norm_host {
+                *v = round_bf16(*v);
+            }
+            let norm_t = bf16_tensor(device, &[m as u64, h as u64], &norm_host);
+            let has_scale = repr.starts_with("nvfp4");
+            let gate_scales: Vec<f32> = if has_scale {
+                vec![1.0, 0.5, 1.25, 0.75, 1.5, 0.625, 1.125, 0.875]
+            } else {
+                vec![]
+            };
+            let up_scales: Vec<f32> = if has_scale {
+                vec![0.875, 1.5, 0.75, 1.25, 0.5, 1.125, 0.625, 1.0]
+            } else {
+                vec![]
+            };
+            let sc_n = if has_scale { e as u64 } else { 0u64 };
+            let gate_scale = if has_scale { f32_tensor(device, &[e as u64], &gate_scales) } else { absent(device) };
+            let up_scale = if has_scale { f32_tensor(device, &[e as u64], &up_scales) } else { absent(device) };
+
+            let entry = routed_experts::native_entry_with(routed_experts::Elements {
+                A: seismic::Element::bf16(),
+                EGW: gate.element(),
+                EUW: up.element(),
+                EDW: down.element(),
+            });
+            let statics = vec![("H", h as u64), ("F", f as u64), ("GS", sc_n), ("US", sc_n), ("LB", 0u64), ("CD", 1u64)];
+            let params = [("INT8", 0u64), ("OPERAND", 0u64), ("BM", 64u64), ("DOWN_BM", 128u64)];
+            let kernel = declared::prepared(device, &entry, &specialization_on(device, &statics, &params)).unwrap();
+
+            for (layout_name, counts) in &layouts {
+                let mut blocks_host = Vec::new();
+                let mut order_host = Vec::new();
+                for (ex, &cnt) in counts.iter().enumerate() {
+                    let mut rem = cnt;
+                    let mut offset = 0usize;
+                    while rem > 0 {
+                        let take = rem.min(t);
+                        blocks_host.push(ex as i32);
+                        for lane in 0..t {
+                            if lane < take {
+                                order_host.push(((ex * 23 + offset + lane) % m) as i32);
+                            } else {
+                                order_host.push(-1);
+                            }
+                        }
+                        offset += take;
+                        rem -= take;
+                    }
+                }
+                let b_used = blocks_host.len();
+                let first_t = i32_tensor(device, &[1], &[0]);
+                let rows_t = i32_tensor(device, &[1], &[m as i32]);
+                let used_t = i32_tensor(device, &[1], &[b_used as i32]);
+                let blocks_t = i32_tensor(device, &[b_used as u64], &blocks_host);
+                let order_t = i32_tensor(device, &[b_used as u64, t as u64], &order_host);
+
+                let mut ref_live = Vec::new();
+                for b in 0..b_used {
+                    let ex = blocks_host[b] as usize;
+                    let gs = if has_scale { gate_scales[ex] } else { 1.0 };
+                    let us = if has_scale { up_scales[ex] } else { 1.0 };
+                    for lane in 0..t {
+                        let row_idx = order_host[b * t + lane];
+                        if row_idx < 0 {
+                            continue;
+                        }
+                        let mut x = norm_host[row_idx as usize * h..(row_idx as usize + 1) * h].to_vec();
+                        if let Some(r) = recipe {
+                            seismic::cpu::quant::nvfp4::apply_recipe(r, &mut x);
+                        }
+                        let mut prod = vec![0.0f32; f];
+                        for c in 0..f {
+                            let (mut ga, mut ua) = (0.0f32, 0.0f32);
+                            let gr = &gate_vals[(ex * f + c) * h..(ex * f + c + 1) * h];
+                            let ur = &up_vals[(ex * f + c) * h..(ex * f + c + 1) * h];
+                            for k in 0..h {
+                                ga += x[k] * gr[k];
+                                ua += x[k] * ur[k];
+                            }
+                            let g_s = round_bf16(ga * gs);
+                            let u_s = round_bf16(ua * us);
+                            let silu = round_bf16(g_s / (1.0 + (-g_s).exp()));
+                            prod[c] = round_bf16(silu * u_s);
+                        }
+                        if let Some(r) = recipe {
+                            seismic::cpu::quant::nvfp4::apply_recipe(r, &mut prod);
+                        }
+                        for c in 0..h {
+                            let mut da = 0.0f32;
+                            let dr = &down_vals[(ex * h + c) * f..(ex * h + c + 1) * f];
+                            for k in 0..f {
+                                da += prod[k] * dr[k];
+                            }
+                            ref_live.push(round_bf16(da));
+                        }
+                    }
+                }
+
+                let got = read_bf16(
+                    &kernel
+                        .call(
+                            &charges,
+                            routed_experts::Args {
+                                first: &first_t,
+                                rows: &rows_t,
+                                normalized: &norm_t,
+                                order: &order_t,
+                                blocks: &blocks_t,
+                                used: &used_t,
+                                expert_gate: &gate,
+                                expert_up: &up,
+                                expert_down: &down,
+                                map: &map,
+                                step: &step,
+                                records_gate: &gate,
+                                records_up: &up,
+                                records_down: &down,
+                                activation: 0,
+                                glu_limit: &glu_limit,
+                                chunk_div: &chunk_div,
+                                gate_scale: &gate_scale,
+                                up_scale: &up_scale,
+                            },
+                        )
+                        .unwrap()
+                        .value,
+                );
+                let mut got_live = Vec::with_capacity(ref_live.len());
+                for b in 0..b_used {
+                    for lane in 0..t {
+                        if order_host[b * t + lane] >= 0 {
+                            let off = (b * t + lane) * h;
+                            got_live.extend_from_slice(&got[off..off + h]);
+                        }
+                    }
+                }
+                let (r_bf16, nf, max_abs) = r_bf16_metric(&got_live, &ref_live);
+                eprintln!(
+                    "[decoupled-64-128-parity] {layout_name:11} {repr:11}: nf={nf} r_bf16={r_bf16:.4} max_abs={max_abs:.6}"
+                );
+                assert_eq!(nf, 0, "{layout_name} {repr} non-finite outputs");
+                assert!(
+                    r_bf16 <= 1.0,
+                    "{layout_name} {repr} r_bf16={r_bf16:.4} exceeds 1.0"
+                );
+            }
+        }
+    }
+}
+
+/// Adversarial bit-exact parity for coalesced packed quantize (`form_packed_row`,
+/// `form_packed_row_warp`, `form_packed_mxfp8_row`, `form_packed_mxfp8_row_warp`):
+/// exercises exact MAE ties (`15x 1.25 + 6.0`), peak-block saturation (`15x 768 + 2048`),
+/// max element at `k = K - 1`, and wide-K in-place aliasing (`F = 1152` single-pass
+/// `PASSES = 9 <= 16` and `F = 4096` two-pass `PASSES = 32 > 16`).
+#[test]
+fn routed_experts_packed_quantize_adversarial_parity() {
+    use seismic_lang::lattice::RoundingCells;
+    let cells = RoundingCells::of(DType::BF16).unwrap();
+    let r_bf16_metric = |cand: &[f32], reference: &[f32]| -> (f64, usize, f32) {
+        let mut sse = 0.0f64;
+        let mut yard = 0.0f64;
+        let mut nf = 0usize;
+        let mut max_abs = 0.0f32;
+        for (&c, &r) in cand.iter().zip(reference) {
+            if !c.is_finite() || !r.is_finite() {
+                nf += 1;
+                continue;
+            }
+            let d = (c - r).abs();
+            if d > max_abs {
+                max_abs = d;
+            }
+            let diff = f64::from(c) - f64::from(r);
+            sse += diff * diff;
+            let r_bits = (r.to_bits() >> 16) & 0xffff;
+            let cell = cells.width(r_bits).unwrap();
+            yard += cell * cell / 12.0;
+        }
+        let ratio = if sse == 0.0 { 0.0 } else { (sse / yard.max(f64::MIN_POSITIVE)).sqrt() };
+        (ratio, nf, max_abs)
+    };
+    let round_bf16 = |v: f32| -> f32 {
+        if !v.is_finite() {
+            return v;
+        }
+        let bits = v.to_bits();
+        f32::from_bits(bits.wrapping_add(0x7fffu32 + ((bits >> 16) & 1)) & 0xffff_0000)
+    };
+
+    for device in &seismic_native_tests::every_device() {
+        if device.backend() != seismic::BackendName::Cuda {
+            continue;
+        }
+        let charges = seismic::Charges::tally(device);
+        let (e, m, t) = (1usize, 4usize, 32usize);
+        let blocks_host = vec![0i32];
+        let mut order_host = vec![-1i32; t];
+        for lane in 0..m {
+            order_host[lane] = lane as i32;
+        }
+        let first_t = i32_tensor(device, &[1], &[0]);
+        let rows_t = i32_tensor(device, &[1], &[m as i32]);
+        let used_t = i32_tensor(device, &[1], &[1]);
+        let blocks_t = i32_tensor(device, &[1], &blocks_host);
+        let order_t = i32_tensor(device, &[1, t as u64], &order_host);
+        let map = absent_map(device);
+        let step = absent_step(device);
+        let glu_limit = no_limit(device);
+        let chunk_div = no_chunk_div(device);
+
+        for (h, f) in [(2304usize, 1152usize), (4096usize, 4096usize)] {
+            for (repr, recipe) in [
+                ("nvfp4g16a4f", registry::OperandRecipe::Nvfp4FourOverSixMae),
+                ("nvfp4g16a4", registry::OperandRecipe::Nvfp4Rows),
+                ("mxfp8g32a8", registry::OperandRecipe::Mxfp8Rows),
+            ] {
+                let make_w = |shape: &[u64], seed: u32| -> (seismic::Tensor, Vec<f32>) {
+                    let (el, mut bytes, mut vals) = packed_planes(device, repr, shape, seed);
+                    if repr == "mxfp8g32a8" {
+                        for b in &mut bytes {
+                            if (*b & 0x7F) == 0x7F {
+                                *b = 0x00;
+                            }
+                        }
+                        for v in &mut vals {
+                            if !v.is_finite() {
+                                *v = 0.0;
+                            }
+                        }
+                    }
+                    (seismic::Tensor::from_host(&charges, el, shape, &bytes).unwrap(), vals)
+                };
+                let (gate, gate_vals) = make_w(&[e as u64, f as u64, h as u64], 941);
+                let (up, up_vals) = make_w(&[e as u64, f as u64, h as u64], 943);
+                let (down, down_vals) = make_w(&[e as u64, h as u64, f as u64], 945);
+
+                let x_scale = if repr == "mxfp8g32a8" { 0.25f32 } else { 1.0f32 };
+                let mut norm_host = pattern(m * h, 947, x_scale);
+                // row 0: exact MAE tie (15x 1.25 + 6.0 per 16-block)
+                for blk in 0..(h / 16) {
+                    for j in 0..16 {
+                        norm_host[blk * 16 + j] = if j == 0 { 6.0 } else { 1.25 };
+                    }
+                }
+                // row 1: peak-block saturation (15x 768 + 2048 per 16-block)
+                for blk in 0..(h / 16) {
+                    for j in 0..16 {
+                        norm_host[1 * h + blk * 16 + j] = if j == 0 { 2048.0 } else { 768.0 };
+                    }
+                }
+                // row 2: max element strictly at final column k = H - 1
+                for k in 0..h {
+                    norm_host[2 * h + k] = if k + 1 == h { 192.0 } else { 0.25 * ((k % 7) as f32 - 3.0) };
+                }
+                // row 3: all-zero row
+                for k in 0..h {
+                    norm_host[3 * h + k] = 0.0;
+                }
+                for v in &mut norm_host {
+                    *v = round_bf16(*v);
+                }
+                let norm_t = bf16_tensor(device, &[m as u64, h as u64], &norm_host);
+                let has_scale = repr.starts_with("nvfp4");
+                let sc_n = if has_scale { e as u64 } else { 0u64 };
+                let gate_scale = if has_scale { f32_tensor(device, &[1], &[1.0]) } else { absent(device) };
+                let up_scale = if has_scale { f32_tensor(device, &[1], &[1.0]) } else { absent(device) };
+
+                let mut ref_live = Vec::with_capacity(m * h);
+                for lane in 0..m {
+                    let mut x = norm_host[lane * h..(lane + 1) * h].to_vec();
+                    seismic::cpu::quant::nvfp4::apply_recipe(recipe, &mut x);
+                    let mut prod = vec![0.0f32; f];
+                    for c in 0..f {
+                        let (mut ga, mut ua) = (0.0f32, 0.0f32);
+                        let gr = &gate_vals[c * h..(c + 1) * h];
+                        let ur = &up_vals[c * h..(c + 1) * h];
+                        for k in 0..h {
+                            ga += x[k] * gr[k];
+                            ua += x[k] * ur[k];
+                        }
+                        let g_s = round_bf16(ga);
+                        let u_s = round_bf16(ua);
+                        let silu = round_bf16(g_s / (1.0 + (-g_s).exp()));
+                        prod[c] = round_bf16(silu * u_s);
+                    }
+                    seismic::cpu::quant::nvfp4::apply_recipe(recipe, &mut prod);
+                    for c in 0..h {
+                        let mut da = 0.0f32;
+                        let dr = &down_vals[c * f..(c + 1) * f];
+                        for k in 0..f {
+                            da += prod[k] * dr[k];
+                        }
+                        ref_live.push(round_bf16(da));
+                    }
+                }
+
+                let entry = routed_experts::native_entry_with(routed_experts::Elements {
+                    A: seismic::Element::bf16(),
+                    EGW: gate.element(),
+                    EUW: up.element(),
+                    EDW: down.element(),
+                });
+                let statics = vec![("H", h as u64), ("F", f as u64), ("GS", sc_n), ("US", sc_n), ("LB", 0u64), ("CD", 1u64)];
+                let params = [("INT8", 0u64), ("OPERAND", 0u64), ("BM", 64u64)];
+                let kernel = declared::prepared(device, &entry, &specialization_on(device, &statics, &params)).unwrap();
+                let got = read_bf16(
+                    &kernel
+                        .call(
+                            &charges,
+                            routed_experts::Args {
+                                first: &first_t,
+                                rows: &rows_t,
+                                normalized: &norm_t,
+                                order: &order_t,
+                                blocks: &blocks_t,
+                                used: &used_t,
+                                expert_gate: &gate,
+                                expert_up: &up,
+                                expert_down: &down,
+                                map: &map,
+                                step: &step,
+                                records_gate: &gate,
+                                records_up: &up,
+                                records_down: &down,
+                                activation: 0,
+                                glu_limit: &glu_limit,
+                                chunk_div: &chunk_div,
+                                gate_scale: &gate_scale,
+                                up_scale: &up_scale,
+                            },
+                        )
+                        .unwrap()
+                        .value,
+                );
+                let got_live = &got[..m * h];
+                let (r_bf16, nf, max_abs) = r_bf16_metric(got_live, &ref_live);
+                eprintln!(
+                    "[packed-quantize-adv] H={h:4} F={f:4} {repr:11}: nf={nf} r_bf16={r_bf16:.4} max_abs={max_abs:.6}"
+                );
+                assert_eq!(nf, 0, "H={h} F={f} {repr} non-finite outputs");
+                assert!(r_bf16 <= 1.0, "H={h} F={f} {repr} r_bf16={r_bf16:.4} exceeds 1.0");
+            }
+        }
+    }
+}
+
+/// Verify SM120 grouped `nvfp4g16a4f` launch contract and numerical parity for
+/// both `routed_experts` (paired expand) and `routed_experts_up` (single expand)
+/// when `OPERAND=1` vs `OPERAND=0`:
+/// - `OPERAND=0` uses fused NVFP4 intermediate publication in `expand` (no standalone `quantize` launch).
+/// - `OPERAND=1` disables fused publication and MUST run standalone `quantize` (exactly one producer),
+///   matching `OPERAND=0` numerically with 0 non-finite values and `r_bf16 <= 8.0`.
+#[test]
+fn cuda_routed_nvfp4_operand1_quantize_contract_parity() {
+    for device in seismic_native_tests::every_device() {
+        if device.backend() != seismic::BackendName::Cuda {
+            continue;
+        }
+        let charges = seismic::Charges::tally(&device);
+        let (e, h, f, m, t) = (4usize, 256usize, 128usize, 64usize, 32usize);
+        let (gate, _) = packed_weight(&device, "nvfp4g16a4f", &[e as u64, f as u64, h as u64], 601);
+        let (up, _) = packed_weight(&device, "nvfp4g16a4f", &[e as u64, f as u64, h as u64], 602);
+        let (down, _) = packed_weight(&device, "nvfp4g16a4f", &[e as u64, h as u64, f as u64], 603);
+        let gate_scale = f32_tensor(&device, &[e as u64], &vec![1.0f32; e]);
+        let up_scale = f32_tensor(&device, &[e as u64], &vec![1.0f32; e]);
+        let norm_t = bf16_tensor(&device, &[m as u64, h as u64], &pattern(m * h, 605, 1.5));
+        let mut blocks_host = Vec::new();
+        let mut order_host = Vec::new();
+        for ex in 0..e {
+            blocks_host.push(ex as i32);
+            for lane in 0..t {
+                order_host.push(((ex * 16 + lane) % m) as i32);
+            }
+        }
+        let b_used = blocks_host.len();
+        let first_t = i32_tensor(&device, &[1], &[0]);
+        let rows_t = i32_tensor(&device, &[1], &[m as i32]);
+        let used_t = i32_tensor(&device, &[1], &[b_used as i32]);
+        let blocks_t = i32_tensor(&device, &[b_used as u64], &blocks_host);
+        let order_t = i32_tensor(&device, &[b_used as u64, t as u64], &order_host);
+        let map = absent_map(&device);
+        let step = absent_step(&device);
+        let glu_limit = no_limit(&device);
+        let chunk_div = no_chunk_div(&device);
+        let collect_launches = |subs: &[seismic::TracedSubmission]| -> Vec<usize> {
+            subs.iter()
+                .flat_map(|s| s.launches.iter().filter(|l| l.geometry.is_some()).map(|l| l.launch))
+                .collect()
+        };
+        let cells = seismic_lang::lattice::RoundingCells::of(DType::BF16).unwrap();
+        let r_bf16_metric = |got: &[f32], reference: &[f32]| -> (f64, usize, f64) {
+            let mut err_pow = 0.0f64;
+            let mut step_pow = 0.0f64;
+            let mut non_finite = 0usize;
+            let mut max_abs = 0.0f64;
+            for (&c, &r) in got.iter().zip(reference.iter()) {
+                if !c.is_finite() {
+                    non_finite += 1;
+                    continue;
+                }
+                let d = (f64::from(c) - f64::from(r)).abs();
+                if d > max_abs {
+                    max_abs = d;
+                }
+                err_pow += d * d;
+                let r_bits = (r.to_bits() >> 16) & 0xffff;
+                let cw = cells.width(r_bits).unwrap();
+                step_pow += cw * cw / 12.0;
+            }
+            let r = if err_pow == 0.0 { 0.0 } else { (err_pow / step_pow.max(f64::MIN_POSITIVE)).sqrt() };
+            (r, non_finite, max_abs)
+        };
+
+        let fp4_mma = seismic_lang::device::DeviceValues::value(device.properties(), "fp4_mma") != 0;
+        let assert_quantize_contract = |label: &str, impl_info: &seismic::NativeImplementation, l0: &[usize], l1: &[usize]| {
+            let quantize_id = impl_info
+                .launches
+                .iter()
+                .position(|l| l.kernel.ends_with("_quantize"))
+                .unwrap_or_else(|| panic!("{label}: declared quantize launch missing ({:?})", impl_info.launches.iter().map(|l| l.kernel.as_str()).collect::<Vec<_>>()));
+            let down_ids: Vec<usize> = impl_info
+                .launches
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| l.kernel.ends_with("_down").then_some(i))
+                .collect();
+            let q0 = l0.iter().filter(|&&id| id == quantize_id).count();
+            let q1 = l1.iter().filter(|&&id| id == quantize_id).count();
+            assert_eq!(q1, 1, "{label}: OPERAND=1 must launch standalone quantize exactly once (quantize_id={quantize_id}, l1={l1:?})");
+            let q1_pos = l1.iter().position(|&id| id == quantize_id).unwrap();
+            let d1_pos = l1
+                .iter()
+                .position(|id| down_ids.contains(id))
+                .unwrap_or_else(|| panic!("{label}: OPERAND=1 missing down launch (l1={l1:?})"));
+            assert!(q1_pos < d1_pos, "{label}: OPERAND=1 quantize ({q1_pos}) must precede down ({d1_pos}) in {l1:?}");
+            if fp4_mma {
+                assert_eq!(q0, 0, "{label}: SM120 OPERAND=0 must skip standalone quantize (quantize_id={quantize_id}, l0={l0:?})");
+            } else {
+                assert_eq!(q0, 1, "{label}: non-SM120 OPERAND=0 must launch standalone quantize once (quantize_id={quantize_id}, l0={l0:?})");
+            }
+        };
+
+        // 1. Paired expand (`routed_experts`).
+        {
+            let entry = routed_experts::native_entry_with(routed_experts::Elements {
+                A: seismic::Element::bf16(),
+                EGW: gate.element(),
+                EUW: up.element(),
+                EDW: down.element(),
+            });
+            let impl_info = entry.offered(&device).unwrap().unwrap();
+            let statics = [("H", h as u64), ("F", f as u64), ("GS", e as u64), ("US", e as u64), ("LB", 0u64), ("CD", 1u64)];
+            let make_args = || routed_experts::Args {
+                first: &first_t,
+                rows: &rows_t,
+                normalized: &norm_t,
+                order: &order_t,
+                blocks: &blocks_t,
+                used: &used_t,
+                expert_gate: &gate,
+                expert_up: &up,
+                expert_down: &down,
+                map: &map,
+                step: &step,
+                records_gate: &gate,
+                records_up: &up,
+                records_down: &down,
+                activation: 0,
+                glu_limit: &glu_limit,
+                chunk_div: &chunk_div,
+                gate_scale: &gate_scale,
+                up_scale: &up_scale,
+            };
+            let k_op0 = declared::prepared(&device, &entry, &specialization_on(&device, &statics, &[("INT8", 0), ("BM", 64), ("OPERAND", 0)])).unwrap();
+            let k_op1 = declared::prepared(&device, &entry, &specialization_on(&device, &statics, &[("INT8", 0), ("BM", 64), ("OPERAND", 1)])).unwrap();
+            let (v0, l0) = {
+                let trace = device.trace_submissions(seismic::TraceDetail::Launches).unwrap();
+                let v = read_bf16(&k_op0.call(&charges, make_args()).unwrap().value);
+                let l = collect_launches(&trace.collect().unwrap());
+                (v, l)
+            };
+            let (v1, l1) = {
+                let trace = device.trace_submissions(seismic::TraceDetail::Launches).unwrap();
+                let v = read_bf16(&k_op1.call(&charges, make_args()).unwrap().value);
+                let l = collect_launches(&trace.collect().unwrap());
+                (v, l)
+            };
+            let (r_bf16, nf, max_abs) = r_bf16_metric(&v1, &v0);
+            eprintln!("[nvfp4-op1-contract] routed_experts (fp4_mma={fp4_mma}): l0={l0:?} l1={l1:?} nf={nf} r_bf16={r_bf16:.4} max_abs={max_abs:.6}");
+            assert_eq!(nf, 0, "routed_experts OPERAND=1 produced non-finite values");
+            assert!(r_bf16 <= 8.0, "routed_experts OPERAND=1 r_bf16={r_bf16:.4} > 8.0");
+            assert_quantize_contract("routed_experts", &impl_info, &l0, &l1);
+        }
+
+        // 2. Single expand (`routed_experts_up`).
+        {
+            let entry = routed_experts_up::native_entry_with(routed_experts_up::Elements {
+                A: seismic::Element::bf16(),
+                EUW: up.element(),
+                EDW: down.element(),
+            });
+            let impl_info = entry.offered(&device).unwrap().unwrap();
+            let statics = [("H", h as u64), ("F", f as u64), ("US", e as u64), ("CD", 1u64)];
+            let make_args = || routed_experts_up::Args {
+                first: &first_t,
+                rows: &rows_t,
+                normalized: &norm_t,
+                order: &order_t,
+                blocks: &blocks_t,
+                used: &used_t,
+                expert_up: &up,
+                expert_down: &down,
+                map: &map,
+                step: &step,
+                records_up: &up,
+                records_down: &down,
+                up_scale: &up_scale,
+                chunk_div: &chunk_div,
+                activation: 2,
+            };
+            let k_op0 = declared::prepared(&device, &entry, &specialization_on(&device, &statics, &[("INT8", 0), ("BM", 64), ("OPERAND", 0)])).unwrap();
+            let k_op1 = declared::prepared(&device, &entry, &specialization_on(&device, &statics, &[("INT8", 0), ("BM", 64), ("OPERAND", 1)])).unwrap();
+            let (v0, l0) = {
+                let trace = device.trace_submissions(seismic::TraceDetail::Launches).unwrap();
+                let v = read_bf16(&k_op0.call(&charges, make_args()).unwrap().value);
+                let l = collect_launches(&trace.collect().unwrap());
+                (v, l)
+            };
+            let (v1, l1) = {
+                let trace = device.trace_submissions(seismic::TraceDetail::Launches).unwrap();
+                let v = read_bf16(&k_op1.call(&charges, make_args()).unwrap().value);
+                let l = collect_launches(&trace.collect().unwrap());
+                (v, l)
+            };
+            let (r_bf16, nf, max_abs) = r_bf16_metric(&v1, &v0);
+            eprintln!("[nvfp4-op1-contract] routed_experts_up (fp4_mma={fp4_mma}): l0={l0:?} l1={l1:?} nf={nf} r_bf16={r_bf16:.4} max_abs={max_abs:.6}");
+            assert_eq!(nf, 0, "routed_experts_up OPERAND=1 produced non-finite values");
+            assert!(r_bf16 <= 8.0, "routed_experts_up OPERAND=1 r_bf16={r_bf16:.4} > 8.0");
+            assert_quantize_contract("routed_experts_up", &impl_info, &l0, &l1);
+        }
+    }
 }

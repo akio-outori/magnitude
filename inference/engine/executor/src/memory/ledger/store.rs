@@ -220,6 +220,41 @@ impl DeviceLedgers {
         }
     }
 
+    /// Clone these ledgers with a distinct synthetic host store sharing the
+    /// same `Changes` coordinator so unit tests can exercise split-store
+    /// discrete-GPU paths (such as host-parking an evicted idle drafter) on
+    /// any host without needing physical discrete VRAM.
+    #[cfg(test)]
+    pub(crate) fn with_split_host_store(&self, total: u64, free: u64) -> (Self, Ledger) {
+        let host = Ledger {
+            store: Arc::new(Store {
+                identity: seismic::StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([0xD5; 16])),
+                state: Mutex::new(State::default()),
+                changes: self.device.store.changes.clone(),
+                pressure: Arc::default(),
+                footprints: self.device.store.footprints.clone(),
+            }),
+            shape: self.host.shape.clone(),
+        };
+        let at = std::time::Instant::now();
+        host.read(
+            host.sampled(at),
+            Reading::device(
+                total,
+                free,
+                seismic::Lag { release: std::time::Duration::ZERO, growth: std::time::Duration::ZERO },
+            ),
+        );
+        (
+            Self {
+                device: self.device.clone(),
+                host: host.clone(),
+                reached_host: self.reached_host.clone(),
+            },
+            host,
+        )
+    }
+
     /// Whether the stores `device` reaches hold `demand` beside every
     /// committed claim, at `reading`'s OS figures with every holding since
     /// counted: [`Self::claim_at`]'s check, holding nothing.
@@ -1366,13 +1401,16 @@ impl Recorded {
     /// each holding exactly what its allocations charged
     /// ([`Claim::fit_allocated`]). A group's class beyond one place is
     /// claimed as the group opens, never here.
-    pub fn claim_arena(&mut self, ledger: &Ledger) -> ArenaClaim {
+    pub fn claim_arena(&mut self, ledger: &Ledger, mut reserve: u64) -> ArenaClaim {
         let store = ledger.store();
         let (mut arena, rest): (Vec<Claim>, Vec<Claim>) = std::mem::take(&mut self.claims)
             .into_iter()
             .partition(|claim| claim.kind() == CommittedKind::Arena && claim.ledger().store.identity == store);
         self.claims = rest;
-        arena.iter_mut().for_each(Claim::fit_allocated);
+        for claim in &mut arena {
+            let kept = claim.fit_allocated_with_reserve(reserve);
+            reserve = reserve.saturating_sub(kept);
+        }
         ArenaClaim::of(arena)
     }
 
@@ -1488,10 +1526,12 @@ pub(crate) fn device_grant(
                 DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left }
             }
             seismic::GrantKind::DeviceUnopened => {
-                let capacity = topology.store(first.store()).expect("a path's store is of its revision").capacity().value;
+                let store_id = first.store();
+                let capacity = topology.store(store_id).expect("a path's store is of its revision").capacity().value;
                 let free = sample.grant.map_or_else(grant_from_status, |grant| grant.left);
                 let cache_reserve = match executor.backend() {
-                    seismic::BackendName::Cuda | seismic::BackendName::Vulkan => {
+                    seismic::BackendName::Cuda => record_cuda_unopened_free(store_id, free),
+                    seismic::BackendName::Vulkan => {
                         crate::memory::supply::discrete_device_cache_reserve(capacity)
                     }
                     _ => 0,
@@ -1499,14 +1539,16 @@ pub(crate) fn device_grant(
                 DeviceGrant::Own { capacity, free, cache_reserve }
             }
             seismic::GrantKind::DeviceOpened => {
-                let store_capacity = topology.store(first.store()).expect("a path's store is of its revision").capacity().value;
+                let store_id = first.store();
+                let store_capacity = topology.store(store_id).expect("a path's store is of its revision").capacity().value;
                 let capacity = match grant.bytes.by {
                     seismic::ReportedBy::DxgiLocalBudget => store_capacity.min(grant.bytes.value),
                     _ => store_capacity,
                 };
                 let free = grant_from_status().min(capacity);
                 let cache_reserve = match executor.backend() {
-                    seismic::BackendName::Cuda | seismic::BackendName::Vulkan => {
+                    seismic::BackendName::Cuda => measure_cuda_opened_reserve(store_id, free, capacity),
+                    seismic::BackendName::Vulkan => {
                         crate::memory::supply::discrete_device_cache_reserve(capacity)
                     }
                     _ => 0,
@@ -1542,6 +1584,36 @@ fn dedicated_left(topology: &seismic::DeviceTopology, path_ids: &[seismic::Acces
         .try_fold(0u64, |sum, left| left.map(|bytes| sum.saturating_add(bytes)))
 }
 
+#[derive(Clone, Copy, Default)]
+struct CudaCtxTrack {
+    unopened_free: Option<u64>,
+    measured_reserve: Option<u64>,
+}
+
+fn cuda_ctx_tracker() -> &'static std::sync::Mutex<std::collections::HashMap<seismic::StoreId, CudaCtxTrack>> {
+    static TRACKER: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<seismic::StoreId, CudaCtxTrack>>,
+    > = std::sync::OnceLock::new();
+    TRACKER.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn record_cuda_unopened_free(store: seismic::StoreId, free: u64) -> u64 {
+    let mut map = cuda_ctx_tracker().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(store).or_default();
+    if entry.measured_reserve.is_none() {
+        entry.unopened_free = Some(free);
+    }
+    entry.measured_reserve.unwrap_or(0)
+}
+
+fn measure_cuda_opened_reserve(store: seismic::StoreId, free_after: u64, capacity: u64) -> u64 {
+    let mut map = cuda_ctx_tracker().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(store).or_default();
+    *entry.measured_reserve.get_or_insert_with(|| {
+        crate::memory::supply::cuda_primary_ctx_reserve(entry.unopened_free, free_after, capacity)
+    })
+}
+
 /// Whether `device`'s storage and host RAM share host RAM's ceiling: its
 /// placement reaches host RAM, on unified memory as its one store and on an
 /// APU whose carve-out is a store apart after the carve-out. A discrete
@@ -1560,9 +1632,6 @@ fn executor_shares_host(topology: &seismic::DeviceTopology, executor: &seismic::
     topology.shared_ranges_lie_in_device_memory(executor)
 }
 
-/// Whether `device`'s placement of `contract` continues from its first
-/// store into host RAM: an APU whose carve-out is a store apart, whose
-/// device storage lands in host RAM once the carve-out is full.
 /// Of `stores`, the one whose holdings exceed its limit the more
 /// ([`Estimate::excess`]): the store a shrink of what spans them relieves,
 /// whose blocks it returns. None where none is over.
@@ -1575,6 +1644,9 @@ pub(crate) fn pressed(stores: [&Ledger; 2]) -> Option<seismic::StoreIdentity> {
         .map(|(_, store)| store)
 }
 
+/// Whether `device`'s placement of `contract` continues from its first
+/// store into host RAM: an APU whose carve-out is a store apart, whose
+/// device storage lands in host RAM once the carve-out is full.
 pub(crate) fn continues_into_host(device: &seismic::Device, contract: seismic::Contract) -> bool {
     executor_continues_into_host(device.topology(), device.info(), contract)
 }
@@ -1882,6 +1954,7 @@ mod tests {
             continues: Some((seismic::StoreIdentity::HostRam, in_host)),
             at: slots,
             owed: 0,
+            prefill_reserve: 0,
             shape: BankShape::new(GB, 0, 128, 128),
             charge: Box::new(|slots| slots * GB),
         }];

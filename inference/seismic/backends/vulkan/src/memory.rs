@@ -25,15 +25,26 @@ use crate::device::Inner;
 use crate::instance::Instance;
 use ash::vk;
 use seismic_compiler::blocks::{
-    charge_block, charge_block_for, first_fit, largest_shared, takes_own_block, FreeRanges,
-    PackedBlock, BLOCK_CAP_BYTES,
+    charge_block, charge_block_for, first_fit_where, largest_shared_where, takes_own_block,
+    FreeRanges, PackedBlock, BLOCK_CAP_BYTES, FIRST_BLOCK_BYTES,
 };
-use seismic_compiler::errors::ExecutionError;
+use seismic_compiler::errors::{ExecutionError, RefusalReading};
 use seismic_memory::entry::{CarvableCharge, Carved, Change, Charge, Entry, Store, Wiring};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 /// Every allocation starts at least this aligned.
 const MINIMUM_ALIGNMENT: u64 = 16;
+/// Practical simultaneous `VkDeviceMemory` object budget used to floor
+/// `least_object` when a driver advertises a huge `maxMemoryAllocationCount`
+/// (such as `u32::MAX` on AMDVLK, RADV, and Mesa ANV). Matches Vulkan's
+/// guaranteed `maxMemoryAllocationCount` floor (4096) so granule pools pack
+/// slabs into multi-granule blocks instead of creating tens of thousands of
+/// individual `VkDeviceMemory` + `vkMapMemory` + BDA objects that exhaust
+/// WDDM/driver per-process handle limits or Linux `vm.max_map_count`.
+const TARGET_MEMORY_OBJECTS: u64 = 4096;
+/// Minimum non-device-local headroom reserved for driver command buffers,
+/// indirect buffers, and descriptor pools during `vkQueueSubmit2`.
+const COMMAND_SUBMIT_HEADROOM_MIN: u64 = 16 << 20;
 
 /// The stores of the embedder's ledger a device's memory lies in, which it
 /// is opened with: each memory type's (kind's), and host RAM's, which
@@ -107,9 +118,24 @@ pub(crate) struct Block {
     allocated_bytes: u64,
     /// Base of the persistent mapping; null for unmapped memory.
     mapped: *mut u8,
+    /// The ledger entry whose allocations share this block (`None` for
+    /// unowned/own-charged pool blocks): ranges from different entries never
+    /// share a block so releasing an ephemeral entry always empties and frees
+    /// its blocks immediately.
+    owner: Option<Weak<dyn Entry>>,
     dedicated: bool,
     free: Mutex<FreeRanges>,
     held: Held,
+}
+
+impl Block {
+    fn belongs_to(&self, entry: Option<&Arc<dyn Entry>>) -> bool {
+        match (&self.owner, entry) {
+            (Some(owner), Some(entry)) => owner.upgrade().is_some_and(|o| Arc::ptr_eq(&o, entry)),
+            (None, None) => true,
+            _ => false,
+        }
+    }
 }
 
 /// What a block's memory is held as.
@@ -564,16 +590,34 @@ fn heap_bytes(layout: &crate::MemoryLayout) -> Result<u64, String> {
 }
 
 /// The least bytes of each memory object of the device `info` describes:
-/// its heaps over `maxMemoryAllocationCount`, so its memory objects stay
-/// within the count by construction. What discovery reports
-/// (`seismic_topology::VulkanReport::least_object`) and the device's blocks
-/// are at least.
+/// at least its heaps over `maxMemoryAllocationCount` (so the hardware/API
+/// limit is respected by construction) and at least its heaps over
+/// [`TARGET_MEMORY_OBJECTS`] capped by [`FIRST_BLOCK_BYTES`] and the device's
+/// block cap (so drivers advertising `u32::MAX` such as AMDVLK, RADV, and ANV
+/// still pack granule pools into multi-granule blocks rather than creating
+/// tens of thousands of individual `VkDeviceMemory` objects). What discovery
+/// reports (`seismic_topology::VulkanReport::least_object`) and the device's
+/// blocks are at least.
 pub(crate) fn least_object(info: &crate::DeviceInfo) -> Result<u64, String> {
     let object_limit = info.limits.max_memory_allocations;
     if object_limit == 0 {
         return Err("the device allows no memory object".to_owned());
     }
-    Ok(heap_bytes(&info.memory)?.div_ceil(object_limit))
+    let heaps = heap_bytes(&info.memory)?;
+    let block_cap = info.limits.max_allocation_bytes.min(BLOCK_CAP_BYTES);
+    Ok(least_object_bytes(heaps, object_limit, block_cap))
+}
+
+/// Pure calculation for [`least_object`]: respects both the device's declared
+/// `object_limit` (`heaps / object_limit`) and the practical
+/// [`TARGET_MEMORY_OBJECTS`] budget (`(heaps / 4096).min(64 MiB).min(block_cap)`).
+fn least_object_bytes(heaps: u64, object_limit: u64, block_cap: u64) -> u64 {
+    let hard_least = heaps.div_ceil(object_limit);
+    let target_least = heaps
+        .div_ceil(TARGET_MEMORY_OBJECTS)
+        .min(FIRST_BLOCK_BYTES)
+        .min(block_cap);
+    hard_least.max(target_least)
 }
 
 impl Memory {
@@ -631,7 +675,8 @@ impl Memory {
             ));
         }
         let heap_blocks = (0..layout.heaps.len()).map(|_| AtomicU64::new(0)).collect();
-        Ok(Self {
+        let initial_budgets = crate::device::heap_budgets(&instance, physical);
+        let memory = Self {
             device_kinds,
             upload_kinds,
             staging_kind,
@@ -659,7 +704,18 @@ impl Memory {
                 baseline,
                 beyond: AtomicU64::new(baseline),
             },
-        })
+        };
+        tracing::info!(
+            device = %info.name,
+            memory_is_host = info.device_type.memory_is_host(),
+            max_memory_allocations = object_limit,
+            least_object,
+            block_cap,
+            max_allocation = info.limits.max_allocation_bytes,
+            heaps = %memory.format_heaps(&initial_budgets),
+            "opened Vulkan memory allocator",
+        );
+        Ok(memory)
     }
 
     /// Begin a block's transition: until it drops, no reconciliation reads.
@@ -818,7 +874,7 @@ impl Memory {
         let bytes = bytes.max(1);
         let alignment = alignment.max(MINIMUM_ALIGNMENT);
         let mut blocks = pool.blocks.lock().expect("pool lock is never poisoned");
-        let found = first_fit(&blocks, bytes, alignment)
+        let found = first_fit_where(&blocks, bytes, alignment, |block| block.belongs_to(entry))
             .map(|(index, offset)| (blocks[index].clone(), offset));
         let (block, offset, carved) = match found {
             Some((block, offset)) => {
@@ -826,8 +882,9 @@ impl Memory {
                 (block, offset, carved)
             }
             None => {
+                let largest = largest_shared_where(&blocks, |block| block.belongs_to(entry));
                 let (block, carved) =
-                    self.create(device, pool, largest_shared(&blocks), bytes, stores, entry)?;
+                    self.create(device, pool, largest, bytes, stores, entry)?;
                 let offset = block
                     .take(bytes, alignment)
                     .expect("a new block holds its first allocation");
@@ -909,13 +966,8 @@ impl Memory {
             }
         };
         let own_left = self.own_left(stores);
-        let room_of = |candidate: &PoolType| {
-            let heap = budgets[candidate.heap as usize];
-            let device_local = self.layout.heaps[candidate.heap as usize].device_local;
-            heap_room(heap.budget, heap.usage, own_left.filter(|_| device_local))
-        };
         for candidate in &pool.passable {
-            let room = room_of(candidate);
+            let room = self.passable_heap_room(candidate.heap, &budgets, own_left);
             if least > room {
                 continue;
             }
@@ -924,40 +976,160 @@ impl Memory {
                 Err(error) if error.capacity_refusal().is_some() => continue,
                 Err(error) => return Err(error),
             };
-            match create_block(self, device, *candidate, dedicated, shader_addressable, holding) {
+            match create_block(
+                self,
+                device,
+                *candidate,
+                dedicated,
+                shader_addressable,
+                entry.map(Arc::downgrade),
+                holding,
+            ) {
                 Ok(created) => return Ok(created),
                 Err(error) if error.capacity_refusal().is_some() => {}
                 Err(error) => return Err(error),
             }
         }
-        let room = room_of(&pool.last);
+        let heap = budgets[pool.last.heap as usize];
+        let device_local = self.layout.heaps[pool.last.heap as usize].device_local;
+        let room = heap_room(heap.budget, heap.usage, own_left.filter(|_| device_local));
         // A device-local type its kernel driver counts no room in would be
         // placed elsewhere behind its type: refused, so the allocation
         // passes to its placement's next store.
-        if self.layout.heaps[pool.last.heap as usize].device_local && own_left.is_some_and(|left| least > left) {
+        if device_local && own_left.is_some_and(|left| least > left) {
             return Err(ExecutionError::AllocationCapacity { required: least.into(), available: room });
         }
-        let holding = charge(&pool.last, room)?;
-        create_block(self, device, pool.last, dedicated, shader_addressable, holding)
+        let holding = match charge(&pool.last, room) {
+            Ok(holding) => holding,
+            Err(error) => {
+                if error.capacity_refusal().is_some() {
+                    self.log_terminal_refusal("pool_block", pool.last, least, &budgets, &error);
+                }
+                return Err(error);
+            }
+        };
+        match create_block(
+            self,
+            device,
+            pool.last,
+            dedicated,
+            shader_addressable,
+            entry.map(Arc::downgrade),
+            holding,
+        ) {
+            Ok(created) => Ok(created),
+            Err(error) => {
+                if error.capacity_refusal().is_some() {
+                    let fresh = crate::device::heap_budgets(&self.instance, self.physical);
+                    self.log_terminal_refusal("pool_block", pool.last, least, &fresh, &error);
+                }
+                Err(error)
+            }
+        }
     }
 
-    /// Live headroom for additional dedicated pool blocks on a discrete
-    /// device's non-device-local (GTT) heap, keeping command-submission
-    /// headroom free. `None` for device-local heaps or unified devices whose
-    /// heaps are all in `device_heaps`.
-    fn non_device_local_block_room(&self, heap: u32) -> Option<u64> {
-        let heap_index = heap as usize;
-        if self.device_heaps.contains(&heap) || self.layout.heaps[heap_index].device_local {
-            return None;
+    /// Format per-heap size, budget, usage, and tracked block bytes for
+    /// open and terminal-refusal diagnostics.
+    fn format_heaps(&self, budgets: &[crate::HeapBudget]) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        for (index, heap) in self.layout.heaps.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            let reported = budgets.get(index).copied().unwrap_or(crate::HeapBudget { budget: 0, usage: 0 });
+            let tracked = self.heap_blocks[index].load(Ordering::SeqCst);
+            let _ = write!(
+                out,
+                "heap[{index}](dl={}, size={}, budget={}, usage={}, tracked={})",
+                heap.device_local, heap.bytes, reported.budget, reported.usage, tracked
+            );
         }
-        let budgets = crate::device::heap_budgets(&self.instance, self.physical);
+        out
+    }
+
+    fn log_terminal_refusal(
+        &self,
+        purpose: &str,
+        pool: PoolType,
+        required: u64,
+        budgets: &[crate::HeapBudget],
+        error: &ExecutionError,
+    ) {
+        tracing::warn!(
+            purpose,
+            kind = pool.kind,
+            memory_type = pool.memory_type,
+            heap = pool.heap,
+            device_local = self.layout.heaps[pool.heap as usize].device_local,
+            required,
+            objects = self.objects(),
+            object_limit = self.object_limit,
+            least_object = self.least_object,
+            heaps = %self.format_heaps(budgets),
+            reason = %error,
+            "Vulkan allocation refused",
+        );
+    }
+
+    /// Available bytes on `heap` when evaluating a passable candidate (a heap
+    /// with a fallback kind behind it): uses the submission-headroom guard for
+    /// non-device-local heaps and lag-free `budget - max(usage, tracked)` for
+    /// device-local heaps so spill skips a full carve-out heap without
+    /// hammering `vkAllocateMemory`, within the device's own memory left
+    /// (`own_left`, [`Self::own_left`]) where it is read.
+    fn passable_heap_room(&self, heap: u32, budgets: &[crate::HeapBudget], own_left: Option<u64>) -> u64 {
+        if let Some(room) = self.non_device_local_room(heap, budgets) {
+            return room.available;
+        }
+        let heap_index = heap as usize;
         let reported = budgets[heap_index];
         let tracked = self.heap_blocks[heap_index].load(Ordering::SeqCst);
-        Some(non_device_local_block_room(
+        let room = passable_device_local_block_room(
             self.layout.heaps[heap_index].bytes,
             reported.budget,
             reported.usage,
             tracked,
+        );
+        own_left.map_or(room, |left| room.min(left))
+    }
+
+    /// Live headroom details for additional dedicated pool blocks on any
+    /// non-device-local (GTT / Windows shared) heap — on both discrete and
+    /// integrated devices — keeping unallocated command-submission headroom
+    /// free so pool slabs never exhaust the shared heap required by
+    /// `vkQueueSubmit2` (#322). `None` for device-local heaps.
+    fn non_device_local_room(&self, heap: u32, budgets: &[crate::HeapBudget]) -> Option<NonDeviceLocalRoom> {
+        let heap_index = heap as usize;
+        if self.layout.heaps[heap_index].device_local {
+            return None;
+        }
+        let reported = budgets[heap_index];
+        let tracked = self.heap_blocks[heap_index].load(Ordering::SeqCst);
+        // Reserve only *unallocated future* submission headroom: double-buffered
+        // H2D/D2H staging, one upload/argument slab, and bounded command-buffer
+        // / descriptor-pool margin. Do NOT include reconciled `driver.beyond -
+        // driver.baseline`: on UMA that driver usage is already inside
+        // `reported.usage` (subtracting it again double-counts), and on
+        // discrete GPUs `driver.beyond` measures VRAM, not GTT.
+        let device_local_bytes: u64 = self
+            .layout
+            .heaps
+            .iter()
+            .filter(|h| h.device_local)
+            .map(|h| h.bytes)
+            .sum();
+        let staging_unit = crate::device::staging_bytes_for_device(device_local_bytes, None);
+        let staging_bound = staging_unit.saturating_mul(2);
+        let upload_bound = self.least_object.max(staging_unit);
+        let command_bound = staging_unit.max(COMMAND_SUBMIT_HEADROOM_MIN);
+        let submit_reserve = submit_reserve_bytes(staging_bound, upload_bound, command_bound);
+        Some(non_device_local_room(
+            self.layout.heaps[heap_index].bytes,
+            reported.budget,
+            reported.usage,
+            tracked,
+            submit_reserve,
         ))
     }
 
@@ -965,8 +1137,10 @@ impl Memory {
     /// device's non-device-local (GTT) heap, or `None` when the device has no
     /// separate non-device-local host-tier heap.
     pub(crate) fn host_tier_headroom(&self) -> Option<u64> {
-        self.host_tier_heap
-            .and_then(|heap| self.non_device_local_block_room(heap))
+        let heap = self.host_tier_heap?;
+        let budgets = crate::device::heap_budgets(&self.instance, self.physical);
+        self.non_device_local_room(heap, &budgets)
+            .map(|room| room.available)
     }
 
     /// Live room for one more memory object on device-local `heap`: what
@@ -988,44 +1162,110 @@ impl Memory {
         stores.own_left.as_ref().zip(self.location).and_then(|(left, location)| left(location))
     }
 
-    /// A block of its own of `bytes` of memory type `kind`, charged exactly
-    /// to `entry` before its memory is allocated, and freed when its range
-    /// drops (`Device::allocate_block`, which zeroes it). Refused
-    /// (`ExecutionError::AllocationCapacity`) where its heap has no room for
-    /// it now: a device-local heap where its budget, or its device's own
-    /// memory as the kernel driver counts it ([`Self::own_left`]), leaves less than
-    /// the block ([`Self::device_local_block_room`]), so a block of a
-    /// device-local type lies in the device's own memory, never placed
-    /// elsewhere by the driver behind its type; a discrete device's GTT heap
-    /// past its submission headroom ([`Self::non_device_local_block_room`]).
-    /// The caller passes the block on to its next kind
-    /// (`allocate_across_kinds`).
-    pub(crate) fn block(
+    /// A block of its own of `bytes` on the first kind of `kinds` that admits
+    /// it, charged exactly to `entry` before its memory is allocated, and
+    /// freed when its range drops (`Device::allocate_block_kinds`, which
+    /// zeroes it). Passable kinds whose heap lacks headroom are skipped
+    /// directly without hammering `vkAllocateMemory`; terminal refusals are
+    /// logged with per-heap and object-count diagnostics. A device-local
+    /// kind's room is also within its device's own memory as the kernel
+    /// driver counts it ([`Self::own_left`]), so a block of a device-local
+    /// type lies in the device's own memory, never placed elsewhere by the
+    /// driver behind its type.
+    pub(crate) fn block_kinds(
         &self,
         device: &ash::Device,
-        kind: u32,
+        kinds: &[u32],
         bytes: u64,
         entry: &Arc<dyn Entry>,
         stores: &MemoryStores,
     ) -> Result<Range, ExecutionError> {
-        let (bytes, pool) = self.own_block(kind, bytes)?;
-        let room = self
-            .non_device_local_block_room(pool.heap)
-            .or_else(|| self.device_local_block_room(pool.heap, stores));
-        if let Some(available) = room {
-            let required = bytes.max(self.least_object);
+        let (&last, passable) = kinds.split_last().ok_or_else(|| {
+            ExecutionError::AllocationFailed("Vulkan allocates no block with no kinds".to_owned())
+        })?;
+        let bytes = self.own_block_bytes(bytes)?;
+        let required = bytes.max(self.least_object);
+        let budgets = crate::device::heap_budgets(&self.instance, self.physical);
+        let own_left = self.own_left(stores);
+
+        for &kind in passable {
+            let pool = self.resolve_block_kind(kind)?;
+            let room = self.passable_heap_room(pool.heap, &budgets, own_left);
+            if required > room {
+                continue;
+            }
+            let change = entry.change();
+            let charge = match Charge::take(&change, entry, bytes, Wiring::Pageable) {
+                Ok(charge) => charge,
+                Err(_) => continue,
+            };
+            match create_block(
+                self,
+                device,
+                pool,
+                true,
+                true,
+                Some(Arc::downgrade(entry)),
+                Holding::Charged(&change, charge),
+            ) {
+                Ok((block, carved)) => {
+                    debug_assert!(carved.is_none());
+                    return Ok(Range { pool: None, block, offset: 0, bytes });
+                }
+                Err(error) if error.capacity_refusal().is_some() => continue,
+                Err(error) => return Err(error),
+            }
+        }
+
+        let pool = self.resolve_block_kind(last)?;
+        if let Some(available) = self.device_local_block_room(pool.heap, stores) {
             if required > available {
-                return Err(ExecutionError::AllocationCapacity {
-                    required: required.into(),
-                    available,
-                });
+                return Err(ExecutionError::AllocationCapacity { required: required.into(), available });
+            }
+        }
+        if let Some(room) = self.non_device_local_room(pool.heap, &budgets) {
+            if required > room.available {
+                let error = ExecutionError::DeviceRefused {
+                    required,
+                    reading: RefusalReading::HeapReserve {
+                        heap: pool.heap,
+                        budget: room.effective_budget,
+                        usage: room.effective_usage,
+                        reserve: room.submit_reserve,
+                    },
+                };
+                self.log_terminal_refusal("granule_block", pool, required, &budgets, &error);
+                return Err(error);
             }
         }
         // The charge, the memory and the record of it are one change.
         let change = entry.change();
-        let charge = Charge::take(&change, entry, bytes, Wiring::Pageable)?;
-        let (block, carved) =
-            create_block(self, device, pool, true, true, Holding::Charged(&change, charge))?;
+        let charge = match Charge::take(&change, entry, bytes, Wiring::Pageable) {
+            Ok(charge) => charge,
+            Err(refused) => {
+                let error = ExecutionError::from(refused);
+                self.log_terminal_refusal("granule_block", pool, required, &budgets, &error);
+                return Err(error);
+            }
+        };
+        let (block, carved) = match create_block(
+            self,
+            device,
+            pool,
+            true,
+            true,
+            Some(Arc::downgrade(entry)),
+            Holding::Charged(&change, charge),
+        ) {
+            Ok(created) => created,
+            Err(error) => {
+                if error.capacity_refusal().is_some() {
+                    let fresh = crate::device::heap_budgets(&self.instance, self.physical);
+                    self.log_terminal_refusal("granule_block", pool, required, &fresh, &error);
+                }
+                return Err(error);
+            }
+        };
         debug_assert!(carved.is_none());
         Ok(Range { pool: None, block, offset: 0, bytes })
     }
@@ -1035,15 +1275,16 @@ impl Memory {
     /// and admitted by no ledger, its memory counted as the driver's
     /// ([`Held::Driver`]), freed when its range is released.
     pub(crate) fn driver_block(&self, device: &ash::Device, kind: u32, bytes: u64) -> Result<Range, ExecutionError> {
-        let (bytes, pool) = self.own_block(kind, bytes)?;
-        let (block, carved) = create_block(self, device, pool, true, true, Holding::Driver(bytes))?;
+        let bytes = self.own_block_bytes(bytes)?;
+        let pool = self.resolve_block_kind(kind)?;
+        let (block, carved) = create_block(self, device, pool, true, true, None, Holding::Driver(bytes))?;
         debug_assert!(carved.is_none());
         Ok(Range { pool: None, block, offset: 0, bytes })
     }
 
     /// The bytes, as whole words (which a fill zeroes, `vkCmdFillBuffer`),
-    /// and the type of a block of its own of `bytes` of memory type `kind`.
-    fn own_block(&self, kind: u32, bytes: u64) -> Result<(u64, PoolType), ExecutionError> {
+    /// checked against `max_allocation`.
+    fn own_block_bytes(&self, bytes: u64) -> Result<u64, ExecutionError> {
         let bytes = bytes.max(1).next_multiple_of(4);
         if bytes > self.max_allocation {
             return Err(ExecutionError::AllocationCapacity {
@@ -1051,12 +1292,16 @@ impl Memory {
                 available: self.max_allocation,
             });
         }
+        Ok(bytes)
+    }
+
+    /// Resolve a block's topology `kind` to its `PoolType`.
+    fn resolve_block_kind(&self, kind: u32) -> Result<PoolType, ExecutionError> {
         if kind as usize >= self.layout.types.len() {
             return Err(ExecutionError::AllocationFailed(format!("Vulkan allocates no block of kind {kind}")));
         }
-        let resolved = pool_type(&self.layout, kind, self.storage_memory_type_bits)
-            .map_err(ExecutionError::AllocationFailed)?;
-        Ok((bytes, resolved))
+        pool_type(&self.layout, kind, self.storage_memory_type_bits)
+            .map_err(ExecutionError::AllocationFailed)
     }
 
     /// Return `range` to its block, and free the block once it holds no
@@ -1184,31 +1429,64 @@ fn destroy_block(device: &ash::Device, block: &Block) {
     }
 }
 
-/// Maximum GTT headroom reserved for command submission, staging, upload
-/// buffers, and driver internals on a discrete device's non-device-local heap
-/// so shader-addressable pool blocks never exhaust GTT during `vkQueueSubmit2`
-/// (`radv/amdgpu: Not enough memory for command submission`).
-const NON_DEVICE_LOCAL_SUBMIT_RESERVE_MAX: u64 = 2 << 30;
+/// Snapshot of a non-device-local heap's headroom under its submission reserve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NonDeviceLocalRoom {
+    effective_budget: u64,
+    effective_usage: u64,
+    submit_reserve: u64,
+    available: u64,
+}
 
-/// Available bytes for a new dedicated pool block on a discrete device's
-/// non-device-local (GTT) heap, keeping submission headroom free and guarding
+/// Compute the non-device-local headroom reserved for unallocated future
+/// submission objects: double-buffered staging, upload slab, and bounded
+/// command-buffer / descriptor-pool margin (never double-counting already
+/// allocated driver memory that is already inside `heapUsage` or on VRAM).
+fn submit_reserve_bytes(staging_bytes: u64, upload_bytes: u64, command_bytes: u64) -> u64 {
+    staging_bytes
+        .saturating_add(upload_bytes)
+        .saturating_add(command_bytes)
+}
+
+/// Available bytes for a new dedicated pool block on a non-device-local
+/// (GTT / Windows shared) heap, keeping `submit_reserve` free and guarding
 /// against lagging `VK_EXT_memory_budget` usage counters via `tracked_usage`.
-fn non_device_local_block_room(
+fn non_device_local_room(
     heap_size: u64,
     heap_budget: u64,
     heap_usage: u64,
     tracked_usage: u64,
-) -> u64 {
+    submit_reserve: u64,
+) -> NonDeviceLocalRoom {
     let effective_budget = if heap_budget > 0 {
         heap_budget.min(heap_size)
     } else {
         heap_size
     };
-    let reserve = (effective_budget / 8).min(NON_DEVICE_LOCAL_SUBMIT_RESERVE_MAX);
     let effective_usage = heap_usage.max(tracked_usage);
-    effective_budget
-        .saturating_sub(reserve)
-        .saturating_sub(effective_usage)
+    let available = effective_budget
+        .saturating_sub(submit_reserve)
+        .saturating_sub(effective_usage);
+    NonDeviceLocalRoom {
+        effective_budget,
+        effective_usage,
+        submit_reserve,
+        available,
+    }
+}
+
+/// Available bytes on a passable device-local heap (e.g. a UMA BIOS carve-out
+/// heap with a shared heap behind it), guarding against lagging
+/// `VK_EXT_memory_budget` `heapUsage` via `tracked_usage`.
+fn passable_device_local_block_room(
+    heap_size: u64,
+    heap_budget: u64,
+    heap_usage: u64,
+    tracked_usage: u64,
+) -> u64 {
+    heap_budget
+        .min(heap_size)
+        .saturating_sub(heap_usage.max(tracked_usage))
 }
 
 /// What a heap has room for now: its budget less its usage
@@ -1283,6 +1561,7 @@ fn create_block(
     pool: PoolType,
     dedicated: bool,
     shader_addressable: bool,
+    owner: Option<Weak<dyn Entry>>,
     mut holding: Holding<'_>,
 ) -> Result<(Arc<Block>, Option<Carved>), ExecutionError> {
     // Every memory object holds at least the device's least
@@ -1381,6 +1660,7 @@ fn create_block(
         bytes,
         allocated_bytes,
         mapped,
+        owner,
         dedicated,
         free: Mutex::new(FreeRanges::new(bytes)),
         held,
@@ -1576,6 +1856,7 @@ mod tests {
             bytes,
             allocated_bytes: bytes,
             mapped: std::ptr::null_mut(),
+            owner: None,
             dedicated: false,
             free: Mutex::new(FreeRanges::new(bytes)),
             held: Held::Charged({
@@ -1759,32 +2040,128 @@ mod tests {
 
     #[test]
     fn non_device_local_block_room_reserves_submit_headroom_and_respects_tracked_usage() {
+        const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
-        // 32 GiB GTT heap (64 GiB Linux amdgpu host): reserves 2 GiB for submit/staging/driver.
-        assert_eq!(
-            non_device_local_block_room(32 * GIB, 32 * GIB, 1 * GIB, 0),
-            29 * GIB
-        );
+        // Derived reserve: 32 MiB double-buffered staging + 16 MiB upload + 16 MiB command margin = 64 MiB.
+        let reserve = submit_reserve_bytes(32 * MIB, 16 * MIB, 16 * MIB);
+        assert_eq!(reserve, 64 * MIB);
+        // 32 GiB GTT heap reserves only the derived unallocated submission headroom (not double-counting driver usage).
+        let room = non_device_local_room(32 * GIB, 32 * GIB, GIB, 0, reserve);
+        assert_eq!(room.available, 31 * GIB - 64 * MIB);
+        assert_eq!(room.effective_budget, 32 * GIB);
+        assert_eq!(room.effective_usage, GIB);
         // Lagging kernel heapUsage (0) is overridden by exact tracked_usage.
         assert_eq!(
-            non_device_local_block_room(32 * GIB, 32 * GIB, 0, 29 * GIB),
-            1 * GIB
+            non_device_local_room(32 * GIB, 32 * GIB, 0, 31 * GIB, reserve).available,
+            GIB - 64 * MIB
         );
         // Once tracked_usage reaches budget - reserve, no more blocks are admitted.
-        assert_eq!(
-            non_device_local_block_room(32 * GIB, 32 * GIB, 0, 30 * GIB),
-            0
-        );
+        let exhausted = non_device_local_room(32 * GIB, 32 * GIB, 0, 32 * GIB - 64 * MIB, reserve);
+        assert_eq!(exhausted.available, 0);
+        // HeapReserve reading preserves the exact headroom reported by non_device_local_room.
+        let reading = RefusalReading::HeapReserve {
+            heap: 0,
+            budget: exhausted.effective_budget,
+            usage: exhausted.effective_usage,
+            reserve: exhausted.submit_reserve,
+        };
+        assert_eq!(reading.room(), exhausted.available);
         // Driver budget below raw heap size caps effective budget.
         assert_eq!(
-            non_device_local_block_room(32 * GIB, 24 * GIB, 2 * GIB, 2 * GIB),
-            20 * GIB
+            non_device_local_room(32 * GIB, 24 * GIB, 2 * GIB, 2 * GIB, reserve).available,
+            22 * GIB - 64 * MIB
         );
-        // Zero reported budget falls back to heap size; small heaps cap reserve at 1/8.
+        // Zero reported budget falls back to heap size.
+        let larger_reserve = submit_reserve_bytes(32 * MIB, 32 * MIB, 64 * MIB);
         assert_eq!(
-            non_device_local_block_room(8 * GIB, 0, 1 * GIB, 0),
-            6 * GIB
+            non_device_local_room(8 * GIB, 0, GIB, 0, larger_reserve).available,
+            7 * GIB - 128 * MIB
         );
+    }
+
+    #[test]
+    fn least_object_bounds_object_count_even_when_driver_reports_u32_max() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        const GB: u64 = 1_000_000_000;
+
+        // Issue #347: Radeon 780M (8 GB carve-out + 44 GB shared = 52 GB heaps)
+        // on AMDVLK advertising maxMemoryAllocationCount = u32::MAX.
+        // Previously collapsed to 13 bytes -> 24,576 individual VkDeviceMemory objects.
+        let radeon_780m_heaps = 52 * GB;
+        let least = least_object_bytes(radeon_780m_heaps, u64::from(u32::MAX), BLOCK_CAP_BYTES);
+        assert_eq!(least, radeon_780m_heaps.div_ceil(TARGET_MEMORY_OBJECTS));
+        assert!(least > 12 * MIB && least < 14 * MIB, "least={least}");
+
+        // Pairing with seismic_memory::pool::block_bytes for Qwen3.8 Flash Next
+        // (1,413,120-byte expert slab, 48 * 512 = 24,576 experts) packs into
+        // multi-granule blocks well under 4096 objects, with `absent >= least`.
+        let slab = 1_413_120u64;
+        let block = seismic_memory::pool::block_bytes(seismic_memory::pool::BlockSizing {
+            granule: slab,
+            allocations: seismic_topology::NativeAllocations { least, granularity: 1 },
+        })
+        .unwrap();
+        assert_eq!(block.granules(slab), 9);
+        assert_eq!(block.absent, least);
+        let blocks_for_whole_bank = (48u64 * 512).div_ceil(block.granules(slab));
+        assert!(
+            blocks_for_whole_bank < TARGET_MEMORY_OBJECTS,
+            "whole bank should take < 4096 blocks, got {blocks_for_whole_bank}"
+        );
+
+        // NVIDIA (maxMemoryAllocationCount = 4096) keeps exact heaps / 4096,
+        // including on >256 GiB hosts where hard_least > FIRST_BLOCK_BYTES.
+        assert_eq!(
+            least_object_bytes(118 * GIB, 4096, BLOCK_CAP_BYTES),
+            (118 * GIB).div_ceil(4096)
+        );
+        assert_eq!(
+            least_object_bytes(512 * GIB, 4096, BLOCK_CAP_BYTES),
+            128 * MIB
+        );
+
+        // Huge host (1 TiB heaps) with u32::MAX caps target_least at FIRST_BLOCK_BYTES (64 MiB)
+        // so device open never fails `least_object > block_cap` or bloats absent/tables.
+        assert_eq!(
+            least_object_bytes(1024 * GIB, u64::from(u32::MAX), BLOCK_CAP_BYTES),
+            FIRST_BLOCK_BYTES
+        );
+
+        // Small max_allocation_bytes caps target_least at block_cap.
+        assert_eq!(
+            least_object_bytes(512 * GIB, u64::from(u32::MAX), 32 * MIB),
+            32 * MIB
+        );
+
+        // Small GPU (8 GiB heaps, u32::MAX) scales cleanly to 2 MiB.
+        assert_eq!(
+            least_object_bytes(8 * GIB, u64::from(u32::MAX), BLOCK_CAP_BYTES),
+            2 * MIB
+        );
+
+        // Genuinely tiny hardware object_limit still exceeds block_cap so Memory::new rejects it.
+        assert!(least_object_bytes(256 * GIB, 100, BLOCK_CAP_BYTES) > BLOCK_CAP_BYTES);
+    }
+
+    #[test]
+    fn passable_device_local_block_room_respects_budget_size_and_tracked_usage() {
+        const GIB: u64 = 1 << 30;
+        // Dual-heap UMA carve-out (8 GiB size, 7.5 GiB WDDM budget):
+        let budget = 7 * GIB + 512 * (1 << 20);
+        // Empty carve-out admits up to WDDM budget.
+        assert_eq!(passable_device_local_block_room(8 * GIB, budget, 0, 0), budget);
+        // Lagging heapUsage (1 GiB) is overridden by exact tracked_usage (7 GiB).
+        assert_eq!(
+            passable_device_local_block_room(8 * GIB, budget, GIB, 7 * GIB),
+            512 * (1 << 20)
+        );
+        // Full carve-out returns 0 so passable spill skips directly to shared heap.
+        assert_eq!(passable_device_local_block_room(8 * GIB, budget, 0, budget), 0);
+        // Budget above heap size is clamped to heap size.
+        assert_eq!(passable_device_local_block_room(8 * GIB, 10 * GIB, 2 * GIB, 0), 6 * GIB);
+        // Zero budget (e.g. another process owns VRAM) yields 0 -> immediate spill.
+        assert_eq!(passable_device_local_block_room(8 * GIB, 0, 0, 0), 0);
     }
 
     #[test]

@@ -29,9 +29,8 @@ use magnitude_executor::platform::ReleaseRate;
 use magnitude_service_api::{AppState, app};
 use magnitude_service_contracts::HardwareProvider;
 use magnitude_service_contracts::models::{
-    CatalogModelState, CatalogModels as _, CustomModelState, LocalModels as _,
-    EffectiveModel, ModelInstance, ModelInstanceFailure, ModelInstanceId, ModelInstanceLifecycle,
-    ModelLoadDevice, ModelReleaseReason,
+    LocalModelState, LocalModels as _, ModelInstance, ModelInstanceFailure, ModelInstanceId,
+    ModelInstanceLifecycle, ModelLoadDevice, ModelReleaseReason,
 };
 use magnitude_service_models::{
     InventoryConfig, ManagedModelDownloads, ManagedModelServices, ManagedModelStore,
@@ -140,6 +139,7 @@ async fn lifecycle(arguments: Vec<String>) -> anyhow::Result<()> {
     let replacement = join_and_replace(&main, &first, &second, &resident).await?;
     stop_in_flight(&main, &second, replacement).await?;
     stop_during_load(&main, &first).await?;
+    preempt_during_load(&main, &first, &second).await?;
     crash(&main, &first).await?;
     idle(&served, &first).await?;
     println!("G-D residency lifecycle: all scenarios passed");
@@ -210,39 +210,22 @@ async fn ready_pair(
     services.local.refresh_local().await?;
     let ready_models = loop {
         let discovered = services.local.list_local().await?;
-        let catalog = services.catalog.list_catalog().await?;
         let ready = discovered
             .models
             .iter()
-            .filter(|model| matches!(model.state, CustomModelState::Ready { .. }))
+            .filter(|model| matches!(model.state, LocalModelState::Ready { .. }))
             .map(|model| model.model_id.to_string())
-            .chain(catalog.models.iter().filter_map(|model| {
-                matches!(
-                    &model.local_state,
-                    CatalogModelState::Installed {
-                        effective: EffectiveModel::Ready { .. },
-                        ..
-                    }
-                )
-                .then(|| model.id.to_string())
-            }))
             .collect::<Vec<_>>();
         if discovered.reconciliation_complete && ready.len() >= 2 {
             break ready;
         }
         assert!(
             started.elapsed() < Duration::from_secs(20),
-            "local models did not settle: ready {ready:?}; discovered {:?}; catalog {:?}",
+            "local models did not settle: ready {ready:?}; discovered {:?}",
             discovered
                 .models
                 .iter()
                 .map(|model| (model.model_id.to_string(), format!("{:?}", model.state)))
-                .collect::<Vec<_>>(),
-            catalog
-                .models
-                .iter()
-                .filter(|model| !matches!(model.local_state, CatalogModelState::NotInstalled))
-                .map(|model| (model.id.to_string(), format!("{:?}", model.local_state)))
                 .collect::<Vec<_>>()
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -549,6 +532,50 @@ async fn stop_during_load(main: &Harness, first: &str) -> anyhow::Result<()> {
     println!(
         "stop-loading {:>7.3} s  worker {worker} retired, waiter stopped",
         started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// Preempt during load: switching to a second model while the first is still loading cancels the
+/// first worker immediately, ends its instance as `Replacement`, and loads the second to Ready.
+async fn preempt_during_load(main: &Harness, first: &str, second: &str) -> anyhow::Result<()> {
+    let loading = tokio::spawn({
+        let instances = main.instances.clone();
+        let first = first.to_owned();
+        async move { instances.ensure_resident(first).await }
+    });
+    let loading_id = wait_for(&main.instances, |instance| {
+        matches!(instance.lifecycle, ModelInstanceLifecycle::Loading { .. })
+    })
+    .await;
+    while worker_pid().is_none() {
+        tokio::time::sleep(POLL).await;
+    }
+    let worker = worker_pid().expect("loading worker");
+    let started = Instant::now();
+    let replacement = main.instances.ensure_resident(second.to_owned()).await?;
+    let waiter = loading.await?;
+    assert!(
+        matches!(&waiter, Err(magnitude_service_contracts::InventoryError::ModelOperation { code, .. }) if code == "model_instance_stopped"),
+        "{waiter:?}"
+    );
+    assert!(!alive(worker), "the preempted loading worker still runs");
+    assert_eq!(
+        state_of(&main.instances, &loading_id).await,
+        ModelInstanceLifecycle::Stopped {
+            reason: ModelReleaseReason::Replacement
+        }
+    );
+    assert!(matches!(
+        state_of(&main.instances, &replacement.id).await,
+        ModelInstanceLifecycle::Ready { .. }
+    ));
+    let elapsed = started.elapsed();
+    main.instances.stop_instance(replacement.id.clone()).await?;
+    println!(
+        "preempt-load {:>7.3} s  worker {worker} preempted, {} ready and stopped",
+        elapsed.as_secs_f64(),
+        replacement.id.0
     );
     Ok(())
 }

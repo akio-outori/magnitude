@@ -1,7 +1,8 @@
 import { useState, type ReactNode } from "react"
+import { Option } from "effect"
 import { Result } from "@effect-atom/atom-react"
 import { CircleNotchIcon, InfoIcon, PlayIcon, StopIcon } from "@phosphor-icons/react"
-import type { CustomFormModelId, LocalModel } from "@magnitudedev/sdk"
+import type { LocalModel } from "@magnitudedev/sdk"
 import { deriveHardwareRoles, modelDownloadFailureMessage, modelFailureLabel, useLocalInferenceHardware, useLocalModelCommandStatuses, useLocalModelMutations, useLocalModels } from "@magnitudedev/client-common"
 import { Button } from "../ui/button"
 import { ActionTooltip, TooltipProvider } from "../ui/tooltip"
@@ -60,9 +61,6 @@ export function modelRowAction(
     case "Loading": return <span className="flex items-center gap-2"><Status busy>Loading {Math.round(residency.fraction * 100)}%</Status>{stop}</span>
     case "Ready": return <span className="flex items-center gap-2"><Status tone="running">Running</Status>{stop}</span>
     case "Stopping": return <Status busy>Stopping…</Status>
-  }
-  if (view.support !== null) {
-    return <Status tone="warning" title={view.support.summary}>{view.support.kind === "Deprecated" ? "No longer supported" : view.support.label}</Status>
   }
   if (state._tag === "InstallFailed" || state._tag === "UpdateFailed") {
     return <span className="flex items-center gap-2">
@@ -134,10 +132,10 @@ export function ModelsScreen({ onExplore, empty }: { onExplore: (search: { reado
   if (Result.isFailure(models)) return <ErrorNotice title="Couldn’t load your models" description="Model information is unavailable. Check the service in Settings." />
   if (!Result.isSuccess(models) || !Result.isSuccess(hardware)) return <ModelsSkeleton />
   const memory = deriveHardwareRoles(hardware.value).servingMemory
-  const onComputer = models.value.models.filter(model => !removed.has(model.modelId) && (model._tag === "Custom" || model.acquisitionState._tag !== "NotInstalled"))
+  const onComputer = models.value.models.filter(model => !removed.has(model.modelId) && (Option.isSome(model.origin) || model.acquisitionState._tag !== "NotInstalled"))
   const byId = new Map<string, LocalModel>(onComputer.map(model => [model.modelId, model]))
-  const owned = onComputer.map(model => ownedModel(model, memory, models.value.models, commandStatuses.get(model.modelId)))
-  const hidden = models.value.hidden.map(model => ownedModel(model, memory, models.value.models))
+  const owned = onComputer.map(model => ownedModel(model, memory, commandStatuses.get(model.modelId)))
+  const hidden = models.value.hidden.map(model => ownedModel(model, memory))
   const action = (view: OwnedModel) => {
     const model = byId.get(view.modelId)
     if (!model) return null
@@ -152,7 +150,7 @@ export function ModelsScreen({ onExplore, empty }: { onExplore: (search: { reado
   const remove = (view: OwnedModel) => {
     const model = byId.get(view.modelId)
     if (!model) return
-    if (model._tag === "Custom" && model.origin._tag === "Found") mutations.hide(model.modelId)
+    if (Option.exists(model.origin, origin => origin._tag === "Found")) mutations.hide(model.modelId)
     else mutations.remove(model.modelId)
     setRemoved(current => new Set([...current, view.modelId]))
   }
@@ -167,7 +165,7 @@ export function ModelsScreen({ onExplore, empty }: { onExplore: (search: { reado
     <OwnedModels list={owned.length === 0 ? null : <YourModels models={owned} action={action}
         onExploreQuants={view => onExplore(quantSearch(view))} onRemove={remove} onDrafter={setPicking} />}
       empty={empty} hidden={hidden} unrunnable={models.value.unsupported.map(unrunnableFile)} onUnhide={unhide} />
-    {picking && choosing?._tag === "Custom" && <DrafterDialog model={choosing} bits={picking.quant.bits} onClose={() => setPicking(null)}
-      onChoose={choice => mutations.setDrafter(choosing.modelId as CustomFormModelId, choice)} />}
+    {picking && choosing && <DrafterDialog model={choosing} bits={picking.quant.bits} onClose={() => setPicking(null)}
+      onChoose={choice => mutations.setDrafter(choosing.modelId, choice)} />}
   </div>
 }

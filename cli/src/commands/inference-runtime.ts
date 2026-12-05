@@ -11,13 +11,11 @@ import {
   modelServingFacts,
 } from "@magnitudedev/client-common"
 import {
-  CatalogBaseIdSchema,
   CountryCodeSchema,
   LocalModelFamilySchema,
-  ModelIdSchema,
   TARGET_TOKENS_PER_SECOND,
   localModelIntelligence,
-  type CatalogLocalModel,
+  localModelIsRecommended,
   type CountryCode,
   type LocalModelFamily,
   type RecommendedModel,
@@ -33,12 +31,18 @@ import {
   readCatalog,
   readHardware,
   readRecommendations,
+  resolveExploreGroupModelId,
+  resolveModelId,
   withClient,
 } from "./inference-client"
 import { describeLocalHardware, formatContext } from "./inference-format"
 import { inspectionJson, readInspection, renderInspection, type InspectionView } from "./hugging-face-runtime"
-import { CatalogModelJsonSchema, LocalInferenceHardwareJsonSchema, LocalModelJsonSchema } from "./json-schemas"
-import { huggingFaceFileOfModelId, isLocalPathReference, ModelCommandError, parseHuggingFaceReference } from "./model-references"
+import { ExploreModelJsonSchema, LocalInferenceHardwareJsonSchema, LocalModelJsonSchema } from "./json-schemas"
+import {
+  huggingFaceFileOfModelId,
+  ModelCommandError,
+  parsePullReference,
+} from "./model-references"
 import {
   modelDetailResultJson,
   readModelDetail,
@@ -79,14 +83,14 @@ export const execute = (command: Effect.Effect<void> | Promise<void>): Promise<v
 export * from "./custom-models-runtime"
 export * from "./models-status-runtime"
 
-const catalogModels = (catalog: ModelCatalogState): readonly CatalogLocalModel[] =>
-  catalogProducts(catalog).flatMap((model) => model._tag === "Catalog" ? [model] : [])
+const exploreModels = (catalog: ModelCatalogState): readonly LocalModel[] =>
+  catalogProducts(catalog).filter(localModelIsRecommended)
 
-const failedCount = (models: readonly CatalogLocalModel[]): number => models.filter((model) =>
-  model.catalogData.support._tag === "Supported" && model.servingState._tag === "Failed").length
+const failedCount = (models: readonly LocalModel[]): number => models.filter((model) =>
+  model.servingState._tag === "Failed").length
 
 /** Recommendations wait for each quant's speed measurement, which continues after the model itself is assessed. */
-const assessmentNotice = (models: readonly CatalogLocalModel[], unmeasured: number): string[] => {
+const assessmentNotice = (models: readonly LocalModel[], unmeasured: number): string[] => {
   const failed = failedCount(models)
   return [
     ...(unmeasured > 0 ? [`Measuring ${plural(unmeasured, "more quant")}; recommendations may change.`] : []),
@@ -114,14 +118,14 @@ export const parseLimit = (input: string, maximum = Number.MAX_SAFE_INTEGER) => 
       }))
 }
 
-/** A recommended model with the catalog model of its chosen rung and of every rung of its ladder. */
+/** A recommended model with its chosen rung and every rung of its ladder. */
 export interface RecommendedCatalogModel {
   readonly recommendation: RecommendedModel
-  readonly chosen: CatalogLocalModel
-  readonly rungs: readonly CatalogLocalModel[]
+  readonly chosen: LocalModel
+  readonly rungs: readonly LocalModel[]
 }
 
-const intelligenceLabel = (model: CatalogLocalModel): string =>
+const intelligenceLabel = (model: LocalModel): string =>
   Option.match(localModelIntelligence(model), { onNone: () => "not rated", onSome: (score) => `${score}%` })
 
 const indent = (text: string, prefix: string): string =>
@@ -151,7 +155,7 @@ export const HUGGING_FACE_HINT =
 
 export interface RecommendationsView {
   readonly catalog: ModelCatalogState
-  readonly models: readonly CatalogLocalModel[]
+  readonly models: readonly LocalModel[]
   readonly hardware: LocalInferenceHardware
   readonly developerCountry: Option.Option<CountryCode>
   readonly recommended: readonly RecommendedCatalogModel[]
@@ -165,7 +169,7 @@ export const RecommendationsJsonSchema = Schema.Struct({
     base: Schema.String,
     rungs: Schema.Array(Schema.String),
     meetsTarget: Schema.Boolean,
-    model: CatalogModelJsonSchema,
+    model: ExploreModelJsonSchema,
   })),
 })
 
@@ -180,10 +184,10 @@ export const recommendationsJson = jsonDocument(RecommendationsJsonSchema, (view
   })),
 }))
 
-/** The recommendations with a chosen rung, in order, each with its chosen catalog model and its ladder's. */
+/** The recommendations with a chosen rung, in order, each with its chosen model and its ladder's. */
 export const recommendedCatalogModels = (
   recommendations: Recommendations,
-  models: readonly CatalogLocalModel[],
+  models: readonly LocalModel[],
   limit: number,
 ): readonly RecommendedCatalogModel[] => {
   const byId = new Map(models.map((model) => [model.modelId as string, model] as const))
@@ -210,7 +214,7 @@ export const showRecommendations = (
         readHardware(client),
         readRecommendations(client, developerCountry),
       ])
-      const models = catalogModels(catalog)
+      const models = exploreModels(catalog)
       return {
         catalog,
         models,
@@ -303,38 +307,30 @@ export const renderShowResult = (result: ShowResult): string => result._tag === 
   ? renderModelDetailResult(result.result)
   : renderInspection(result.view)
 
-const SHOW_REFERENCE = "Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]"
-
 export const showModel = (input: string, options: JsonOption = {}) => commandEffect({
   effect: Effect.gen(function* () {
     const reference = input.trim()
-    if (reference.length === 0 || isLocalPathReference(reference)) {
-      return yield* new ModelCommandError({ message: `${SHOW_REFERENCE}: ${reference}` })
+    const parsed = yield* parsePullReference(reference)
+    switch (parsed._tag) {
+      case "Model":
+      case "Legacy":
+        return yield* withClient((client) => Effect.gen(function* () {
+          const modelId = yield* resolveModelId(client, reference)
+          // A Hugging Face model's ID names its file, so one not on this computer is shown as that file in its repository.
+          const hubFile = huggingFaceFileOfModelId(modelId)
+          if (Option.isSome(hubFile) && !(yield* knowsModel(client, modelId))) {
+            return { _tag: "Repository" as const, view: yield* readInspection(client, hubFile.value) }
+          }
+          return { _tag: "Model" as const, result: yield* readModelDetail(client, modelId) }
+        }))
+      case "ExploreGroup":
+        return yield* withClient((client) => resolveExploreGroupModelId(client, parsed.groupId).pipe(
+          Effect.flatMap((modelId) => readModelDetail(client, modelId)),
+          Effect.map((result) => ({ _tag: "Model" as const, result })),
+        ))
+      case "HuggingFace":
+        return { _tag: "Repository" as const, view: yield* withClient((client) => readInspection(client, reference)) }
     }
-    if (Schema.is(ModelIdSchema)(reference)) {
-      const modelId = reference
-      return yield* withClient((client) => Effect.gen(function* () {
-        // A Hugging Face model's ID names its file, so one not on this computer is shown as that file in its repository.
-        const hubFile = huggingFaceFileOfModelId(modelId)
-        if (Option.isSome(hubFile) && !(yield* knowsModel(client, modelId))) {
-          return { _tag: "Repository" as const, view: yield* readInspection(client, hubFile.value) }
-        }
-        return { _tag: "Model" as const, result: yield* readModelDetail(client, modelId) }
-      }))
-    }
-    if (Option.isNone(parseHuggingFaceReference(reference))) {
-      // A catalog model named without its quant (`lfm3-1.7b`) is shown at the quant chosen for this computer. Only the
-      // catalog knows which names it has, but text that can't be a catalog name is refused without asking the service.
-      if (!Schema.is(CatalogBaseIdSchema)(reference)) return yield* new ModelCommandError({ message: `${SHOW_REFERENCE}: ${reference}` })
-      const rung = yield* withClient((client) => readRecommendations(client, Option.none())).pipe(
-        Effect.map(({ models }) => Option.fromNullable(models.find(({ base }) => base === reference.toLowerCase())).pipe(
-          Option.flatMap(({ chosen, rungs }) => Option.orElse(chosen, () => Option.fromNullable(rungs[0])))),
-        ),
-      )
-      if (Option.isNone(rung)) return yield* new ModelCommandError({ message: `${SHOW_REFERENCE}: ${reference}` })
-      return { _tag: "Model" as const, result: yield* withClient((client) => readModelDetail(client, rung.value)) }
-    }
-    return { _tag: "Repository" as const, view: yield* withClient((client) => readInspection(client, reference)) }
   }),
   render: renderShowResult,
   json: asJson(options, showResultJson),

@@ -36,6 +36,14 @@ pub(crate) fn memory_call<T>(
     fallback: fn(String) -> ExecutionError,
 ) -> Result<T, ExecutionError> {
     result.map_err(|error| {
+        tracing::debug!(
+            call = what,
+            vk_result = ?error,
+            required,
+            objects = memory.objects(),
+            object_limit = memory.object_limit(),
+            "Vulkan memory call returned error",
+        );
         classify_vk_error(
             error,
             what,
@@ -174,8 +182,34 @@ enum Staged {
     Zero,
 }
 
-/// Bytes of the staging range; larger transfers go in pieces.
-const STAGING_BYTES: u64 = 16 << 20;
+/// Derive the Vulkan staging buffer size (bytes) from the device's local VRAM
+/// capacity (`device_local_bytes`) or probed `LinkCurve::due_depth_bytes`,
+/// bounded to `[1 MiB, 64 MiB]` and aligned to 256 bytes so small GPUs never
+/// pin an oversized 16 MiB staging buffer.
+pub(crate) fn staging_bytes_for_device(device_local_bytes: u64, due_depth_bytes: Option<u64>) -> u64 {
+    let target = match due_depth_bytes {
+        Some(due) if due > 0 => due,
+        _ if device_local_bytes > 0 => device_local_bytes / 1024,
+        _ => 16 << 20,
+    };
+    let clamped = target.clamp(1 << 20, 64 << 20);
+    clamped - (clamped % 256)
+}
+
+#[cfg(test)]
+mod m14_vulkan_staging_tests {
+    use super::*;
+
+    #[test]
+    fn vulkan_staging_bytes_scales_with_device_vram_and_due_depth() {
+        // 4 GiB GPU -> 4 MiB staging (not pinned 16 MiB).
+        assert_eq!(staging_bytes_for_device(4u64 << 30, None), 4 << 20);
+        // 24 GiB GPU -> 24 MiB staging.
+        assert_eq!(staging_bytes_for_device(24u64 << 30, None), 24 << 20);
+        // Explicit LinkCurve::due_depth_bytes (32 MiB) takes precedence.
+        assert_eq!(staging_bytes_for_device(24u64 << 30, Some(32 << 20)), 32 << 20);
+    }
+}
 
 /// Resources of one submission (or of a dropped graph), reusable once the
 /// timeline reaches `value`.
@@ -761,7 +795,7 @@ pub(crate) struct Inner {
     /// the others recorded beside it (`DirectGraphBuilder`). The driver's
     /// memory, which `Memory`'s reconciliation charges, holds it.
     pub(crate) graphs: std::sync::atomic::AtomicU64,
-    /// The tables buffer (`seismic_lang::source::VULKAN_TABLES`) in the
+    /// The tables buffer (`seismic_native_library::VULKAN_TABLES`) in the
     /// device placement, every launch's second push constant: the logical
     /// device's own memory, like the device object and its pipelines, a
     /// block the driver's memory holds ([`Memory::driver_block`]), which
@@ -1036,7 +1070,7 @@ impl Device {
     /// which takes no staging.
     fn write_tables(&self) -> Result<(), ExecutionError> {
         let tables = &self.inner.tables;
-        let bytes = seismic_lang::source::VULKAN_TABLES;
+        let bytes = seismic_native_library::VULKAN_TABLES;
         if tables.mapped().is_some() {
             tables.write_mapped(0, bytes);
             return Ok(());
@@ -1146,7 +1180,20 @@ impl Device {
     /// or holds parked; on a device without one, on the first queue behind
     /// its submissions.
     pub fn allocate_block(&self, kind: u32, bytes: u64, entry: &Arc<dyn Entry>, fill: seismic_memory::SlabFill) -> Result<Buffer, ExecutionError> {
-        let range = self.inner.memory.block(&self.inner.device, kind, bytes, entry, &self.opened.stores)?;
+        self.allocate_block_kinds(&[kind], bytes, entry, fill)
+    }
+
+    /// A pool block (`seismic_memory::pool`) landing on the first kind of
+    /// `kinds` with room, skipping passable heaps that lack headroom without
+    /// hammering `vkAllocateMemory`.
+    pub fn allocate_block_kinds(
+        &self,
+        kinds: &[u32],
+        bytes: u64,
+        entry: &Arc<dyn Entry>,
+        fill: seismic_memory::SlabFill,
+    ) -> Result<Buffer, ExecutionError> {
+        let range = self.inner.memory.block_kinds(&self.inner.device, kinds, bytes, entry, &self.opened.stores)?;
         // Freed by its drop where zeroing fails.
         let buffer = Buffer::new(self.inner.clone(), range, None);
         if fill == seismic_memory::SlabFill::Zeroed {
@@ -1182,9 +1229,10 @@ impl Device {
             range.write_mapped(offset, bytes);
             return Ok(());
         }
+        let staging_chunk = self.inner.staging_bytes() as usize;
         let mut done = 0usize;
         while done < bytes.len() {
-            let length = (bytes.len() - done).min(STAGING_BYTES as usize);
+            let length = (bytes.len() - done).min(staging_chunk);
             let _staging = self.transfer(range, |staging| {
                 staging.write_mapped(0, &bytes[done..done + length]);
                 Staged::Upload(vk::BufferCopy {
@@ -1215,9 +1263,10 @@ impl Device {
             range.read_mapped(offset, into);
             return Ok(());
         }
+        let staging_chunk = self.inner.staging_bytes() as usize;
         let mut done = 0usize;
         while done < into.len() {
-            let length = (into.len() - done).min(STAGING_BYTES as usize);
+            let length = (into.len() - done).min(staging_chunk);
             let staging = self.transfer(range, |staging| {
                 Staged::Download(vk::BufferCopy {
                     src_offset: range.offset() + offset + done as u64,
@@ -1872,7 +1921,7 @@ impl Inner {
             .map_err(|reason| OpenError::Creation(reason.into()))
             .and_then(|memory| {
                 let tables = memory
-                    .driver_block(&device, memory.device_kind(), seismic_lang::source::VULKAN_TABLES.len() as u64)
+                    .driver_block(&device, memory.device_kind(), seismic_native_library::VULKAN_TABLES.len() as u64)
                     .map_err(OpenError::of)?;
                 Ok((memory, tables))
             });
@@ -2051,9 +2100,10 @@ impl Inner {
                 return Err(error);
             }
         };
+        let staging_bytes = self.staging_bytes();
         let range = match self
             .memory
-            .allocate(device, pools.staging(), STAGING_BYTES, 256, stores)
+            .allocate(device, pools.staging(), staging_bytes, 256, stores)
         {
             Ok(range) => range,
             Err(error) => {
@@ -2067,6 +2117,18 @@ impl Inner {
             range,
             last_value: 0,
         })
+    }
+
+    fn staging_bytes(&self) -> u64 {
+        let device_local_bytes: u64 = self
+            .info
+            .memory
+            .heaps
+            .iter()
+            .filter(|h| h.device_local)
+            .map(|h| h.bytes)
+            .sum();
+        staging_bytes_for_device(device_local_bytes, None)
     }
 }
 

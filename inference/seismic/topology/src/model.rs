@@ -429,10 +429,16 @@ pub struct Executor {
     driver: String,
     limits: Limits,
     tensor_operations: bool,
+    /// Whether large compute-heavy prefill runs should bypass CUDA graph
+    /// replay and execute as direct stream launches (`sm_121` / GB10).
+    prefers_direct_prefill: bool,
     /// Whether this executor exposes a distinct side queue for async transfers
     /// / fill DMA beside compute (CUDA: always true; Vulkan: true when
     /// `DeviceInfo::side_family.is_some()`; Metal / CPU: false).
     has_side_queue: bool,
+    /// Whether this executor runs under Windows WDDM (`CudaReport::luid.is_some()`
+    /// on CUDA; false on Linux, Windows TCC, and non-CUDA backends).
+    wddm: bool,
     /// Hardware properties queried from the backend API for contract evaluation
     /// (shared memory, threadgroup size, subgroup width, compute units).
     properties: Option<seismic_lang::device::DeviceProperties>,
@@ -486,6 +492,12 @@ impl Executor {
     pub fn forms_tensor_operations(&self) -> bool {
         self.tensor_operations
     }
+    /// Whether large compute-heavy prefill runs bypass CUDA graph replay and
+    /// execute as direct stream launches (`sm_121` / GB10). Always false on
+    /// other devices and backends.
+    pub fn prefers_direct_prefill(&self) -> bool {
+        self.prefers_direct_prefill
+    }
     /// Whether this executor exposes a distinct side queue for async transfers
     /// / fill DMA beside compute (CUDA: always true; Vulkan: true iff
     /// `DeviceInfo::side_family.is_some()`; Metal / CPU: false).
@@ -496,6 +508,12 @@ impl Executor {
     /// backend supports it AND the device actually exposes a side queue.
     pub fn fills_beside_compute(&self) -> bool {
         self.backend().fills_beside_compute() && self.has_side_queue
+    }
+    /// Whether this executor runs under Windows WDDM (`cuDeviceGetLuid`
+    /// returns `Some` on CUDA; always false on Linux, Windows TCC, and
+    /// non-CUDA backends).
+    pub fn is_wddm(&self) -> bool {
+        self.wddm
     }
     /// Hardware properties queried from the backend API, when reported.
     pub fn properties(&self) -> Option<seismic_lang::device::DeviceProperties> {
@@ -1052,7 +1070,9 @@ impl Builder {
             driver: executor.driver,
             limits: executor.limits,
             tensor_operations: executor.tensor_operations,
+            prefers_direct_prefill: executor.prefers_direct_prefill,
             has_side_queue: executor.has_side_queue,
+            wddm: executor.wddm,
             properties: executor.properties,
             placed: Default::default(),
         });
@@ -1098,8 +1118,12 @@ pub(crate) struct ExecutorReport {
     pub(crate) limits: Limits,
     /// Metal tensor operations; false for every other backend.
     pub(crate) tensor_operations: bool,
+    /// Bypass CUDA graph replay for large prefill runs (`sm_121` / GB10).
+    pub(crate) prefers_direct_prefill: bool,
     /// Distinct side queue for async transfers / fill DMA beside compute.
     pub(crate) has_side_queue: bool,
+    /// Windows WDDM display driver model (`CudaReport::luid.is_some()` on CUDA).
+    pub(crate) wddm: bool,
     /// Hardware properties queried from the backend API, when reported.
     pub(crate) properties: Option<seismic_lang::device::DeviceProperties>,
 }

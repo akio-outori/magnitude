@@ -1,7 +1,9 @@
 import { Option, Schema } from "effect"
 import { describe, expect, it } from "vitest"
 import {
-  CatalogFormModelIdSchema,
+  HuggingFaceArtifactSelectorSchema,
+  HuggingFaceFormModelIdSchema,
+  HuggingFaceRepositoryIdSchema,
   DrafterNotUsable,
   LocalInferenceDeviceIdSchema,
   ModelVersionNotRunnable,
@@ -156,8 +158,13 @@ describe("unsupported reasons in the UI", () => {
 
 const bound = { _tag: "Bound", method: { _tag: "DFlash" }, memoryBytes: 900_000_000 } as const
 const candidate = (overrides: Partial<DrafterCandidate>): DrafterCandidate => ({
-  category: "CatalogDrafter",
-  reference: { _tag: "Catalog", modelId: providerModelId },
+  category: "CuratedDrafter",
+  reference: {
+    _tag: "HuggingFace",
+    repository: HuggingFaceRepositoryIdSchema.make("owner/Setup-Model-Drafter-GGUF"),
+    commit: "main",
+    path: HuggingFaceArtifactSelectorSchema.make("Setup-Model-DFlash.gguf"),
+  },
   name: "Magnitude DFlash for Setup Model",
   label: "Trained for Setup Model",
   sizeBytes: 900_000_000,
@@ -165,7 +172,7 @@ const candidate = (overrides: Partial<DrafterCandidate>): DrafterCandidate => ({
   verdict: bound,
   onThisComputer: false,
   method: Option.some({ _tag: "DFlash" }),
-  automatic: (overrides.category ?? "CatalogDrafter") !== "Other" && (overrides.verdict?._tag ?? "Bound") === "Bound",
+  automatic: (overrides.category ?? "CuratedDrafter") !== "Other" && (overrides.verdict?._tag ?? "Bound") === "Bound",
   ...overrides,
 })
 
@@ -189,7 +196,6 @@ describe("drafter presentation", () => {
       downloadBytes: 3_680_000_000,
       assessment: Option.none(),
       recommended: true,
-      catalogModel: Option.none(),
       onThisComputer: Option.none(),
       drafter: Option.none(),
     } satisfies CandidateVersion
@@ -288,7 +294,7 @@ describe("custom models in client projections", () => {
       unsupportedLocalModels: [unsupported],
       hiddenLocalModels: [],
     })
-    expect(state.models.map(({ _tag }) => _tag)).toEqual(["Catalog", "Custom"])
+    expect(state.models.map(({ explore }) => Option.isSome(explore))).toEqual([true, false])
     expect(state.hidden).toEqual([])
     expect(state.unsupported).toEqual([unsupported])
     expect(installedLocalModels(state).map(({ modelId }) => modelId)).toEqual([customModelId])
@@ -322,9 +328,9 @@ describe("custom models in client projections", () => {
     expect(localModelSourceTag(makeSetupModel(true))).toEqual(Option.some("Magnitude"))
     expect(localModelSourceTag(makeSetupModel(false))).toEqual(Option.none())
     expect(catalogVariantOfName([makeSetupModel(false)], found.presentation.variantOf)).toEqual(Option.some("Setup Model"))
-    expect(catalogVariantOfName([], Option.some(CatalogFormModelIdSchema.make("other:gguf:q4")))).toEqual(Option.none())
+    expect(catalogVariantOfName([], Option.some(HuggingFaceFormModelIdSchema.make("hf:owner/other/other-q4.gguf")))).toEqual(Option.none())
     const listed = makeSetupModel(false)
-    const otherVariant = CatalogFormModelIdSchema.make(`${listed.modelId.slice(0, listed.modelId.indexOf(":"))}:gguf:q2`)
+    const otherVariant = HuggingFaceFormModelIdSchema.make("hf:owner/Setup-Model-GGUF/Setup-Model-Q2_K.gguf")
     expect(catalogVariantOfName([listed], Option.some(otherVariant))).toEqual(Option.some("Setup Model"))
     const unavailable = makeFoundModel({
       acquisitionState: {

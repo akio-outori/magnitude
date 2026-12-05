@@ -244,6 +244,7 @@ pub struct Build {
     include_std: bool,
     out_dir: Option<PathBuf>,
     mode: EmitMode,
+    native_library: &'static [(&'static str, &'static str)],
 }
 
 impl Build {
@@ -255,7 +256,14 @@ impl Build {
             include_std: true,
             out_dir: None,
             mode: EmitMode::Monolith,
+            native_library: &[],
         }
+    }
+    /// Supply the embedded GPU native shader library (`seismic_native_library::NATIVE_LIBRARY`)
+    /// for modes that expand GPU native assets (`EmitMode::Bundle` and `EmitMode::Monolith`).
+    pub fn native_library(mut self, library: &'static [(&'static str, &'static str)]) -> Self {
+        self.native_library = library;
+        self
     }
     /// Select which slice of the generated module to emit.
     pub fn mode(mut self, mode: EmitMode) -> Self {
@@ -298,6 +306,9 @@ impl Build {
     }
     pub(crate) fn emit_mode(&self) -> &EmitMode {
         &self.mode
+    }
+    pub(crate) fn embedded_native_library(&self) -> &'static [(&'static str, &'static str)] {
+        self.native_library
     }
 }
 
@@ -460,13 +471,21 @@ mod internals {
         } else {
             SourceSet::default()
         };
-        let loaded = seismic_lang::source::load(build.sources(), prelude).map_err(|e| match e {
+        let mode = build.emit_mode();
+        let native_assets = match mode {
+            EmitMode::Monolith | EmitMode::Bundle | EmitMode::Contracts => {
+                seismic_lang::source::NativeAssets::All(build.embedded_native_library())
+            }
+            EmitMode::CpuNative | EmitMode::Facade { .. } => {
+                seismic_lang::source::NativeAssets::CpuOnly
+            }
+        };
+        let loaded = seismic_lang::source::load(build.sources(), prelude, native_assets).map_err(|e| match e {
             seismic_lang::source::LoadError::Io(e) => BuildError::Io(e),
             seismic_lang::source::LoadError::Source(e) => BuildError::Source(e),
             seismic_lang::source::LoadError::Invalid(e) => BuildError::Environment(e),
             seismic_lang::source::LoadError::NativeInclude(e) => BuildError::NativeInclude(e),
         })?;
-        let mode = build.emit_mode();
         let deps: Vec<PathBuf> = loaded.dependencies().map(std::path::Path::to_path_buf).collect();
         for path in rerun_watch_paths(mode, build.sources(), &deps)? {
             println!("cargo:rerun-if-changed={}", path.display());
@@ -646,14 +665,14 @@ mod internals {
                 };
                 any = true;
                 tuned |= definition.has_tuning_parameters();
-                let source = module
-                    .native_asset(entry.id, backend)
-                    .expect("shared loader captures native assets")
-                    .text;
                 // CPU assets are Rust, compiled into the embedding crate from
                 // their authored path, so compiler diagnostics and tools point
                 // at the authored file.
                 let Some(dialect) = backend.source_dialect() else {
+                    let source = module
+                        .native_asset(entry.id, backend)
+                        .expect("shared loader captures native assets")
+                        .text;
                     let files = captured
                         .iter()
                         .find(|asset| asset.entry == entry.id && asset.backend == backend)
@@ -668,6 +687,10 @@ mod internals {
                 if !validate_gpu {
                     continue;
                 }
+                let source = module
+                    .native_asset(entry.id, backend)
+                    .expect("shared loader captures native assets")
+                    .text;
                 let extension = match dialect {
                     SourceDialect::Metal => "metal",
                     SourceDialect::Cuda => "cu",
@@ -1723,9 +1746,7 @@ mod internals {
         for representation in representations {
             symbols.tensor(prefix, &format!("_REPRESENTATION_{}", native_macro(representation.representation)));
             symbols.tensor(prefix, &format!("_DECODED_{}", native_macro(representation.decoded.name())));
-            if representation.operands == registry::OperandRecipe::Nvfp4Rows {
-                symbols.tensor(prefix, &format!("_OPERANDS_NVFP4"));
-            }
+            symbols.tensor(prefix, "_OPERAND_RECIPE");
             symbols.tensor(prefix, "_PACKET_SIZE");
             symbols.tensor(prefix, "_PACKET_ALIGNMENT");
             symbols.tensor(prefix, "_LOGICAL_GROUP");
@@ -1760,6 +1781,7 @@ mod internals {
                         "ROW_ALIGNMENT",
                         "TILE_ROWS",
                         "MMA_KBLOCK",
+                        "MMA_FP4",
                         "MMA_LANES",
                         "MMA_STEP",
                         "MMA_STEP_SLOTS",
@@ -1864,6 +1886,11 @@ mod internals {
     ) -> Result<String, BuildError> {
         let mut out = String::new();
         out.push_str("// @generated by seismic-build (cpu-native); do not edit.\n");
+        out.push_str("mod seismic {\n");
+        out.push_str("  pub use seismic_native_cpu as cpu;\n");
+        out.push_str("  pub use seismic_native_cpu::abi as native_cpu;\n");
+        out.push_str("  pub use seismic_native_cpu::OperandRecipe;\n");
+        out.push_str("}\n");
         out.push_str("pub mod constants {\n");
         for (name, value) in module.constants() {
             out.push_str(&format!("  pub const {name}: u64 = {value};\n"));
@@ -1873,7 +1900,7 @@ mod internals {
         }
         out.push_str("}\n");
         if let Some(library) = cpu_library {
-            render_cpu_library(&mut out, library);
+            render_cpu_library(&mut out, library, true);
         }
         for entry in module.entries() {
             let Some(native) = native_assets.iter().find(|native| native.entry == entry.id) else {
@@ -1886,7 +1913,8 @@ mod internals {
                 cpu_library.expect("a build with a CPU implementation scans its CPU library");
             let module_name = rust_ident(&entry.name);
             out.push_str(&format!("pub mod {module_name} {{\n"));
-            render_cpu_native(&mut out, entry, cpu, library)?;
+            out.push_str("  #[allow(unused_imports)]\n  use super::seismic;\n");
+            render_cpu_native(&mut out, entry, cpu, library, true)?;
             out.push_str("}\n");
         }
         Ok(out)
@@ -1955,7 +1983,7 @@ mod internals {
         }
         out.push_str("}\n");
         if let Some(library) = cpu_library {
-            render_cpu_library(&mut out, library);
+            render_cpu_library(&mut out, library, false);
         }
         for entry in module.entries() {
             let native = native_assets.iter().find(|native| native.entry == entry.id);
@@ -2089,6 +2117,15 @@ mod internals {
         out.push_str(&format!(
             "    const NAME: &'static str = {:?};\n",
             entry.name
+        ));
+        let matrix_weights = entry
+            .matrix_weights
+            .iter()
+            .map(|name| format!("{name:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            "    const MATRIX_WEIGHTS: &'static [&'static str] = &[{matrix_weights}];\n"
         ));
         // Argument words travel by value; a prepared native implementation
         // owns only its scalar-result slots, none without scalar results.
@@ -2434,7 +2471,7 @@ mod internals {
         if let Some(cpu) = &native.cpu {
             let library =
                 cpu_library.expect("a build with a CPU implementation scans its CPU library");
-            render_cpu_native(out, entry, cpu, library)?;
+            render_cpu_native(out, entry, cpu, library, false)?;
         }
         Ok(())
     }
@@ -2552,15 +2589,18 @@ mod internals {
     }
 
     /// The library module tree, once per bindings module.
-    fn render_cpu_library(out: &mut String, library: &CpuLibrary) {
+    fn render_cpu_library(out: &mut String, library: &CpuLibrary, local_seismic: bool) {
         #[derive(Default)]
         struct Node {
             file: Option<PathBuf>,
             children: std::collections::BTreeMap<String, Node>,
         }
-        fn render(out: &mut String, name: &str, node: &Node, depth: usize) {
+        fn render(out: &mut String, name: &str, node: &Node, depth: usize, local_seismic: bool) {
             let indent = "  ".repeat(depth);
             out.push_str(&format!("{indent}pub mod {name} {{\n"));
+            if local_seismic {
+                out.push_str(&format!("{indent}  use super::seismic;\n"));
+            }
             if let Some(file) = &node.file {
                 out.push_str(&format!(
                     "{indent}  include!({:?});\n",
@@ -2568,7 +2608,7 @@ mod internals {
                 ));
             }
             for (child, node) in &node.children {
-                render(out, child, node, depth + 1);
+                render(out, child, node, depth + 1, local_seismic);
             }
             out.push_str(&format!("{indent}}}\n"));
         }
@@ -2583,7 +2623,7 @@ mod internals {
             "/// The CPU library files of the build's source roots, one module per file.\n",
         );
         out.push_str("#[allow(dead_code, unused_imports)]\n");
-        render(out, "cpu_library", &tree, 0);
+        render(out, "cpu_library", &tree, 0, local_seismic);
     }
 
     /// The CPU library element type of a dense dtype a CPU form covers.
@@ -3354,6 +3394,7 @@ mod internals {
         entry: &EntryInfo,
         cpu: &CpuAsset<'_>,
         library: &CpuLibrary,
+        local_seismic: bool,
     ) -> Result<(), BuildError> {
         let definition = cpu.definition;
         let elements = cpu_elements(entry, definition);
@@ -3361,6 +3402,9 @@ mod internals {
         out.push_str(
             "    #![allow(dead_code, non_camel_case_types, unused_imports, clippy::all)]\n",
         );
+        if local_seismic {
+            out.push_str("    use super::seismic;\n");
+        }
         out.push_str("    use seismic::native_cpu::{CpuInvocation, CpuKernelFn, CpuLaunchVariants, CpuNativeKernels, CpuVariant};\n");
         out.push_str("    use seismic::cpu::{Dense, Element, Isa};\n");
         // The asset's own directory: its library neighbours are in scope by
@@ -3591,7 +3635,8 @@ mod internals {
         // One word per emitted operand buffer, after the schema's words, in
         // buffer order (`abi::emitted_words`), set when a graph is sealed
         // from the forms of the consumer it pairs the buffer with: bit 0,
-        // the call emits it; on the rows, bit 1, as NVFP4 operand rows.
+        // the call emits it; on the rows, bits 1.., the consumer's
+        // `OperandRecipe::code`.
         for scratch in &definition.scratch {
             if let Some(seismic_lang::checked::NativeOperand::Emitted { result, rows, .. }) = &scratch.operand {
                 let name = ident_fragment(&scratch.name).to_lowercase();
@@ -3600,7 +3645,7 @@ mod internals {
                 ));
                 if *rows {
                     out.push_str(&format!(
-                        "      /// Whether the emitted rows in `scratch_{name}` are NVFP4 operand rows: its consumer's are.\n      pub fn nvfp4_{name}(&self) -> bool {{ self.invocation.word({word}) & 2 != 0 }}\n"
+                        "      /// The operand recipe of the emitted rows in `scratch_{name}`: its consumer's.\n      pub fn recipe_{name}(&self) -> seismic::OperandRecipe {{ seismic::OperandRecipe::from_code(self.invocation.word({word}) >> 1).expect(\"emitted operand recipe\") }}\n"
                     ));
                 }
                 word += 1;
@@ -3675,12 +3720,17 @@ mod internals {
         if let Some(function) = out_of_line(cpu.text) {
             return Err(BuildError::CpuNative { path: cpu.path.clone(), reason: out_of_line_reason(function) });
         }
+        let launch_seismic = if local_seismic {
+            "      use super::seismic;\n"
+        } else {
+            ""
+        };
         for tier in seismic_cpu_tiers::Tier::EVERY {
             for (launch_index, launch) in definition.launches.iter().enumerate() {
                 for binding in &bindings {
                     let elements = binding_name(binding);
                     out.push_str(&format!(
-                        "    #[cfg(target_arch = {arch:?})]\n    mod launch_{launch_index}_{tier}_{elements} {{\n      #[target_feature(enable = {features:?})]\n      pub(super) unsafe fn form(invocation: &seismic::native_cpu::CpuInvocation<'_>, group: [u64; 3], shared: &mut [u8]) {{\n        // SAFETY: the runtime calls a form only on a device whose detected tier includes the form's.\n        let l = unsafe {{ <seismic::cpu::{token} as seismic::cpu::Isa>::assume_detected() }};\n        super::{kernel}::<seismic::cpu::{token}, super::{elements}>(l, &super::Context::new(invocation), group, shared)\n      }}\n    }}\n",
+                        "    #[cfg(target_arch = {arch:?})]\n    mod launch_{launch_index}_{tier}_{elements} {{\n{launch_seismic}      #[target_feature(enable = {features:?})]\n      pub(super) unsafe fn form(invocation: &seismic::native_cpu::CpuInvocation<'_>, group: [u64; 3], shared: &mut [u8]) {{\n        // SAFETY: the runtime calls a form only on a device whose detected tier includes the form's.\n        let l = unsafe {{ <seismic::cpu::{token} as seismic::cpu::Isa>::assume_detected() }};\n        super::{kernel}::<seismic::cpu::{token}, super::{elements}>(l, &super::Context::new(invocation), group, shared)\n      }}\n    }}\n",
                         arch = tier.arch(),
                         features = tier.features(),
                         tier = tier.name(),
@@ -4137,7 +4187,7 @@ mod internals {
                 ("SEISMIC_WEIGHT_KIND_PACKED", Visibility::Surface),
                 ("SEISMIC_WEIGHT_DECODED_F32", Visibility::Surface),
                 ("SEISMIC_WEIGHT_REPRESENTATION", Visibility::Library),
-                ("SEISMIC_WEIGHT_OPERANDS_NVFP4", Visibility::Library),
+                ("SEISMIC_WEIGHT_OPERAND_RECIPE", Visibility::Library),
                 ("SEISMIC_WEIGHT_LAYOUT_ROWS16", Visibility::Library),
                 ("SEISMIC_WEIGHT_PACKET_SIZE", Visibility::Library),
                 ("SEISMIC_WEIGHT_ROW_STRIDE_BYTES", Visibility::Library),

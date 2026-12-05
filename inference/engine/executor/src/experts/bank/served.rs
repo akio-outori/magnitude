@@ -124,7 +124,7 @@ impl ServedBank {
         ledgers: &DeviceLedgers,
         recorded: &mut Recorded,
     ) -> Result<Self, DomainError> {
-        bank.cache.served_on(ledgers, bank.plan.host_slots, bank.continues().as_ref());
+        bank.cache.served_on(ledgers, if bank.cache.host_opened() { bank.plan.host_slots } else { 0 }, bank.continues().as_ref());
         for (index, held) in tables.iter().enumerate() {
             bank.cache.set_table_reclaimer(
                 index,
@@ -240,7 +240,23 @@ impl ServedBank {
         if let Some(device_room) = device_room {
             clamped = clamped.min(self.device_host_slots(planned, device_room));
         }
-        self.bank.cache.fit(BankHolding::Host, self.above_floor(BankHolding::Host, clamped)?);
+        if self.bank.cache.host_opened() {
+            self.bank.cache.fit(BankHolding::Host, self.above_floor(BankHolding::Host, clamped)?);
+        } else if clamped > 0 {
+            let ledger = ledgers.host();
+            while clamped > 0 {
+                let bytes = self.above_floor(BankHolding::Host, clamped)?;
+                match ledger.change(|keeping| {
+                    ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, bytes)
+                }) {
+                    Ok(claim) => {
+                        self.bank.cache.open_host(clamped, Some(claim));
+                        break;
+                    }
+                    Err(_) => clamped -= 1,
+                }
+            }
+        }
         if clamped < planned {
             tracing::info!(
                 "host tier backing clamped from {planned} to {clamped} host slots after domain allocation \
@@ -250,7 +266,10 @@ impl ServedBank {
             );
         }
         if clamped > 0 {
-            self.bank.back_host_to(clamped, ledgers.host().clone())?;
+            if let Err(error) = self.bank.back_host_to(clamped, ledgers.host().clone()) {
+                self.bank.cache.fit(BankHolding::Host, 0);
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -454,7 +473,13 @@ impl ElasticBank for ServedBank {
         let shared = self.bank.watcher.shared();
         if let (Some(copy), Some(priced)) = (shared.copy(), lines.as_deref()) {
             let launch = prices.clone().or_else(|| shared.launch_prices());
-            self.bank.transport.update_tier_service_prices(&copy, priced, launch.as_ref());
+            self.bank.transport.update_tier_service_prices(
+                &copy,
+                priced,
+                launch.as_ref(),
+                self.bank.slots(),
+                self.bank.plan.selected(),
+            );
         }
         shared.price(lines, pass, prices);
     }
@@ -508,7 +533,13 @@ impl ElasticBank for ServedBank {
         let shared = self.bank.watcher.shared();
         if let Some(priced) = shared.priced() {
             let launch = shared.launch_prices();
-            self.bank.transport.update_tier_service_prices(costs, &priced, launch.as_ref());
+            self.bank.transport.update_tier_service_prices(
+                costs,
+                &priced,
+                launch.as_ref(),
+                self.bank.slots(),
+                self.bank.plan.selected(),
+            );
         }
         shared.price_copy(costs);
         Ok(())
@@ -614,6 +645,7 @@ impl ElasticBank for ServedBank {
             }),
             at,
             owed: owed_for(BankHolding::Experts, self.above_floor(BankHolding::Experts, at)?, bank_block),
+            prefill_reserve: plan.prefill_idle_class_bytes,
             shape: BankShape::new(bank_block, floor, plan.ceiling, plan.ceiling),
             charge: Box::new(move |slots| counts.resident_charge(slots)),
         }];
@@ -634,6 +666,7 @@ impl ElasticBank for ServedBank {
                 continues: None,
                 at: host,
                 owed: owed_for(BankHolding::Host, self.above_floor(BankHolding::Host, host)?, host_block),
+                prefill_reserve: 0,
                 shape: BankShape::host(host_block, ceiling, bound, plan.whole_at(at)),
                 charge: Box::new(move |slots| counts.host_charge(slots)),
             });
@@ -651,6 +684,7 @@ impl ElasticBank for ServedBank {
                 continues: None,
                 at: records,
                 owed: owed_for(holding, self.above_floor(holding, records)?, block.held),
+                prefill_reserve: 0,
                 shape: BankShape::new(block.held, table_floor, ceiling, ceiling),
                 charge: Box::new(move |records| {
                     crate::planning::BankTable::charge(block, granule, records).expect("invariant violated: a table's charge fits u64 at every size it holds")
@@ -689,9 +723,12 @@ impl ElasticBank for ServedBank {
         self.bank.watcher.shared().regime_epoch()
     }
 
+    fn structural_regime_epoch(&self) -> u64 {
+        self.bank.watcher.shared().structural_regime_epoch()
+    }
+
     fn streamed_layers(&self, lines: Arc<[magnitude_cost_model::ExpertLines]>) -> magnitude_cost_model::StreamedLayers {
-        let plan = &self.bank.plan;
-        magnitude_cost_model::StreamedLayers::new(plan.layers().iter().map(|layer| layer.experts).collect(), plan.selected(), lines)
+        self.bank.plan.streamed_layers(lines)
     }
 
     fn grow(&self, ledgers: &DeviceLedgers, holding: BankHolding, to: u64, wake: CompletionWake) -> Result<BankStep, DomainError> {
@@ -732,7 +769,7 @@ impl ElasticBank for ServedBank {
         // its resize ([`Self::resize_table`]).
         self.bank.cache.grow(holding, claim);
         let step = match holding {
-            BankHolding::Experts => self.bank.grow(to, wake),
+            BankHolding::Experts => self.bank.grow(to, ledger.clone(), wake),
             BankHolding::Table { table: index } => self.resize_table(index, to, Instant::now(), Duration::ZERO, wake),
             BankHolding::Host => self.bank.grow_host(to, ledger.clone(), wake),
         };

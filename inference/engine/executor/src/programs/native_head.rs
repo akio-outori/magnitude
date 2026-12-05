@@ -1161,11 +1161,11 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
             entries.features,
             "out_rows",
             &[
-                ("M", entry_rows.clone()),
-                ("O", slots.clone()),
-                ("D", hidden.clone()),
-                ("PT", Dim::from(1)),
-                ("NM", hidden.clone()),
+                ("M", *entry_rows),
+                ("O", *slots),
+                ("D", *hidden),
+                ("PT", Dim::from(form.parts)),
+                ("NM", form.norm_extent(*hidden)),
             ],
         )?)
     };
@@ -1790,10 +1790,16 @@ fn head_feed_forward<'a, G: GraphDraft + 'a>(
             HeadFeedForward::Dense(expansion),
             HeadFeedForwardNumbers::Dense(dense_numbers),
         ) => {
-            // A head's feed-forward adds to its residual: it has no
-            // post-norm tail.
+            // A head's feed-forward adds to or scatters into its residual: it
+            // has no post-norm tail.
             let TailEntries::Residual(output) = entries.output else {
                 return Err("draft head feed-forward has a post-norm tail".into());
+            };
+            let join = Join {
+                values: site.and_then(|site| site.inject.clone()),
+                streams: Dim::from(context.stream_count),
+                width: Dim::from(numbers.streams.as_ref().map_or(0, |streams| streams.streams)),
+                class: (pass == 0).then_some("head_entry_rows"),
             };
             crate::operators::dense_ffn::graph::dense(
                 graph,
@@ -1804,8 +1810,12 @@ fn head_feed_forward<'a, G: GraphDraft + 'a>(
                 feed_forward_scope,
                 weights,
                 constants,
+                SublayerInput {
+                    rows: site.map_or(attended, |site| &site.partials),
+                    form,
+                },
                 attended,
-                attended,
+                &join,
                 rows,
                 (pass == 0).then_some("head_entry_rows"),
                 epsilon,
@@ -2435,6 +2445,14 @@ pub(crate) fn verify_head_family_certificates(
 }
 
 impl PreparedHeadGraphs {
+    pub fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
+        crate::programs::native_constants::distinct_storage_allocations(
+            self.classes
+                .values()
+                .flat_map(|graph| graph.constants.iter()),
+        )
+    }
+
     pub fn binding_constant_bytes(&self) -> Result<u64, String> {
         distinct_storage_bytes(
             self.classes
@@ -3142,12 +3160,14 @@ impl NativeHeadProgram {
             steps.push(first);
             steps.extend(rest.into_iter().map(|(_, step)| step));
             let bind_result: Result<(), SubmitError> = (|| {
-                for (inputs, step) in graph.step_inputs.iter().zip(&steps) {
+                let pass_actual_rows = std::iter::once(entry.actual_rows)
+                    .chain(chain.iter().map(|pass| pass.actual_rows));
+                for ((inputs, step), actual_rows) in graph.step_inputs.iter().zip(&steps).zip(pass_actual_rows) {
                     debug_assert!(
                         inputs.guesses.is_none(),
                         "banked head graphs never bind target front guesses"
                     );
-                    let bytes: Vec<u8> = magnitude_kernels::step_words(step.sequence(), 0)
+                    let bytes: Vec<u8> = magnitude_kernels::step_words_for(step.sequence(), 0, actual_rows as u32)
                         .iter()
                         .flat_map(|word| word.to_le_bytes())
                         .collect();
@@ -3392,6 +3412,7 @@ mod composition_tests {
         };
         let limits = ResourceLimits {
             max_launch_rows: 256,
+            max_prefill_rows: 256,
             max_launch_slots: 16,
             max_selected_rows: 16,
             max_drafting_slots: 16,
@@ -3591,6 +3612,7 @@ mod composition_tests {
             seismic::NativeAllocations::EXACT,
             Some(crate::planning::HostTier::Linked),
             true,
+            false,
             &definition,
         )
         .unwrap();

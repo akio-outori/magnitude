@@ -41,6 +41,8 @@ constexpr int H = SEISMIC_DIM_H;
 constexpr int Q_STRIDE = W + 4;
 constexpr int SMEM_BUDGET_FLOATS = SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP / 4;
 constexpr bool SINGLE_TILE = (H * Q_STRIDE + 8 * W) <= SMEM_BUDGET_FLOATS;
+constexpr bool PAIRED_KEYS = SINGLE_TILE && (H * Q_STRIDE + 16 * W) <= SMEM_BUDGET_FLOATS;
+constexpr int K_BUF_PER_WARP = PAIRED_KEYS ? 2 : 1;
 
 __host__ __device__ constexpr int select_head_tile() {
     if (SINGLE_TILE) return H;
@@ -80,10 +82,17 @@ __host__ __device__ constexpr int select_row_head_tile() {
 
 constexpr int ROW_HEAD_TILE = select_row_head_tile();
 constexpr int ROW_LANES_PER_HEAD = ROW_SINGLE_TILE ? 1 : 32 / ROW_HEAD_TILE;
+// Register-resident multi-query path (`ROW_REG_Q`): when H <= 32, W <= 128,
+// ROW_K_BUF == 32, and `prepared` holds at least 256 floats (reused as
+// warp_partial[8][32]), distribute the H heads across the 8 warps (4 heads per
+// warp, 8 sub-lanes per head, D_PER_LANE = W / 8 <= 16 floats in registers).
+// Eliminates all LDS.128 reloads of Q across the 32 keys (64 -> 4 LDS.128/key,
+// 16x less shared-memory traffic, 0 stack spills).
+constexpr bool ROW_REG_Q = ROW_SINGLE_TILE && ROW_K_BUF == 32 && H <= 32 && W <= 128 && (H * Q_STRIDE >= 256);
 
 static_assert(W % 32 == 0, "indexer head width must be a multiple of 32");
 static_assert(H >= 1 && H <= 64, "indexer head count must be in 1..=64");
-static_assert(HEAD_TILE >= 1 && (HEAD_TILE * Q_STRIDE + 8 * W) <= SMEM_BUDGET_FLOATS,
+static_assert(HEAD_TILE >= 1 && (HEAD_TILE * Q_STRIDE + K_BUF_PER_WARP * 8 * W) <= SMEM_BUDGET_FLOATS,
               "indexer_score tile must fit in device shared memory");
 static_assert(SINGLE_TILE || (32 % HEAD_TILE == 0), "HEAD_TILE must divide warp size");
 static_assert(ROW_HEAD_TILE >= 1 && (ROW_HEAD_TILE * Q_STRIDE + ROW_K_BUF * W + ROW_META_FLOATS) <= SMEM_BUDGET_FLOATS,
@@ -96,9 +105,10 @@ typedef ROTARY_ENTRY_LAYOUT(W) query_layout;
 
 extern "C" __global__ void indexer_score(SEISMIC_KERNEL_PARAMS) {
     using namespace score;
-    // Shared memory layout:
+    // Shared memory layout (all dynamic, bounded by `SMEM_BUDGET_FLOATS`):
     //   prepared[HEAD_TILE][Q_STRIDE]  (Q_STRIDE = W + 4, 16-byte aligned, conflict-free across heads)
     //   k_buf[8][W]                    (per-warp coalesced key staging buffer, 16-byte aligned)
+    //   k_buf_1[8][W]                  (second per-warp key buffer when `PAIRED_KEYS`)
     extern __shared__ float smem[];
     float *prepared = smem;
     float *k_buf = prepared + HEAD_TILE * Q_STRIDE;
@@ -182,7 +192,67 @@ extern "C" __global__ void indexer_score(SEISMIC_KERNEL_PARAMS) {
         }
 
         float my_score = neg_inf;
-        for (int j = 0; j < warp_keys; ++j) {
+        int j = 0;
+        if constexpr (PAIRED_KEYS) {
+            // Read each prepared query vector once for two keys, without
+            // changing either dot's FMA order or warp reduction.
+            float *second = k_buf + 8 * W + warp * W;
+            for (; j + 1 < warp_keys; j += 2) {
+                const int at0 = __shfl_sync(0xffffffffu, at, j);
+                const int at1 = __shfl_sync(0xffffffffu, at, j + 1);
+                const auto *k0 = reinterpret_cast<const float4 *>(
+                    slab::row(keys, static_cast<u64>(at0), SEISMIC_PARAM_SLAB_ROWS, W * sizeof(float)));
+                const auto *k1 = reinterpret_cast<const float4 *>(
+                    slab::row(keys, static_cast<u64>(at1), SEISMIC_PARAM_SLAB_ROWS, W * sizeof(float)));
+#pragma unroll
+                for (int c = lane; c < W4; c += 32) {
+                    reinterpret_cast<float4 *>(k_warp)[c] = k0[c];
+                    reinterpret_cast<float4 *>(second)[c] = k1[c];
+                }
+                __syncwarp();
+
+                float dot0[HEADS_PER_LANE], dot1[HEADS_PER_LANE];
+#pragma unroll
+                for (int p = 0; p < HEADS_PER_LANE; ++p) {
+                    dot0[p] = 0.0f;
+                    dot1[p] = 0.0f;
+                }
+                for (int column = 0; column < W; column += 4) {
+                    const float4 a = *reinterpret_cast<const float4 *>(k_warp + column);
+                    const float4 b = *reinterpret_cast<const float4 *>(second + column);
+#pragma unroll
+                    for (int p = 0; p < HEADS_PER_LANE; ++p) {
+                        const int head = p * 32 + lane;
+                        if (head < H) {
+                            const float4 q = *reinterpret_cast<const float4 *>(prepared + head * Q_STRIDE + column);
+                            dot0[p] = __fmaf_rn(q.x, a.x, dot0[p]);
+                            dot0[p] = __fmaf_rn(q.y, a.y, dot0[p]);
+                            dot0[p] = __fmaf_rn(q.z, a.z, dot0[p]);
+                            dot0[p] = __fmaf_rn(q.w, a.w, dot0[p]);
+                            dot1[p] = __fmaf_rn(q.x, b.x, dot1[p]);
+                            dot1[p] = __fmaf_rn(q.y, b.y, dot1[p]);
+                            dot1[p] = __fmaf_rn(q.z, b.z, dot1[p]);
+                            dot1[p] = __fmaf_rn(q.w, b.w, dot1[p]);
+                        }
+                    }
+                }
+                float v0 = 0.0f, v1 = 0.0f;
+#pragma unroll
+                for (int p = 0; p < HEADS_PER_LANE; ++p) {
+                    const int head = p * 32 + lane;
+                    if (head < H) {
+                        v0 += fmaxf(dot0[p], 0.0f) * w[p];
+                        v1 += fmaxf(dot1[p], 0.0f) * w[p];
+                    }
+                }
+                const float total0 = seismic_warp_sum_f32(v0);
+                const float total1 = seismic_warp_sum_f32(v1);
+                if (lane == j) my_score = scale * total0;
+                if (lane == j + 1) my_score = scale * total1;
+                __syncwarp();
+            }
+        }
+        for (; j < warp_keys; ++j) {
             const int key_row = __shfl_sync(0xffffffffu, at, j);
             const float *k = reinterpret_cast<const float *>(
                 slab::row(keys, static_cast<u64>(key_row), SEISMIC_PARAM_SLAB_ROWS, W * sizeof(float)));
@@ -375,7 +445,74 @@ extern "C" __global__ void indexer_score_rows(SEISMIC_KERNEL_PARAMS) {
             for (int i = 0; i < E; ++i) prepared_head[lane * E + i] = x[i];
         };
 
-        if constexpr (ROW_SINGLE_TILE) {
+        if constexpr (ROW_REG_Q) {
+            for (int head = warp; head < H; head += 8) prepare_head(head, prepared + head * Q_STRIDE);
+            __syncthreads();
+
+            // Each warp owns 4 heads; 8 sub-lanes split each head's W columns
+            // into D_PER_LANE = W / 8 floats held in float4 registers across
+            // all `row_keys` (<= 32) keys with zero LDS.128 reloads of Q.
+            constexpr int D_PER_LANE = W / 8;
+            constexpr int D4 = D_PER_LANE / 4;
+            const int sub_head = lane >> 3;
+            const int sub_lane = lane & 7;
+            const int head = warp * 4 + sub_head;
+            const int col_base = sub_lane * D_PER_LANE;
+
+            float4 q_reg[D4];
+            if (head < H) {
+                const float4 *q4 = reinterpret_cast<const float4 *>(prepared + head * Q_STRIDE + col_base);
+#pragma unroll
+                for (int c = 0; c < D4; ++c) q_reg[c] = q4[c];
+            }
+            float w_reg = 1.0f;
+            if constexpr (SEISMIC_DIM_HW != 0) {
+                if (sub_lane == 0 && head < H) {
+                    const element::u8 *head_weights = SEISMIC_PTR(SEISMIC_BUFFER_HEAD_WEIGHTS);
+                    w_reg = element::at<Act>(
+                        head_weights,
+                        row * SEISMIC_HEAD_WEIGHTS_STRIDE_0 + static_cast<u64>(head) * SEISMIC_HEAD_WEIGHTS_STRIDE_1);
+                }
+            }
+            // Wait until every warp has copied its Q slice into registers
+            // before reusing `prepared` as `warp_partial[8][32]`.
+            __syncthreads();
+
+            float *warp_partial = prepared;
+            for (int k_idx = 0; k_idx < row_keys; ++k_idx) {
+                const float4 *k4 = reinterpret_cast<const float4 *>(k_buf + k_idx * W + col_base);
+                float dot = 0.0f;
+                if (head < H) {
+#pragma unroll
+                    for (int c = 0; c < D4; ++c) {
+                        const float4 kx = k4[c];
+                        dot = __fmaf_rn(q_reg[c].x, kx.x, dot);
+                        dot = __fmaf_rn(q_reg[c].y, kx.y, dot);
+                        dot = __fmaf_rn(q_reg[c].z, kx.z, dot);
+                        dot = __fmaf_rn(q_reg[c].w, kx.w, dot);
+                    }
+                }
+                dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+                float val = (sub_lane == 0 && head < H) ? fmaxf(dot, 0.0f) * w_reg : 0.0f;
+                val += __shfl_xor_sync(0xffffffffu, val, 8);
+                val += __shfl_xor_sync(0xffffffffu, val, 16);
+                if (lane == 0) warp_partial[warp * 32 + k_idx] = val;
+            }
+            __syncthreads();
+
+            if (warp == 0 && ord32 < n) {
+                if (lane < row_keys) {
+                    float total = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < 8; ++w) total += warp_partial[w * 32 + lane];
+                    out.put(ord32 * out_stride, scale * total);
+                } else {
+                    out.put(ord32 * out_stride, neg_inf);
+                }
+            }
+        } else if constexpr (ROW_SINGLE_TILE) {
             for (int head = warp; head < H; head += 8) prepare_head(head, prepared + head * Q_STRIDE);
             __syncthreads();
 

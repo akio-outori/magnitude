@@ -1002,6 +1002,7 @@ fn dense_output_specialization_on(
         scoped_projection_specialization_on::<dense_output::Entry>(device, statics, mapping, true)
             .with_static("DS", 0);
     let specialization = with_absent_bounds(device, specialization, &["DB"]);
+    let specialization = joined(device, specialization);
     with_single_projection::<dense_output::Entry>(device, specialization, mapping)
 }
 
@@ -1113,6 +1114,7 @@ fn dense_expand_specialization_on(
             .with_static("US", 0);
     let specialization = with_glu_limit(device, specialization, 0);
     let specialization = with_absent_bounds(device, specialization, &["GB", "UB"]);
+    let specialization = formed(device, specialization, row_width(statics));
     with_dense_projection::<dense_expand::Entry>(device, specialization, mapping)
 }
 
@@ -2492,6 +2494,7 @@ fn dense_output_call(
     let out = kernel
         .call(&charges, dense_output::Args {
             residual: &f32_tensor(device, &[rows, h], residual),
+            inject: &f32_tensor(device, &[out_rows.len(), 0], &[]),
             product: &act_tensor(device, act, &[out_rows.len(), f], product),
             down_weight: &down.tensor(device),
             out_rows: &i32_tensor(device, &[out_rows.len()], out_rows),
@@ -6516,9 +6519,10 @@ fn mxfp8_attention_output_decode_row_at_deepseek_v41_wo_b_times() {
         },
         &statics,
         vec![point],
-        seismic::NumericalRequirement::RoundingSteps {
-            alpha: 8.,
+        seismic::NumericalRequirement::FidelityMargin {
+            margin_bits: seismic::MARGIN_BITS,
             activation: Some(seismic::DType::BF16),
+            weight_noise: None,
         },
         seismic::Strategy::Survey(seismic::SurveyPlan {
             samples: 15,
@@ -7642,9 +7646,10 @@ fn mxfp8_grouped_project_rows_at_deepseek_v41_prefill_wo_a_times() {
             elements(),
             &configuration,
             vec![point],
-            seismic::NumericalRequirement::RoundingSteps {
-                alpha: 8.,
+            seismic::NumericalRequirement::FidelityMargin {
+                margin_bits: seismic::MARGIN_BITS,
                 activation: Some(seismic::DType::BF16),
+                weight_noise: None,
             },
             seismic::Strategy::Survey(seismic::SurveyPlan {
                 samples: 15,
@@ -7701,6 +7706,7 @@ fn time_dense_output(
     {
         return None;
     }
+    let inject = f32_tensor(device, &[rows, 0], &[]);
     let point = seismic::TuningPoint {
         label: format!("m{rows}"),
         weight: 1.0,
@@ -7709,6 +7715,7 @@ fn time_dense_output(
         workload: seismic::WorkloadRotation::All,
         rotation: vec![dense_output::Args {
             residual: &residual,
+            inject: &inject,
             product: &product,
             down_weight: weight,
             out_rows: &out_rows,
@@ -7723,7 +7730,11 @@ fn time_dense_output(
         dense_output::Elements { A: act.element(), DW: repr.resident(device) },
         &specialization,
         vec![point],
-        seismic::NumericalRequirement::RoundingSteps { alpha: 8., activation: Some(seismic::DType::BF16) },
+        seismic::NumericalRequirement::FidelityMargin {
+            margin_bits: seismic::MARGIN_BITS,
+            activation: act.element().dtype(),
+            weight_noise: repr.resident(device).relative_rounding_noise(),
+        },
         seismic::Strategy::Survey(seismic::SurveyPlan {
             samples: 15,
             min_sample_seconds: 0.05,

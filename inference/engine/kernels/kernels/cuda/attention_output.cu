@@ -10,7 +10,7 @@ SEISMIC_PROGRAMMATIC_DEPENDENCY
 // The gated head rows, read in place unless the output weight takes them as
 // NVFP4 operands, which the GEMV forms at M = 1 and the stage launch above.
 using Raw = projection::Plain<ELEMENT_OF(SEISMIC_ELEMENT_A), projection::AllRows>;
-using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4, Raw>;
+using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw>;
 // The residual join: the residual add, or (hyper-connection streams) the
 // scatter of the projection into each stream (mixed by the comb when the
 // inject row carries one), after the weight's second-level scale where it
@@ -73,7 +73,8 @@ __global__ void attention_output_gemm_small(SEISMIC_KERNEL_PARAMS) {
 #ifdef SEISMIC_FORMING_ATTENTION_OUTPUT_GEMM
 template <unsigned INT8, unsigned OPERAND, unsigned SPLIT, unsigned ROTATE, unsigned BLOCKS>
 __launch_bounds__(256, BLOCKS) __global__ void attention_output_gemm(SEISMIC_KERNEL_PARAMS) {
-    PROJECTION_GEMM(projection::LargeGemm<ROTATE>, PROJECTION_OPERANDS);
+    using Shape = projection::LargeGemm<ROTATE, BLOCKS>;
+    PROJECTION_GEMM(Shape, PROJECTION_OPERANDS);
 }
 #endif
 

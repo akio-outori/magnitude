@@ -84,6 +84,7 @@ impl Ledger {
             at: held.map(|held| held.read),
             kind,
             bytes,
+            exact_alloc: None,
             of: |_| true,
             within_boundary: false,
             allow_guarantee: true,
@@ -161,6 +162,7 @@ impl Ledger {
                 at: None,
                 kind,
                 bytes,
+                exact_alloc: None,
                 of: |_| true,
                 within_boundary: false,
                 allow_guarantee: true,
@@ -174,6 +176,7 @@ impl Ledger {
                     at: None,
                     kind,
                     bytes,
+                    exact_alloc: None,
                     of: |ck: CacheKind| {
                         ck == CacheKind::Spare
                             || (reclaim_graph && ck == CacheKind::GraphSlots)
@@ -188,17 +191,42 @@ impl Ledger {
     }
 
     /// Bytes `class`'s pool lacks in pooled holdings before allocating `bytes`
-    /// more: the exact `lacks` `State::entry_take` checks on the pool's entry.
+    /// more: the exact `lacks` `State::entry_take` checks on the pool's entry,
+    /// accounting for whole-block pool growth (`pool.block`).
     pub fn pool_shortfall(&self, class: PoolClass, bytes: u64) -> u64 {
+        if bytes == 0 {
+            return 0;
+        }
         let state = self.state();
         match state.pool(class) {
             Some(pool) => {
-                let entry = state.held[&pool.entry];
-                let allocated = entry.allocated.checked_add(bytes).expect("a store's bytes fit u64");
-                state.spare_at(class, allocated) - entry.bytes
+                let block = pool.block.get();
+                let alloc = bytes
+                    .div_ceil(block)
+                    .checked_mul(block)
+                    .expect("a store's bytes fit u64");
+                state.pool_shortfall_for_alloc(class, alloc)
             }
             None => state.spare_at(class, bytes),
         }
+    }
+
+    /// Prepare `class`'s pool (currently `PoolClass::State`) for an exact
+    /// physical block allocation of `alloc_bytes` (the sum of `block.held`
+    /// charges `Pool::allocate` will submit to `entry_take`): ensures BOTH
+    /// logical pooled coverage (`lacks == 0`, returning a `Backing` claim for
+    /// any shortfall) AND physical `allocatable >= alloc_bytes` by
+    /// synchronously reclaiming eligible backed cache (including bank slots
+    /// above floor) even when existing pooled holdings (such as `RequestSlot`)
+    /// already cover part or all of `alloc_bytes`.
+    pub fn reserve_pool_backing(&self, claiming: &Claiming, class: PoolClass, alloc_bytes: u64) -> Result<Option<Claim>, Short> {
+        claiming.of_scope(&self.store.changes);
+        if alloc_bytes == 0 {
+            return Ok(None);
+        }
+        let kind = CommittedKind::Backing(class);
+        let id = self.reserve_pool_alloc(class, alloc_bytes)?;
+        Ok(id.map(|id| Claim::held(self.clone(), id, kind)))
     }
 }
 
@@ -246,12 +274,25 @@ impl Claim {
     /// # Panics
     /// For a pooled claim: the pool's entry allocates its granules.
     pub fn fit_allocated(&mut self) {
+        self.fit_allocated_with_reserve(0);
+    }
+
+    /// Like [`Self::fit_allocated`], while preserving up to `reserve`
+    /// unallocated bytes inside the claim (returning the bytes actually
+    /// preserved). Used for `BlockAttnRes` lazy runtime scratch that is
+    /// budgeted in `binding_constant_bytes` and allocated on first launch.
+    pub fn fit_allocated_with_reserve(&mut self, reserve: u64) -> u64 {
         let mut state = self.ledger().state();
         let entry = *state.entry(self.id());
         assert!(!entry.holding.pooled(), "invariant violated: a {:?} claim is fitted; the pool's entry allocates its granules", entry.holding);
-        if entry.bytes > entry.allocated {
-            state.resize(self.id(), entry.allocated);
+        let unallocated = entry.bytes.saturating_sub(entry.allocated);
+        let kept = unallocated.min(reserve);
+        let target = entry.allocated.saturating_add(kept);
+        if entry.bytes > target {
+            state.resize(self.id(), target);
         }
+        state.entry(self.id()).reserved_floor = if kept > 0 { target } else { 0 };
+        kept
     }
 
     /// Release `bytes` of what its allocations have not taken: bytes its

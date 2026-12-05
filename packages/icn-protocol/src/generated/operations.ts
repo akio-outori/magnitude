@@ -3,32 +3,6 @@ import * as HttpApiSchema from "@effect/platform/HttpApiSchema"
 import * as S from "effect/Schema"
 import * as Schemas from "./schemas.js"
 
-export const acknowledgeCatalogInstallationFailureOperation = {
-  operationId: "acknowledgeCatalogInstallationFailure",
-  transport: "http",
-  method: "POST",
-  path: "/api/v1/catalog/installations/{operation_id}/acknowledge-failure",
-  group: "catalog",
-  successes: [
-    {
-      status: 200,
-      schema: S.suspend(
-        (): S.Schema<Schemas.CatalogInstallationOperation, Schemas.CatalogInstallationOperationEncoded> =>
-          Schemas.CatalogInstallationOperation,
-      ),
-      mediaType: "application/json",
-    },
-  ],
-  errors: [
-    {
-      status: 404,
-      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-      mediaType: "application/json",
-    },
-  ],
-  pathParameters: S.Struct({ operation_id: S.String }),
-} as const
-
 export const acknowledgeModelDownloadFailureOperation = {
   operationId: "acknowledgeModelDownloadFailure",
   transport: "http",
@@ -157,32 +131,6 @@ export const assessModelCandidateOperation = {
   payload: S.suspend((): S.Schema<Schemas.ModelCandidate, Schemas.ModelCandidateEncoded> => Schemas.ModelCandidate),
   payloadMediaType: "application/json",
   payloadRequired: true,
-} as const
-
-export const cancelCatalogInstallationOperation = {
-  operationId: "cancelCatalogInstallation",
-  transport: "http",
-  method: "POST",
-  path: "/api/v1/catalog/installations/{operation_id}/cancel",
-  group: "catalog",
-  successes: [
-    {
-      status: 200,
-      schema: S.suspend(
-        (): S.Schema<Schemas.CatalogInstallationOperation, Schemas.CatalogInstallationOperationEncoded> =>
-          Schemas.CatalogInstallationOperation,
-      ),
-      mediaType: "application/json",
-    },
-  ],
-  errors: [
-    {
-      status: 404,
-      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-      mediaType: "application/json",
-    },
-  ],
-  pathParameters: S.Struct({ operation_id: S.String }),
 } as const
 
 export const cancelModelDownloadOperation = {
@@ -689,58 +637,28 @@ export const ensureModelInstanceOperation = {
   payloadRequired: true,
 } as const
 
-export const getCatalogInstallationOperation = {
-  operationId: "getCatalogInstallation",
+export const getExploreOperation = {
+  operationId: "getExplore",
   transport: "http",
   method: "GET",
-  path: "/api/v1/catalog/installations/{operation_id}",
-  group: "catalog",
+  path: "/api/v1/explore",
+  group: "explore",
   successes: [
     {
       status: 200,
       schema: S.suspend(
-        (): S.Schema<Schemas.CatalogInstallationOperation, Schemas.CatalogInstallationOperationEncoded> =>
-          Schemas.CatalogInstallationOperation,
+        (): S.Schema<Schemas.ExploreResponse, Schemas.ExploreResponseEncoded> => Schemas.ExploreResponse,
       ),
       mediaType: "application/json",
     },
   ],
   errors: [
     {
-      status: 404,
-      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-      mediaType: "application/json",
-    },
-  ],
-  pathParameters: S.Struct({ operation_id: S.String }),
-} as const
-
-export const getCatalogModelOperation = {
-  operationId: "getCatalogModel",
-  transport: "http",
-  method: "GET",
-  path: "/api/v1/catalog/models/{model_id}",
-  group: "catalog",
-  successes: [
-    {
-      status: 200,
-      schema: S.suspend((): S.Schema<Schemas.CatalogModel, Schemas.CatalogModelEncoded> => Schemas.CatalogModel),
-      mediaType: "application/json",
-    },
-  ],
-  errors: [
-    {
-      status: 404,
-      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-      mediaType: "application/json",
-    },
-    {
       status: 500,
       schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
       mediaType: "application/json",
     },
   ],
-  pathParameters: S.Struct({ model_id: S.String }),
 } as const
 
 export const getHardwareOperation = {
@@ -907,6 +825,30 @@ export const getModelPropertiesOperation = {
   pathParameters: S.Struct({ model_id: S.String }),
 } as const
 
+export const getModelStoreOperation = {
+  operationId: "getModelStore",
+  transport: "http",
+  method: "GET",
+  path: "/api/v1/model-store",
+  group: "system",
+  successes: [
+    {
+      status: 200,
+      schema: S.suspend(
+        (): S.Schema<Schemas.ModelStoreLocation, Schemas.ModelStoreLocationEncoded> => Schemas.ModelStoreLocation,
+      ),
+      mediaType: "application/json",
+    },
+  ],
+  errors: [
+    {
+      status: 500,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+  ],
+} as const
+
 export const healthOperation = {
   operationId: "health",
   transport: "http",
@@ -971,122 +913,6 @@ export const inspectModelCandidateOperation = {
   ),
   payloadMediaType: "application/json",
   payloadRequired: true,
-} as const
-
-export const installCatalogComponentOperation = {
-  operationId: "installCatalogComponent",
-  transport: "http",
-  method: "POST",
-  path: "/api/v1/catalog/models/{model_id}/components/{component}/install",
-  group: "catalog",
-  successes: [
-    {
-      status: 200,
-      schema: S.suspend(
-        (): S.Schema<Schemas.CatalogInstallationAdmission, Schemas.CatalogInstallationAdmissionEncoded> =>
-          Schemas.CatalogInstallationAdmission,
-      ),
-      mediaType: "application/json",
-    },
-  ],
-  errors: [
-    {
-      status: 404,
-      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-      mediaType: "application/json",
-    },
-    {
-      status: 409,
-      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-      mediaType: "application/json",
-    },
-    {
-      status: 500,
-      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-      mediaType: "application/json",
-    },
-  ],
-  pathParameters: S.Struct({ model_id: S.String, component: S.Literal("Projector", "Drafter") }),
-} as const
-
-export const installCatalogModelOperation = {
-  operationId: "installCatalogModel",
-  transport: "http",
-  method: "POST",
-  path: "/api/v1/catalog/models/{model_id}/install",
-  group: "catalog",
-  successes: [
-    {
-      status: 200,
-      schema: S.suspend(
-        (): S.Schema<Schemas.CatalogInstallationAdmission, Schemas.CatalogInstallationAdmissionEncoded> =>
-          Schemas.CatalogInstallationAdmission,
-      ),
-      mediaType: "application/json",
-    },
-  ],
-  errors: [
-    {
-      status: 404,
-      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-      mediaType: "application/json",
-    },
-    {
-      status: 409,
-      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-      mediaType: "application/json",
-    },
-    {
-      status: 500,
-      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-      mediaType: "application/json",
-    },
-  ],
-  pathParameters: S.Struct({ model_id: S.String }),
-} as const
-
-export const listCatalogInstallationsOperation = {
-  operationId: "listCatalogInstallations",
-  transport: "http",
-  method: "GET",
-  path: "/api/v1/catalog/installations",
-  group: "catalog",
-  successes: [
-    {
-      status: 200,
-      schema: S.suspend(
-        (): S.Schema<Schemas.CatalogInstallationsResponse, Schemas.CatalogInstallationsResponseEncoded> =>
-          Schemas.CatalogInstallationsResponse,
-      ),
-      mediaType: "application/json",
-    },
-  ],
-  errors: [],
-} as const
-
-export const listCatalogModelsOperation = {
-  operationId: "listCatalogModels",
-  transport: "http",
-  method: "GET",
-  path: "/api/v1/catalog/models",
-  group: "catalog",
-  successes: [
-    {
-      status: 200,
-      schema: S.suspend(
-        (): S.Schema<Schemas.CatalogModelsResponse, Schemas.CatalogModelsResponseEncoded> =>
-          Schemas.CatalogModelsResponse,
-      ),
-      mediaType: "application/json",
-    },
-  ],
-  errors: [
-    {
-      status: 500,
-      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-      mediaType: "application/json",
-    },
-  ],
 } as const
 
 export const listDrafterCandidatesOperation = {
@@ -1302,42 +1128,6 @@ export const refreshLocalModelsOperation = {
   ],
 } as const
 
-export const removeCatalogModelInstallationOperation = {
-  operationId: "removeCatalogModelInstallation",
-  transport: "http",
-  method: "DELETE",
-  path: "/api/v1/catalog/models/{model_id}/installation",
-  group: "catalog",
-  successes: [
-    {
-      status: 200,
-      schema: S.suspend(
-        (): S.Schema<Schemas.CatalogInstallationRemoval, Schemas.CatalogInstallationRemovalEncoded> =>
-          Schemas.CatalogInstallationRemoval,
-      ),
-      mediaType: "application/json",
-    },
-  ],
-  errors: [
-    {
-      status: 404,
-      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-      mediaType: "application/json",
-    },
-    {
-      status: 409,
-      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-      mediaType: "application/json",
-    },
-    {
-      status: 500,
-      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-      mediaType: "application/json",
-    },
-  ],
-  pathParameters: S.Struct({ model_id: S.String }),
-} as const
-
 export const removeLocalModelFilesOperation = {
   operationId: "removeLocalModelFiles",
   transport: "http",
@@ -1475,6 +1265,45 @@ export const searchHuggingFaceModelsOperation = {
   payload: S.suspend(
     (): S.Schema<Schemas.HuggingFaceModelSearchRequest, Schemas.HuggingFaceModelSearchRequestEncoded> =>
       Schemas.HuggingFaceModelSearchRequest,
+  ),
+  payloadMediaType: "application/json",
+  payloadRequired: true,
+} as const
+
+export const setModelStoreOperation = {
+  operationId: "setModelStore",
+  transport: "http",
+  method: "PUT",
+  path: "/api/v1/model-store",
+  group: "system",
+  successes: [
+    {
+      status: 200,
+      schema: S.suspend(
+        (): S.Schema<Schemas.ModelStoreLocation, Schemas.ModelStoreLocationEncoded> => Schemas.ModelStoreLocation,
+      ),
+      mediaType: "application/json",
+    },
+  ],
+  errors: [
+    {
+      status: 400,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 409,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+    {
+      status: 500,
+      schema: S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+      mediaType: "application/json",
+    },
+  ],
+  payload: S.suspend(
+    (): S.Schema<Schemas.SetModelStoreRequest, Schemas.SetModelStoreRequestEncoded> => Schemas.SetModelStoreRequest,
   ),
   payloadMediaType: "application/json",
   payloadRequired: true,

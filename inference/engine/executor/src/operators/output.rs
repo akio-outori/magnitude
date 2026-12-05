@@ -204,7 +204,10 @@ mod tests {
                 epsilon: 1e-8,
             });
         }
-        definition.decoder.entry.norm = Some(UnweightedRms { epsilon: 1e-5 });
+        definition.decoder.entry.norm =
+            Some(magnitude_family_contracts::EntryNorm::Unweighted(UnweightedRms {
+                epsilon: 1e-5,
+            }));
         definition.decoder.exit.softcap = Some(20.0);
         definition
     }
@@ -216,6 +219,7 @@ mod tests {
         let manifest = fixture_manifest(&definition);
         let limits = ResourceLimits {
             max_launch_rows: 64,
+            max_prefill_rows: 64,
             max_launch_slots: 64,
             max_selected_rows: 64,
             max_drafting_slots: 64,

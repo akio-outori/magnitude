@@ -1,4 +1,4 @@
-pub use magnitude_executor::RequestId;
+pub use magnitude_executor::{PrefillAllowance, RequestId};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8,7 +8,7 @@ pub enum Phase {
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ServiceLimits {
-    pub prefill_tokens: usize,
+    pub prefill: PrefillAllowance,
     pub decode_tokens: usize,
     pub decode_share: f64,
     pub locality_seconds: f64,
@@ -19,6 +19,11 @@ pub struct ServiceLimits {
     pub conversations: std::num::NonZeroUsize,
 }
 impl ServiceLimits {
+    /// The most tokens one prefill step may schedule.
+    pub const fn prefill_tokens(&self) -> usize {
+        self.prefill.tokens()
+    }
+
     /// The most rows one launch selects a token for, and the most requests
     /// one drafter launch drafts for: the decode allowance. A decode round
     /// never exceeds it; the owner admits no prefill round beyond it.
@@ -29,7 +34,7 @@ impl ServiceLimits {
     /// The step token allowances the load's launch bounds follow from.
     pub fn steps(&self) -> magnitude_executor::StepAllowances {
         magnitude_executor::StepAllowances {
-            prefill_tokens: self.prefill_tokens,
+            prefill_tokens: self.prefill.tokens(),
             decode_tokens: self.decode_tokens,
         }
     }
@@ -39,13 +44,6 @@ impl ServiceLimits {
         self.steps().launch_rows()
     }
 
-    /// These limits with prefill steps of at most `rows`, the launch rows a
-    /// domain was planned for: what its scheduler and readiness serve when
-    /// the load stepped launch rows down (`ExecutorDomain::execution_launch_rows`).
-    pub fn capped_to_launch_rows(&self, rows: usize) -> Self {
-        Self { prefill_tokens: self.prefill_tokens.min(rows), ..self.clone() }
-    }
-
     /// The decode time owed each unit of time prefill runs while decode
     /// waits: decode's share of the device over prefill's.
     pub fn decode_owed(&self) -> f64 {
@@ -53,7 +51,7 @@ impl ServiceLimits {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.prefill_tokens == 0
+        if self.prefill.tokens() == 0
             || self.decode_tokens == 0
             || self.decode_tokens > 256
             || !self.decode_share.is_finite()

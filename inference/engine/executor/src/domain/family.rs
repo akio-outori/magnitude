@@ -183,6 +183,12 @@ pub trait ElasticBank {
     /// The physical tier/residency regime epoch (`experts::horizon::Times::regime_epoch`):
     /// learned prices keyed to an older regime are inapplicable by construction.
     fn regime_epoch(&self) -> u64;
+    /// Structural service-path regime epoch (advances only on discontinuous
+    /// `ResidencyState` or partial <-> whole transitions, never on smooth
+    /// partial-residency slot growth/shrink).
+    fn structural_regime_epoch(&self) -> u64 {
+        0
+    }
 
     /// The bank's streamed layers, each priced by its `lines`, which its
     /// decode is priced on.
@@ -520,6 +526,13 @@ pub trait ProgramFamily: 'static {
         Ok(0)
     }
 
+    /// Unallocated runtime-scratch reserve kept committed inside the target's
+    /// `CommittedKind::Arena` claim after load (non-zero for `BlockAttnRes`
+    /// lazy prefill/decode workspace slots).
+    fn target_runtime_scratch_bytes(&self) -> Result<u64, String> {
+        Ok(0)
+    }
+
     fn optional_constant_bytes(&self) -> Result<u64, &'static str> {
         Ok(0)
     }
@@ -544,10 +557,11 @@ pub trait ProgramFamily: 'static {
         Ok(())
     }
 
-    /// Hold the floor's buffers alone again, a group's released: only
+    /// Detach a group's buffers and elastic prefill arena synchronously,
+    /// returning any retired backing to drop on the `Releases` worker: only
     /// between flights, as [`Self::hold_group`]. Allocates nothing.
-    fn release_group(&self, _quiet: super::Quiet) -> Result<(), String> {
-        Ok(())
+    fn release_group(&self, _quiet: super::Quiet) -> Result<Option<Box<dyn FnOnce() + Send>>, String> {
+        Ok(None)
     }
 
     /// The storage a head bound while a class of `places` places is held
@@ -599,6 +613,13 @@ pub trait ProgramFamily: 'static {
         spare: crate::TargetGraphOutputLease,
         pressure: &dyn Fn(&dyn ElasticBank) -> Option<RunningPressure>,
     ) -> Result<Chain<Self::TargetSubmission>, crate::programs::ChainRefusal>;
+    /// Whether `submission` paid one-time cold preparation (lazy bound-family
+    /// creation, Metal/Vulkan PSO compile, or waiting on a concurrent cold
+    /// build), disqualifying its wall-clock duration from launch-cost timing
+    /// while preserving `physical_duration` for TTFT.
+    fn target_cold_prep(&self, submission: &Self::TargetSubmission) -> bool {
+        submission.output().cold_prep()
+    }
     fn submit_head(
         &mut self,
         launch: ValidatedHeadLaunch,
@@ -896,6 +917,10 @@ impl ProgramFamily for NativeFamily {
         self.target.constant_bytes()
     }
 
+    fn target_runtime_scratch_bytes(&self) -> Result<u64, String> {
+        self.target.runtime_scratch_bytes()
+    }
+
     /// A group's graph buffers and, of a streamed load, its places' bank
     /// words (`ExpertBank::placed_demand`), each beside the floor's.
     fn group_demand(&self, places: usize) -> Result<crate::memory::ClaimDemand, String> {
@@ -909,8 +934,9 @@ impl ProgramFamily for NativeFamily {
             let grown = table.staging_bytes(places)?.saturating_sub(table.staging_bytes(1)?);
             bytes.checked_add(grown).ok_or_else(|| "a group's stagings overflow".to_owned())
         })?;
-        let device = self.target.group_bytes(places)?.checked_add(stagings).ok_or("a group's device bytes overflow")?;
-        bank.checked_plus(crate::memory::ClaimDemand { device, ..Default::default() })
+        let target = self.target.group_demand(places)?;
+        bank.checked_plus(target)
+            .and_then(|demand| demand.checked_plus(crate::memory::ClaimDemand { device: stagings, ..Default::default() }))
             .ok_or_else(|| "a group's demand overflows".to_owned())
     }
 
@@ -926,16 +952,24 @@ impl ProgramFamily for NativeFamily {
         let invariant = |detail: String| {
             crate::resources::AllocationError::Plan(crate::error::InvariantError { context: "a group's places", detail })
         };
-        let placed = match &self.resident.bank {
-            Some(bank) => Some((bank, bank.place(charges, places_of(places.get()).map_err(invariant)?)?)),
-            None => None,
+        let placed = if places.get() > 1 {
+            match &self.resident.bank {
+                Some(bank) => Some((bank, bank.place(charges, places_of(places.get()).map_err(invariant)?)?)),
+                None => None,
+            }
+        } else {
+            None
         };
         let tables = self.device_tables();
-        let staged = tables
-            .iter()
-            .map(|table| table.prepare_places(charges, places.get()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(crate::resources::AllocationError::Tensor)?;
+        let staged = if places.get() > 1 {
+            tables
+                .iter()
+                .map(|table| table.prepare_places(charges, places.get()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(crate::resources::AllocationError::Tensor)?
+        } else {
+            Vec::new()
+        };
         self.target.hold_group(charges, places)?;
         if let Some((bank, placed)) = placed {
             if let Err(detail) = bank.hold_places(placed) {
@@ -943,21 +977,36 @@ impl ProgramFamily for NativeFamily {
                 return Err(invariant(detail));
             }
         }
-        for (table, prepared) in tables.iter().zip(staged) {
-            table.install_places(prepared);
+        if places.get() > 1 {
+            for (table, prepared) in tables.iter().zip(staged) {
+                table.install_places(prepared);
+            }
         }
         Ok(())
     }
 
-    fn release_group(&self, _quiet: super::Quiet) -> Result<(), String> {
-        self.target.release_group();
+    fn release_group(&self, _quiet: super::Quiet) -> Result<Option<Box<dyn FnOnce() + Send>>, String> {
+        let target_retired = self.target.take_group();
+        let mut table_retired = Vec::new();
         for table in self.device_tables() {
-            table.release_places();
+            table_retired.extend(table.take_places());
         }
-        if let Some(bank) = &self.resident.bank {
-            bank.hold_places(crate::experts::Places::floor())?;
+        let bank_retired = if let Some(bank) = &self.resident.bank {
+            let prev = bank.take_places(crate::experts::Places::floor())?;
+            (!prev.is_empty()).then_some(prev)
+        } else {
+            None
+        };
+        if target_retired.is_none() && table_retired.is_empty() && bank_retired.is_none() {
+            return Ok(None);
         }
-        Ok(())
+        Ok(Some(Box::new(move || {
+            if let Some(release) = target_retired {
+                release();
+            }
+            drop(table_retired);
+            drop(bank_retired);
+        })))
     }
 
     fn optional_constant_bytes(&self) -> Result<u64, &'static str> {

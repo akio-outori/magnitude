@@ -7,7 +7,7 @@
 //! scalar-result slots come last. On Vulkan one argument block in device
 //! memory holds every buffer address, then the scalar-result address, then
 //! the words; the push constants are the block's address and the device's
-//! tables buffer's (`seismic_lang::source::VULKAN_TABLES_LAYOUT`).
+//! tables buffer's (`seismic_native_library::VULKAN_TABLES_LAYOUT`).
 
 use super::plan::ParameterAddress;
 use seismic_lang::checked::{
@@ -1007,7 +1007,14 @@ fn render_source_with(
     }
     prefix.push_str(asset.text);
     if let (Dialect::Cuda(_), Some(ordinal)) = (dialect, written) {
-        written_grid_loop(&mut prefix, schema, implementation, ordinal, buffer);
+        written_grid_loop(
+            &mut prefix,
+            schema,
+            implementation,
+            ordinal,
+            buffer,
+            asset.text.contains("WRITTEN_GRID_LAUNCH_BOUNDS"),
+        );
     }
     prefix
 }
@@ -1069,6 +1076,7 @@ fn written_grid_loop(
     implementation: &NativeImplementation,
     ordinal: usize,
     buffers: usize,
+    has_launch_bounds: bool,
 ) {
     let launch = &implementation.launches[ordinal];
     let grid = launch.grid.as_ref().expect("a written-grid launch");
@@ -1077,16 +1085,26 @@ fn written_grid_loop(
         .iter()
         .filter(|bound| **bound)
         .count();
-    let (header, instance) = match implementation.code_parameters(ordinal).is_empty() {
-        true => ("", ""),
-        false => ("template <auto... SEISMIC_CODE>\n", "<SEISMIC_CODE...>"),
+    let (header, instance, bounds_args) = match implementation.code_parameters(ordinal).is_empty() {
+        true => ("", "", ""),
+        false => ("template <auto... SEISMIC_CODE>\n", "<SEISMIC_CODE...>", "SEISMIC_CODE..."),
     };
     let arguments = (0..buffers)
         .map(|index| format!("seismic_buffer_{index}, "))
         .collect::<String>();
+    let signature = if has_launch_bounds {
+        format!(
+            "#ifdef WRITTEN_GRID_LAUNCH_BOUNDS\n{header}WRITTEN_GRID_LAUNCH_BOUNDS({bounds_args}) __global__ void {kernel}(SEISMIC_KERNEL_PARAMS) {{\n#else\n{header}__global__ void {kernel}(SEISMIC_KERNEL_PARAMS) {{\n#endif",
+            kernel = launch.kernel,
+        )
+    } else {
+        format!(
+            "{header}__global__ void {kernel}(SEISMIC_KERNEL_PARAMS) {{",
+            kernel = launch.kernel,
+        )
+    };
     out.push_str(&format!(
-        "\n#undef blockIdx\n#undef gridDim\n{header}__global__ void {kernel}(SEISMIC_KERNEL_PARAMS) {{\n    seismic_dependency_wait();\n    const int *grid = reinterpret_cast<const int *>(seismic_buffer_{argument});\n    const unsigned x = unsigned(grid[0]), y = unsigned(grid[1]), z = unsigned(grid[2]);\n    const unsigned long long blocks = (unsigned long long)x * y * z;\n    for (unsigned long long block = blockIdx.x; block < blocks; block += gridDim.x) {{\n        if (threadIdx.x + threadIdx.y + threadIdx.z == 0) {{\n            seismic_written_block.x = unsigned(block % x);\n            seismic_written_block.y = unsigned(block / x % y);\n            seismic_written_block.z = unsigned(block / x / y);\n            seismic_written_grid.x = x;\n            seismic_written_grid.y = y;\n            seismic_written_grid.z = z;\n        }}\n        __syncthreads();\n        {block}{instance}({arguments}seismic_words_value, seismic_scalar_results);\n        __syncthreads();\n    }}\n}}\n",
-        kernel = launch.kernel,
+        "\n#undef blockIdx\n#undef gridDim\n{signature}\n    seismic_dependency_wait();\n    const int *grid = reinterpret_cast<const int *>(seismic_buffer_{argument});\n    const unsigned x = unsigned(grid[0]), y = unsigned(grid[1]), z = unsigned(grid[2]);\n    const unsigned long long blocks = (unsigned long long)x * y * z;\n    for (unsigned long long block = blockIdx.x; block < blocks; block += gridDim.x) {{\n        if (threadIdx.x + threadIdx.y + threadIdx.z == 0) {{\n            seismic_written_block.x = unsigned(block % x);\n            seismic_written_block.y = unsigned(block / x % y);\n            seismic_written_block.z = unsigned(block / x / y);\n            seismic_written_grid.x = x;\n            seismic_written_grid.y = y;\n            seismic_written_grid.z = z;\n        }}\n        __syncthreads();\n        {block}{instance}({arguments}seismic_words_value, seismic_scalar_results);\n        __syncthreads();\n    }}\n}}\n",
         block = registry::written_grid_block(&launch.kernel),
     ));
 }
@@ -1516,10 +1534,9 @@ fn render_representation(
         native_macro(info.decoded.name())
     ));
     // The operand recipe of products over the representation, as
-    // `operands(W)` gives it to declarations.
-    if info.operands == registry::OperandRecipe::Nvfp4Rows {
-        out.push_str(&format!("#define {prefix}_OPERANDS_NVFP4 1\n"));
-    }
+    // `operands(W)` gives it to declarations (0 = rounded, 1 = NVFP4 amax/6,
+    // 2 = NVFP4 four-over-six MAE, 3 = MXFP8).
+    out.push_str(&format!("#define {prefix}_OPERAND_RECIPE {}\n", info.operands.code()));
     match &info.kind {
         registry::RepresentationKind::Dense(dtype) => {
             out.push_str(&format!("#define {prefix}_KIND_DENSE 1\n"));
@@ -1546,6 +1563,9 @@ fn render_representation(
                     registry::MMA_STEP,
                     registry::MMA_STEP_SLOTS,
                 ));
+                if rows.fp4_mma {
+                    out.push_str(&format!("#define {prefix}_MMA_FP4 1\n"));
+                }
                 use registry::PackedRowLayout as Rows;
                 for (name, rule) in [
                     ("MMA_FRAGMENT_ROW", Rows::MMA_FRAGMENT_ROW_RULE),
@@ -2900,6 +2920,7 @@ void probe() {
                 subgroup_uniform_control_flow: true,
                 maximal_reconvergence: true,
                 merge_maximal_reconvergence_returns: false,
+                inline_calls: false,
             };
             let module = seismic_vulkan::formation::compile(&source, "probe", environment)
                 .unwrap_or_else(|error| panic!("{representation}: {error:?}"));
@@ -2955,6 +2976,7 @@ void probe() {{
                 subgroup_uniform_control_flow: true,
                 maximal_reconvergence: true,
                 merge_maximal_reconvergence_returns: false,
+                inline_calls: false,
             };
             seismic_vulkan::formation::compile(&source, "probe", environment).unwrap_or_else(
                 |error| {

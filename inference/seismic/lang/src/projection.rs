@@ -564,6 +564,11 @@ fn expand_native(
     native.projected_rows = (!taking.routed).then_some(taking.rows);
     native.projected_segments = taking.segmented.then(|| taking.served.clone());
     native.projected_ordered = if taking.segmented && segment_ordered.iter().any(|&b| b) { segment_ordered } else { Vec::new() };
+    for weight in &weights {
+        if !weight.planes && !native.projected_weights.contains(&weight.element.name) {
+            native.projected_weights.push(weight.element.name.clone());
+        }
+    }
     let routed = taking.routed.then(|| Routed {
         choices: match per_row {
             Some(per_row) => per_row.choices.clone(),
@@ -1322,7 +1327,7 @@ fn emitted_buffers(
             buffer.emission = Some(emit.result);
             buffer.operand = match buffer.operand {
                 None => None,
-                Some(ScratchOperandDecl::Declared { rows, when: None, formed: None, nvfp4: None })
+                Some(ScratchOperandDecl::Declared { rows, when: None, formed: None, recipe: None })
                     if !forms[usize::from(rows)] =>
                 {
                     forms[usize::from(rows)] = true;
@@ -1489,8 +1494,8 @@ fn form_operands(
     // for a parameter's, a producer's form stands for it: where the buffer's
     // `when` holds (absent: always), of the parameter's own rows (no `at`),
     // and under a norm that is bound (its extent past 0). The launch writes a
-    // form where its `formed` holds (absent: always), the rows as NVFP4
-    // operands where `nvfp4` holds (absent: never). An `emitted` operand's
+    // form where its `formed` holds (absent: always), the rows under `recipe`
+    // (absent: 0, rounded). An `emitted` operand's
     // buffers are the entry's launch's to write (`projection::emit`), and an
     // entry function's never pair. An entry that names none takes the Q8
     // blocks alone, which its own launches form.
@@ -1550,8 +1555,9 @@ fn form_operands(
     // The parameters the kept buffers' operand clauses read, whatever the
     // entry makes of the buffers (`fix_unread`).
     let mut clause_reads = BTreeSet::new();
+    let recipe_zero = |span: Span| Expr { kind: ExprKind::Int(0), span };
     for (mut buffer, owner) in scratch {
-        let Some(ScratchOperandDecl::Declared { rows, when, formed: writes, nvfp4 }) = buffer.operand.take() else {
+        let Some(ScratchOperandDecl::Declared { rows, when, formed: writes, recipe }) = buffer.operand.take() else {
             kept.push(buffer);
             continue;
         };
@@ -1559,15 +1565,15 @@ fn form_operands(
             // The formed rows are the formation's alone.
             continue;
         }
-        for clause in [&when, &writes, &nvfp4].into_iter().flatten() {
+        for clause in [&when, &writes, &recipe].into_iter().flatten() {
             names(clause, &mut clause_reads);
         }
         if project.operands.is_empty() {
             kept.push(buffer);
             continue;
         }
-        if !rows && nvfp4.is_some() {
-            return Err(error(buffer.span, "Q8 blocks take no NVFP4 transform; an operand's rows do (`operand rows .. nvfp4 (..)`)"));
+        if !rows && recipe.is_some() {
+            return Err(error(buffer.span, "Q8 blocks take no operand recipe; an operand's rows do (`operand rows .. recipe (..)`)"));
         }
         let index = counts[usize::from(rows)];
         counts[usize::from(rows)] += 1;
@@ -1592,7 +1598,7 @@ fn form_operands(
                 rows,
                 norm: norm.clone(),
                 formed: writes,
-                nvfp4: nvfp4.unwrap_or_else(|| holds(false, buffer.span)),
+                recipe: recipe.unwrap_or_else(|| recipe_zero(buffer.span)),
             });
         }
         kept.push(buffer);
@@ -1941,7 +1947,7 @@ fn item_reads(projection: &ProjectionDecl) -> BTreeSet<String> {
         for buffer in buffers {
             // An operand buffer's clauses read parameters as its size does.
             let clauses = match &buffer.item.operand {
-                Some(ScratchOperandDecl::Declared { when, formed, nvfp4, .. }) => [when, formed, nvfp4],
+                Some(ScratchOperandDecl::Declared { when, formed, recipe, .. }) => [when, formed, recipe],
                 _ => [&None, &None, &None],
             };
             let exprs = std::iter::once(&buffer.item.bytes).chain(buffer.item.when.iter());
@@ -2146,8 +2152,8 @@ fn fix_unread(native: &mut NativeDecl, params: &BTreeSet<String>, dropped: &[Nat
     }
     for scratch in &native.scratch {
         let conditions = match &scratch.operand {
-            Some(ScratchOperandDecl::Formed { pairs, formed, nvfp4, .. }) => vec![pairs, formed, nvfp4],
-            Some(ScratchOperandDecl::Declared { when, formed, nvfp4, .. }) => [when, formed, nvfp4].into_iter().flatten().collect(),
+            Some(ScratchOperandDecl::Formed { pairs, formed, recipe, .. }) => vec![pairs, formed, recipe],
+            Some(ScratchOperandDecl::Declared { when, formed, recipe, .. }) => [when, formed, recipe].into_iter().flatten().collect(),
             Some(ScratchOperandDecl::Emitted { .. }) | None => Vec::new(),
         };
         for expr in std::iter::once(&scratch.bytes).chain(scratch.when.iter()).chain(conditions) {
@@ -2509,7 +2515,7 @@ impl Instance<'_> {
                     Some(weight) if weight.planes => {
                         return Err(error(
                             self.span(expr.span),
-                            "a plane set has no element: its `W` is read only by `form`, `operands`, `axis`, `row_bytes`, `dense_bytes` or `bound`",
+                            "a plane set has no element: its `W` is read only by `form`, `operands`, `axis`, `row_bytes`, `dense_bytes`, `dense_kind` or `bound`",
                         ));
                     }
                     Some(weight) => ExprKind::Name(Ident {
@@ -2543,7 +2549,7 @@ impl Instance<'_> {
                     "each" | "any" | "agree" | "sum" | "most" | "tiles" => return self.quantify(quantifier, args, weight, expr.span),
                     // A plane set takes no form a producer delivers, and has
                     // neither decode axes, packed rows nor dense storage.
-                    "form" | "operands" | "axis" | "row_bytes" | "dense_bytes"
+                    "form" | "operands" | "axis" | "row_bytes" | "dense_bytes" | "dense_kind"
                         if weight.is_some_and(|weight| weight.planes)
                             && args.first().is_some_and(|arg| matches!(&arg.value.kind, ExprKind::Name(name) if name.name == "W")) =>
                     {
@@ -2714,11 +2720,11 @@ impl Instance<'_> {
         };
         let operand = match &scratch.operand {
             None => None,
-            Some(ScratchOperandDecl::Declared { rows, when, formed, nvfp4 }) => Some(ScratchOperandDecl::Declared {
+            Some(ScratchOperandDecl::Declared { rows, when, formed, recipe }) => Some(ScratchOperandDecl::Declared {
                 rows: *rows,
                 when: self.optional(when, weight)?,
                 formed: self.optional(formed, weight)?,
-                nvfp4: self.optional(nvfp4, weight)?,
+                recipe: self.optional(recipe, weight)?,
             }),
             Some(_) => unreachable!("a projection's buffer is declared an operand, never expanded as one"),
         };
@@ -3544,10 +3550,10 @@ mod tests {
     const NORMED_ROWS: &str = "fn normed[M, K, N](x: &tensor[M, K] f32, norm: &tensor[K] f32, w: &tensor[N, K] RW, eps: f32) -> tensor[M, N] f32:\n    let mut result = tensor[M, N] f32\n    parallel for row in 0..M:\n        parallel for col in 0..N:\n            result[row, col] = x[row, 0] + f32(w[col, 0])\n    return result\n\n";
 
     /// The operator's consumer forms: the Q8 blocks, paired at one row, and
-    /// the formed rows, NVFP4 operands where every weight takes them.
+    /// the formed rows, under the weights' shared operand recipe.
     fn operand_buffers() -> String {
         format!(
-            "    scratch quantized bytes (M * ceil_div(K, Q8_VALUES) * Q8_BYTES) operand when (M == 1) formed (INT8 == 1) for rows\n    scratch rows bytes (M * K * 4) operand rows nvfp4 (each(W, operands(W) == 1)) for rows\n{OPERAND_EMITS}{OPERAND_FORM}"
+            "    scratch quantized bytes (M * ceil_div(K, Q8_VALUES) * Q8_BYTES) operand when (M == 1) formed (INT8 == 1) for rows\n    scratch rows bytes (M * K * 4) operand rows recipe (most(W, operands(W))) for rows\n{OPERAND_EMITS}{OPERAND_FORM}"
         )
     }
 
@@ -3625,7 +3631,7 @@ mod tests {
                 rows: false,
                 norm: None,
                 formed: equal(NativeNatExpr::Parameter("INT8".to_owned()), 1),
-                nvfp4: holds(false),
+                recipe: NativeNatExpr::Constant(0),
             })
         );
         assert_eq!(
@@ -3637,7 +3643,7 @@ mod tests {
                 rows: true,
                 norm: None,
                 formed: holds(true),
-                nvfp4: equal(NativeNatExpr::Element("RW".to_owned(), ElementQuery::Operands), 1),
+                recipe: NativeNatExpr::Element("RW".to_owned(), ElementQuery::Operands),
             })
         );
         assert_eq!(
@@ -3721,15 +3727,15 @@ mod tests {
         let formless = operand_buffers().replace(OPERAND_FORM, "\n");
         let error = operand_module_over(&formless, "    project quantized rows (RW) over (M, K) operand (x)\n").unwrap_err();
         assert!(error.contains("has no `form` launch"), "{error}");
-        // A clause is a native condition.
-        for (clause, message) in [("nvfp4 (RW)", "a native `nvfp4` condition"), ("formed (M + 1)", "a native `formed` condition")] {
-            let operator = operand_buffers().replace("nvfp4 (each(W, operands(W) == 1))", clause);
+        // A `formed` clause is a native condition and `recipe` is a native expression.
+        for (clause, message) in [("recipe (RW)", "references `RW`"), ("formed (M + 1)", "a native `formed` condition")] {
+            let operator = operand_buffers().replace("recipe (most(W, operands(W)))", clause);
             let error = operand_module_over(&operator, "    project quantized rows (RW) over (M, K) operand (x)\n").unwrap_err();
             assert!(error.contains(message), "{clause}: {error}");
         }
     }
 
-    /// The operator's own clauses: a Q8 form has no NVFP4 transform, and an
+    /// The operator's own clauses: a Q8 form has no operand recipe, and an
     /// emitted form is written as its consumer's forms say, so it states no
     /// condition.
     #[test]
@@ -3741,13 +3747,13 @@ mod tests {
         };
         let rows = "    scratch rows bytes (M * K * 4) operand rows for rows\n";
         refused(
-            &format!("    scratch quantized bytes (M * 4) operand nvfp4 (INT8 == 1) for rows\n{rows}{OPERAND_EMITS}{OPERAND_FORM}"),
-            "Q8 blocks take no NVFP4 transform",
+            &format!("    scratch quantized bytes (M * 4) operand recipe (INT8) for rows\n{rows}{OPERAND_EMITS}{OPERAND_FORM}"),
+            "Q8 blocks take no operand recipe",
         );
         let consumer = format!("    scratch quantized bytes (M * 4) operand formed (INT8 == 1) for rows\n{rows}");
         for emitted in [
             "    scratch quantized bytes (M * 4) operand formed (INT8 == 1) for emits\n    scratch rows bytes (M * K * 4) operand rows for emits\n",
-            "    scratch quantized bytes (M * 4) operand for emits\n    scratch rows bytes (M * K * 4) operand rows nvfp4 (INT8 == 1) for emits\n",
+            "    scratch quantized bytes (M * 4) operand for emits\n    scratch rows bytes (M * K * 4) operand rows recipe (INT8) for emits\n",
             "    scratch quantized bytes (M * 4) operand for emits\n    scratch rows bytes (M * K * 4) operand rows when (M == 1) for emits\n",
         ] {
             refused(&format!("{consumer}{emitted}{OPERAND_FORM}"), "with no condition");
@@ -3797,7 +3803,7 @@ mod tests {
                 rows: true,
                 norm,
                 formed: holds(true),
-                nvfp4: equal(NativeNatExpr::Element("RW".to_owned(), ElementQuery::Operands), 1),
+                recipe: NativeNatExpr::Element("RW".to_owned(), ElementQuery::Operands),
             })
         );
         assert!(matches!(
