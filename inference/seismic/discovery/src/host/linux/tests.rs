@@ -192,6 +192,14 @@ fn clean_cache_cold_and_swap_are_zero_where_meminfo_has_none() {
         130 * 1024,
         "only mapped regular-file pages (Mapped - Shmem = 40 kB) are excluded from clean cache"
     );
+    let with_gpu_pool = sample_of(&format!(
+        "{MEMINFO}Active(file): 100 kB\nInactive(file): 100 kB\nDirty: 20 kB\nWriteback: 10 kB\nGPUReclaim: 300 kB\n"
+    ));
+    assert_eq!(
+        with_gpu_pool.supply.clean_cache,
+        470 * 1024,
+        "GPU page pools' freed pages are clean supply, never others' memory"
+    );
 }
 
 /// With no PSI anywhere there is no pressure level; with the machine's

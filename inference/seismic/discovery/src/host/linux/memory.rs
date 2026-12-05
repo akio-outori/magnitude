@@ -30,7 +30,8 @@ fn total_of(sys: &impl Sys, meminfo: Option<&str>) -> Reported<u64> {
 /// Host RAM now, each figure from its sources in order:
 /// - `MemTotal`, `MemFree`: `/proc/meminfo`, else `sysinfo(2)`.
 /// - The floor the kernel keeps free: [`reclaim_floor`].
-/// - Clean cache (`Active(file) + Inactive(file) − Dirty − Writeback`), cold
+/// - Clean cache (`Active(file) + Inactive(file) − Dirty − Writeback`, plus
+///   GPU page pools' `GPUReclaim`), cold
 ///   anonymous pages (`Inactive(anon)`) and free swap (`SwapFree`):
 ///   `/proc/meminfo`, 0 where it has none.
 /// - Harm: `/proc/vmstat`'s refaults with this process's own cgroup's
@@ -55,12 +56,17 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     let cgroups = Cgroups::of_process(sys);
     let limits = limits::process_limits(sys, &cgroups);
     let cold_machine = resolve(&[((), &|| field("Inactive(anon):"))], (), || 0).0;
+    // GPU drivers' page pools (`GPUReclaim`, TTM's freed pages kept for
+    // reuse) are free pages the kernel's shrinker hands back without
+    // writing: clean supply as file cache is, never others' memory. A
+    // process that freed tens of GiB of GPU memory leaves them there.
     let clean_cache = clean_cache(
         ["Active(file):", "Inactive(file):", "Dirty:", "Writeback:"].map(field),
         field("Mapped:")
             .unwrap_or(0)
             .saturating_sub(field("Shmem:").unwrap_or(0)),
-    );
+    )
+    .saturating_add(field("GPUReclaim:").unwrap_or(0));
     let (zone_floor, host_reclaim_band, zone_cma_total, zone_cma_free) =
         reclaim_watermarks_and_cma(sys, total, page);
     // Linux includes `MIGRATE_CMA` pages (`CmaFree:` / `nr_free_cma`) in

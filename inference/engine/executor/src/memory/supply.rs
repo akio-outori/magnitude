@@ -186,7 +186,9 @@ pub(crate) fn cuda_primary_ctx_reserve(
     }
 }
 
-/// Elastic VRAM cache reserve for discrete Vulkan devices so background
+/// Elastic cache reserve for a Vulkan device's own memory (discrete VRAM or
+/// a unified device's carve-out, which fills to its last bytes as readily
+/// and fails command submission the same way) so background
 /// expert-bank growth leaves enough free VRAM for serving-time
 /// `Contract::Upload` argument chunks on ReBAR VRAM (`256 KiB` per chunk),
 /// driver pipeline/command-pool/scratch growth, and external graphics/compute
@@ -195,7 +197,7 @@ pub(crate) fn cuda_primary_ctx_reserve(
 ///
 /// Applied strictly to elastic bank cache sizing (`import_room`, `hold_room`,
 /// `target`), never to `budget()` / `room()` / resident model admission.
-pub(crate) fn discrete_device_cache_reserve(capacity: u64) -> u64 {
+pub(crate) fn device_cache_reserve(capacity: u64) -> u64 {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
     if capacity < 4 * GIB {
@@ -941,10 +943,12 @@ impl Boundary {
                 }
             }
         }
-        // Others' pages leaving RAM: yield what they lost, whatever free and
-        // clean cache read. A host that swaps before it drops clean cache
-        // never brings them down to the scarcity threshold first.
-        let displaced = self.displaced(paging.swapped_out, at);
+        // Others' pages leaving RAM while free memory is scarce: yield what
+        // they lost. Above the scarcity threshold the OS swaps idle pages out
+        // whatever we hold (a high `vm.swappiness` prefers it to dropping
+        // clean cache), so their swap-out there is not ours to answer, as OS
+        // pressure there is not either.
+        let displaced = self.displaced(paging.swapped_out, at).filter(|_| scarce_free);
         if displaced.is_some() {
             self.regrowth.displaced(at, lag);
         }
@@ -1439,21 +1443,35 @@ mod tests {
     ///   (macOS/Linux) where standing `Warn` is normal desktop compressor state;
     /// - `Critical` past 250 ms on every OS while `free <= scarcity_threshold`;
     /// - neither fires when immediate `free` exceeds `scarcity_threshold`.
-    /// Reproduces a 64 GiB Linux host at `vm.swappiness = 150` with zram,
-    /// unjudged (the engine shares its cgroup): another program takes memory,
-    /// the kernel swaps others' pages out while free + clean cache still reads
-    /// 2-4 GiB, far above the scarcity threshold, and PSI reads Normal. The
-    /// boundary yields twice what others lost to swap at the reading that
-    /// shows it, in whole blocks, never below committed; the process's own swap-out and
-    /// the OS's slow aging of idle pages to swap never move it; and B lifts
-    /// once the other program frees its memory.
+    /// A 64 GiB Linux host at `vm.swappiness = 150` with zram, unjudged (the
+    /// engine shares its cgroup): another program takes memory and the kernel
+    /// swaps others' pages out while PSI reads Normal. Where free memory is
+    /// plentiful the OS swaps idle pages whatever the process holds, and
+    /// that swap-out never moves B. Where free memory is scarce (a reclaim
+    /// band of 4 GiB here, free of 2-3 GiB), the boundary yields twice what
+    /// others lost to swap at the reading that shows it, in whole blocks,
+    /// never below committed; the process's own swap-out and the OS's slow
+    /// aging of idle pages to swap never move it; and B lifts once the other
+    /// program frees its memory.
     #[test]
-    fn others_swap_out_yields_their_bytes_whatever_free_reads() {
+    fn others_swap_out_yields_their_bytes_only_where_free_is_scarce() {
         let start = Instant::now();
         let unit = 384 * MB;
         let held = 50 * GB;
+        let plentiful = |at: Duration, machine: u64| {
+            let mut o = obs(start + at, 64 * MB, 0, held, 20 * GB, unit, 0, seismic::PressureLevel::Normal);
+            o.paging.harm = None;
+            o.paging.pressure = None;
+            o.paging.swapped_out = Some(SwappedOut { machine, own: 0 });
+            o
+        };
+        let mut calm = Boundary::default();
+        calm.observe(plentiful(Duration::ZERO, 10 * GB));
+        calm.observe(plentiful(Duration::from_millis(80), 14 * GB));
+        assert_eq!(calm.pressed(), None, "others' swap-out beside plentiful free memory is the OS's own policy");
+        assert_eq!(calm.cap(), None);
         let read = |at: Duration, held: u64, free: u64, machine: u64, own: u64| {
-            let mut o = obs(start + at, 64 * MB, 0, held, free, unit, 0, seismic::PressureLevel::Normal);
+            let mut o = obs(start + at, 4 * GB, 0, held, free, unit, 0, seismic::PressureLevel::Normal);
             o.paging.harm = None;
             o.paging.pressure = None;
             o.paging.swapped_out = Some(SwappedOut { machine, own });
@@ -1511,7 +1529,7 @@ mod tests {
         let mut boundary = Boundary::default();
         read(&mut boundary, s(0), 50 * GB, 3 * GB, 0);
         // The game takes 8 GiB: others lose 4 GiB to swap; B yields it.
-        read(&mut boundary, s(1), 50 * GB, 2 * GB, 4 * GB);
+        read(&mut boundary, s(1), 50 * GB, 256 * MB, 4 * GB);
         let capped = boundary.cap().expect("swap-out sets B");
         assert!(capped <= 46 * GB);
         // The game frees: B lifts at once (no strike yet).
@@ -1519,7 +1537,7 @@ mod tests {
         let lifted = boundary.cap().map_or(u64::MAX, |cap| cap);
         assert!(lifted > capped, "first release lifts B: {lifted} vs {capped}");
         // It takes the memory again within 30 s of the lift: a strike.
-        read(&mut boundary, s(20), 50 * GB, 2 * GB, 4 * GB);
+        read(&mut boundary, s(20), 50 * GB, 256 * MB, 4 * GB);
         let capped = boundary.cap().expect("swap-out sets B");
         // It frees again: held for the strike's dwell (30 s from the strike).
         read(&mut boundary, s(30), capped, 12 * GB, 0);
@@ -1529,7 +1547,7 @@ mod tests {
         read(&mut boundary, s(51), capped, 12 * GB + 2 * GB, 0);
         assert!(boundary.cap().is_none_or(|cap| cap > capped), "lift past the dwell: {:?}", boundary.cap());
         // Again within the (now doubled) dwell: a second strike, held 60 s.
-        read(&mut boundary, s(60), 50 * GB, 2 * GB, 4 * GB);
+        read(&mut boundary, s(60), 50 * GB, 256 * MB, 4 * GB);
         let capped = boundary.cap().expect("swap-out sets B");
         read(&mut boundary, s(115), capped, 14 * GB, 0);
         assert_eq!(boundary.cap(), Some(capped), "second strike holds 60 s");
@@ -1537,7 +1555,7 @@ mod tests {
         assert!(boundary.cap().is_none_or(|cap| cap > capped));
         // Eight quiet minutes forget the strikes: the next displacement after
         // a lift holds only the base dwell again.
-        read(&mut boundary, s(121 + 481), 50 * GB, 2 * GB, 4 * GB);
+        read(&mut boundary, s(121 + 481), 50 * GB, 256 * MB, 4 * GB);
         assert_eq!(boundary.regrowth.strikes, 0, "strikes forgotten after the longest dwell");
     }
 

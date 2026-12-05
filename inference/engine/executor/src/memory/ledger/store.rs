@@ -588,12 +588,16 @@ impl DeviceLedgers {
                     host: None,
                 }
             }
-            (false, DeviceGrant::CarveOut { capacity, free, host_capacity, host_left }) => {
+            (false, DeviceGrant::CarveOut { capacity, free, cache_reserve, host_capacity, host_left }) => {
                 // Host RAM pages and its pressure bounds it: the boundary
                 // runs on it alone. The carve-out is no host RAM: no paging
-                // reads it, so no boundary caps it.
+                // reads it, so no boundary caps it. It is the device's own
+                // memory, its driver's working room kept from the bank as on
+                // a discrete device.
                 let host = self.host.read_after(at, Reading::host_budget(sample.host(), host_capacity, host_left), after_idle);
-                let device = self.device.read_after(at, Reading::device(capacity, free, IN_STEP), after_idle);
+                let device = self
+                    .device
+                    .read_after(at, Reading::device(capacity, free, IN_STEP).with_cache_reserve(cache_reserve), after_idle);
                 DeviceReading { device, host: Some(host) }
             }
             (false, DeviceGrant::Own { capacity, free, cache_reserve }) => {
@@ -1048,7 +1052,7 @@ pub enum DeviceGrant {
     /// step with what the ledger counts, and no paging of its own; host
     /// RAM beside it, the rest of the device's placement, under a Vulkan
     /// heap budget leaving `host_left` of `host_capacity`.
-    CarveOut { capacity: u64, free: u64, host_capacity: u64, host_left: u64 },
+    CarveOut { capacity: u64, free: u64, cache_reserve: u64, host_capacity: u64, host_left: u64 },
 }
 
 /// Each store's estimate as one reading of a device's stores left it
@@ -1495,7 +1499,11 @@ pub(crate) fn device_grant(
             Some(Err(error)) => panic!("invariant violated: {} read no grant of host RAM beside its carve-out: {error}", executor.selector()),
             None => host_capacity,
         };
-        return DeviceGrant::CarveOut { capacity, free, host_capacity, host_left };
+        let cache_reserve = match executor.backend() {
+            seismic::BackendName::Vulkan => crate::memory::supply::device_cache_reserve(capacity),
+            _ => 0,
+        };
+        return DeviceGrant::CarveOut { capacity, free, cache_reserve, host_capacity, host_left };
     }
     match first.grant() {
         None => DeviceGrant::Host,
@@ -1532,7 +1540,7 @@ pub(crate) fn device_grant(
                 let cache_reserve = match executor.backend() {
                     seismic::BackendName::Cuda => record_cuda_unopened_free(store_id, free),
                     seismic::BackendName::Vulkan => {
-                        crate::memory::supply::discrete_device_cache_reserve(capacity)
+                        crate::memory::supply::device_cache_reserve(capacity)
                     }
                     _ => 0,
                 };
@@ -1549,7 +1557,7 @@ pub(crate) fn device_grant(
                 let cache_reserve = match executor.backend() {
                     seismic::BackendName::Cuda => measure_cuda_opened_reserve(store_id, free, capacity),
                     seismic::BackendName::Vulkan => {
-                        crate::memory::supply::discrete_device_cache_reserve(capacity)
+                        crate::memory::supply::device_cache_reserve(capacity)
                     }
                     _ => 0,
                 };
@@ -1817,8 +1825,8 @@ mod tests {
     /// Strix Halo on Linux with a 64 GiB carve-out amdgpu reports: its
     /// carve-out and host RAM are two stores, read apart. The carve-out
     /// reads as device memory, no paging of its own, so no boundary caps
-    /// it; host RAM reads with its paging, and others' swap-out sets its
-    /// boundary B alone. No carve-out is merged into host RAM's reading.
+    /// it; host RAM reads with its paging, and others' swap-out under
+    /// scarce free memory sets its boundary B alone. No carve-out is merged into host RAM's reading.
     #[test]
     fn a_carve_out_apu_reads_two_stores_and_host_pressure_caps_host_ram_alone() {
         use crate::memory::ledger::{CacheKind, PoolClass};
@@ -1830,18 +1838,19 @@ mod tests {
         let carve_out_identity = topology.store_identity(carve_out.id()).unwrap();
         let scope = Ledgers::new();
         let at = Instant::now();
-        let sample_at = |at: Instant, swapped: u64| {
-            let mut host = windows_host_sample(64 * GB, 6 * GB);
+        let sample_at = |at: Instant, swapped: u64, free: u64| {
+            let mut host = windows_host_sample(64 * GB, free);
             host.at = at;
             host.counted.at = at;
             host.swapped_out = Some(swapped);
             Sample::scripted(scope.changes(), host)
         };
-        let sample = sample_at(at, 0);
+        let sample = sample_at(at, 0, 6 * GB);
         let grant = device_grant(&topology, vulkan, &sample);
         let host_capacity = match grant {
-            DeviceGrant::CarveOut { capacity, free, host_capacity, host_left } => {
+            DeviceGrant::CarveOut { capacity, free, cache_reserve, host_capacity, host_left } => {
                 assert_eq!(capacity, seismic::fixtures::STRIX_HALO_CARVE_OUT);
+                assert_eq!(cache_reserve, crate::memory::supply::device_cache_reserve(capacity), "the carve-out keeps its driver's working room from the bank");
                 assert_eq!(free, capacity, "a scripted sample reads the carve-out whole");
                 assert_eq!(host_left, host_capacity);
                 host_capacity
@@ -1859,11 +1868,11 @@ mod tests {
         let _host_pool = ledgers.host().pool_block(PoolClass::Records, block);
         let _device_cache = ledgers.device().cached(CacheKind::Bank, 20 * GB).expect("the carve-out holds it");
         let _host_cache = ledgers.host().cached(CacheKind::Bank, 4 * GB).expect("host RAM holds it");
-        // Others lose 1 GiB to swap within one step: host RAM's boundary
-        // yields; the carve-out's has none.
+        // Others lose 1 GiB to swap within one step while free memory is
+        // scarce: host RAM's boundary yields; the carve-out's has none.
         let pages = GB / 4_096;
         for (step, swapped) in [(1, 0), (2, pages)] {
-            let sample = sample_at(at + Duration::from_millis(100 * step), swapped);
+            let sample = sample_at(at + Duration::from_millis(100 * step), swapped, GB / 8);
             let grant = device_grant(&topology, vulkan, &sample);
             ledgers.read_granted(&sample, grant);
         }
@@ -1898,7 +1907,8 @@ mod tests {
         assert!(budget.host.is_none(), "host RAM is device storage's, no staging store apart");
     }
 
-    /// A carve-out APU's ledgers after others lost 1 GiB to swap, its bank
+    /// A carve-out APU's ledgers after others lost 1 GiB to swap with free
+    /// memory scarce, its bank
     /// holding `in_carve_out` bytes in the carve-out and `in_host` in host
     /// RAM beside 4 GiB of host RAM's other cache, and the derived target
     /// of a bank of 1 GiB slots holding both, over host RAM's boundary.
@@ -1918,14 +1928,14 @@ mod tests {
         let carve_out = topology.store_identity(topology.access_path(vulkan.paths(Contract::DeviceOnly)[0]).unwrap().store()).unwrap();
         let scope = Ledgers::new();
         let at = Instant::now();
-        let sample_at = |at: Instant, swapped: u64| {
-            let mut host = windows_host_sample(64 * GB, 30 * GB);
+        let sample_at = |at: Instant, swapped: u64, free: u64| {
+            let mut host = windows_host_sample(64 * GB, free);
             host.at = at;
             host.counted.at = at;
             host.swapped_out = Some(swapped);
             Sample::scripted(scope.changes(), host)
         };
-        let sample = sample_at(at, 0);
+        let sample = sample_at(at, 0, 30 * GB);
         let (ledgers, _) = DeviceLedgers::apart_in(&scope, carve_out, Arc::new(LoadShape { stores: Vec::new() }))
             .read_granted(&sample, device_grant(&topology, vulkan, &sample));
         let block = std::num::NonZeroU64::new(GB).unwrap();
@@ -1934,7 +1944,7 @@ mod tests {
         let _host = (in_host > 0).then(|| ledgers.host().cached(CacheKind::Bank, in_host).expect("host RAM holds it"));
         let _other = ledgers.host().cached(CacheKind::Vision, 4 * GB).expect("host RAM holds it");
         for (step, swapped) in [(1, 0), (2, GB / 4_096)] {
-            let sample = sample_at(at + Duration::from_millis(100 * step), swapped);
+            let sample = sample_at(at + Duration::from_millis(100 * step), swapped, GB / 8);
             ledgers.read_granted(&sample, device_grant(&topology, vulkan, &sample));
         }
         assert!(ledgers.host().estimate().cap().is_some(), "host RAM is under its boundary");
@@ -1974,14 +1984,14 @@ mod tests {
         let carve_out = topology.store_identity(topology.access_path(vulkan.paths(Contract::DeviceOnly)[0]).unwrap().store()).unwrap();
         let scope = Ledgers::new();
         let at = Instant::now();
-        let sample_at = |at: Instant, swapped: u64| {
-            let mut host = windows_host_sample(64 * GB, 30 * GB);
+        let sample_at = |at: Instant, swapped: u64, free: u64| {
+            let mut host = windows_host_sample(64 * GB, free);
             host.at = at;
             host.counted.at = at;
             host.swapped_out = Some(swapped);
             Sample::scripted(scope.changes(), host)
         };
-        let sample = sample_at(at, 0);
+        let sample = sample_at(at, 0, 30 * GB);
         let (ledgers, _) = DeviceLedgers::apart_in(&scope, carve_out.clone(), Arc::new(LoadShape { stores: Vec::new() }))
             .read_granted(&sample, device_grant(&topology, vulkan, &sample));
         let block = std::num::NonZeroU64::new(GB).unwrap();
@@ -1991,10 +2001,10 @@ mod tests {
         let pressed = || super::pressed([ledgers.device(), ledgers.host()]);
         assert_eq!(pressed(), None, "neither store is over its limit");
         for (step, swapped) in [(1, 0), (2, 2 * GB / 4_096)] {
-            let sample = sample_at(at + Duration::from_millis(100 * step), swapped);
+            let sample = sample_at(at + Duration::from_millis(100 * step), swapped, GB / 8);
             ledgers.read_granted(&sample, device_grant(&topology, vulkan, &sample));
         }
-        assert!(ledgers.host().estimate().excess(false) > 0, "others' swap-out puts host RAM over its boundary");
+        assert!(ledgers.host().estimate().excess(false) > 0, "others' swap-out under scarce free memory puts host RAM over its boundary");
         assert_eq!(ledgers.device().estimate().excess(false), 0, "the carve-out has no boundary");
         assert_eq!(pressed(), Some(seismic::StoreIdentity::HostRam), "a shrink returns host RAM, never the carve-out");
     }

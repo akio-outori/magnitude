@@ -3543,15 +3543,15 @@ fn metal_transient_async_drop_lag_does_not_permanently_pin_wired_grant() {
 
 /// Reproduces F-050 on discrete CUDA/Vulkan GPUs (A10G 23 GiB / RTX 4090 /
 /// RTX A4000 16 GiB): `Reading::with_cache_reserve` reserves
-/// `discrete_device_cache_reserve(capacity)` strictly from elastic bank cache
+/// `device_cache_reserve(capacity)` strictly from elastic bank cache
 /// sizing (`import_room`, `hold_room`, `target`) so background VRAM bank growth
 /// leaves enough free VRAM for external CUDA primary contexts and Vulkan
 /// serving-time ReBAR `argument_chunk` / driver allocations, while leaving
 /// `budget`, `room`, `free`, and `allocatable` untouched for resident model
 /// admission.
 #[test]
-fn discrete_device_cache_reserve_bounds_elastic_bank_without_reducing_resident_admission() {
-    use crate::memory::supply::{cuda_primary_ctx_reserve, discrete_device_cache_reserve};
+fn device_cache_reserve_bounds_elastic_bank_without_reducing_resident_admission() {
+    use crate::memory::supply::{cuda_primary_ctx_reserve, device_cache_reserve};
 
     const MIB: u64 = 1 << 20;
     const VRAM: u64 = 23 * GB; // A10G 23 GiB
@@ -3562,10 +3562,10 @@ fn discrete_device_cache_reserve_bounds_elastic_bank_without_reducing_resident_a
     assert_eq!(cuda_primary_ctx_reserve(Some(VRAM), VRAM - RESERVE, VRAM), RESERVE);
     assert_eq!(cuda_primary_ctx_reserve(Some(12 * GB), 12 * GB - 280 * MIB, 12 * GB), 280 * MIB);
     assert_eq!(cuda_primary_ctx_reserve(None, 32 * GB - 410 * MIB, 32 * GB), 410 * MIB);
-    assert_eq!(discrete_device_cache_reserve(VRAM), 512 * MIB);
-    assert_eq!(discrete_device_cache_reserve(16 * GB), 512 * MIB);
-    assert_eq!(discrete_device_cache_reserve(12 * GB), 384 * MIB);
-    assert_eq!(discrete_device_cache_reserve(8 * GB), 384 * MIB);
+    assert_eq!(device_cache_reserve(VRAM), 512 * MIB);
+    assert_eq!(device_cache_reserve(16 * GB), 512 * MIB);
+    assert_eq!(device_cache_reserve(12 * GB), 384 * MIB);
+    assert_eq!(device_cache_reserve(8 * GB), 384 * MIB);
 
     let (_scope, ledger, _pool) = host();
     let mut clock = Clock::new();
@@ -3668,7 +3668,15 @@ fn host_bank_takes_its_share_of_what_other_applications_leave() {
     ledger.read(ledger.sampled(clock.next()), at(48 * GB, 100));
     let whole = ledger.estimate();
     let spare = whole.budget() - COMMITTED;
-    assert_eq!(whole.hold_room(), spare - whole.cache_reserve(), "a whole share takes every byte beside the compaction floor");
+    // The pool's 1 GiB block: the cushion an unwired unified store keeps
+    // below its immediate supply so a slot's claim never straddles the
+    // compaction watermark.
+    let unit = GB;
+    assert_eq!(
+        whole.hold_room(),
+        spare - whole.cache_reserve() - unit,
+        "a whole share takes every byte beside the compaction floor and one block's cushion"
+    );
 
     ledger.read(ledger.sampled(clock.next()), at(48 * GB, 75));
     let shared = ledger.estimate();
