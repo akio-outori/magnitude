@@ -1124,19 +1124,16 @@ impl StructuralCharge {
         .map(|(structure, ())| structure)
     }
 
-    /// The device's one workspace arena this structure binds: the largest
-    /// workspace of the families that hold activations from startup, as
-    /// `ResourcePlan::arena_bytes` lays it out. One allocation, so a load
-    /// plans only launch rows whose arena is within the device's largest
-    /// (`magnitude_engine`'s `plan_load`).
-    pub fn arena_bytes(&self) -> u64 {
-        let graph = &self.graph;
-        crate::planning::graph_arena_bytes(
-            &[Some(&graph.target.charge), Some(&graph.readout), graph.head.as_ref(), graph.vision.as_ref(), Some(&graph.state)]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>(),
-        )
+    /// The largest single allocation the workspace of this structure's
+    /// launches binds, at the pass its prompt groups hold: its startup arena
+    /// and its groups' prefill arena, both of which grow with the rows one
+    /// launch carries, beside the slots and constants its families hold. The
+    /// figure its charge holds to the device's largest single allocation
+    /// (`AssessmentMemoryCharge::largest_single_allocation_bytes`), so a plan
+    /// steps its launch rows down until it fits (`magnitude_engine`'s
+    /// `plan_resident`).
+    pub fn launch_workspace_bytes(&self) -> u64 {
+        self.graph.largest_single_allocation(self.graph.target.group_demand.most())
     }
 
     /// The structure of `draft`'s charge, a draft that differs from this

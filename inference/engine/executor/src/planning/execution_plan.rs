@@ -3465,6 +3465,22 @@ impl ExecutionPlanDraft {
         Ok(forms)
     }
 
+    /// The largest single allocation this plan's launches bind at its own
+    /// launch rows (`StructuralCharge::launch_workspace_bytes`), as its
+    /// assessment charges it: of its bank's floor form where its experts
+    /// stream ([`Self::floor_forms_with_primary`]'s primary), of itself where
+    /// they are held whole.
+    pub fn launch_workspace_bytes(&self, definition: &ModelDefinition, limit: Option<WeightBound>) -> Result<u64, PlanError> {
+        let bound = HeldBound::of(limit, super::MemoryBudget::of_stable(&self.device)?.capacity());
+        let floor = match self.bank_ceiling(definition, bound, None)? {
+            Ok(BankCeiling { whole, ceiling, .. }) => whole.into_resized(ceiling, ceiling, PassLaunches::FLOOR)?,
+            Err(_) => self.clone(),
+        };
+        crate::assessment::StructuralCharge::of(definition, &floor)
+            .map(|structure| structure.launch_workspace_bytes())
+            .map_err(|error| PlanError::ResourcePlanning(error.to_string()))
+    }
+
     /// [`Self::floor_forms`], also running `after_primary` against the primary
     /// form as soon as it is ready: for a banked model with a secondary
     /// resident form, `after_primary` overlaps with certifying that resident

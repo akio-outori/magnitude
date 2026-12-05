@@ -75,7 +75,58 @@ pub fn plan_execution<C: HeldCharge>(
 }
 
 /// [`plan_execution`]'s plan before its expert bank: every expert resident.
+///
+/// The workspace its launches bind is held in single allocations that grow
+/// with the rows one launch carries (`ExecutionPlanDraft::launch_workspace_bytes`).
+/// A plan whose workspace exceeds the device's largest single allocation is
+/// planned again with fewer launch rows ([`launch_rows_within`]), so the
+/// assessment and the load that both plan through here hold the same plan:
+/// the load's domain then reports the limits it was planned for
+/// (`ExecutorDomain::execution_limits`), which its scheduler and readiness
+/// serve.
 pub fn plan_resident(
+    manifest: &ExecutionManifest,
+    selected: &SelectedDevice,
+) -> Result<ExecutionPlanDraft, ExecutionPlanningError> {
+    let largest = selected.info.limits().max_allocation.bytes();
+    let mut stepped: Option<ExecutionManifest> = None;
+    loop {
+        let planning = stepped.as_ref().unwrap_or(manifest);
+        let resident = plan_resident_at(planning, selected)?;
+        let arena = resident
+            .launch_workspace_bytes(&planning.definition, planning.model.weight_bound)
+            .map_err(ExecutionPlanningError::Plan)?;
+        let rows = planning.service.launch_rows();
+        let Some(fewer) = launch_rows_within(rows, planning.service.decode_tokens, arena, largest) else {
+            return Ok(resident);
+        };
+        tracing::info!(
+            "launch workspace {arena} bytes at {rows} launch rows exceeds the device's largest \
+             allocation of {largest} bytes; planning again at {fewer} launch rows"
+        );
+        let mut next = planning.clone();
+        next.service.prefill = PrefillAllowance::Explicit(fewer);
+        stepped = Some(next);
+    }
+}
+
+/// The launch rows a plan whose workspace arena is `arena` bytes at `rows`
+/// launch rows steps down to, so the arena fits one allocation of `largest`
+/// bytes: the largest power of two its per-row workspace admits, at least
+/// `floor` (the decode allowance). `None` when the arena already fits, or no
+/// fewer rows remain to step down to.
+fn launch_rows_within(rows: usize, floor: usize, arena: u64, largest: u64) -> Option<usize> {
+    if arena <= largest || rows <= floor {
+        return None;
+    }
+    // The arena exceeds `largest`, so the admitted rows are fewer than `rows`.
+    let admitted = usize::try_from(u128::from(largest) * rows as u128 / u128::from(arena)).unwrap_or(0);
+    let fewer = admitted.checked_ilog2().map_or(1, |log| 1usize << log).max(floor);
+    (fewer < rows).then_some(fewer)
+}
+
+/// [`plan_resident`] at `manifest`'s own launch rows.
+fn plan_resident_at(
     manifest: &ExecutionManifest,
     selected: &SelectedDevice,
 ) -> Result<ExecutionPlanDraft, ExecutionPlanningError> {
@@ -688,3 +739,30 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod launch_rows_tests {
+    use super::launch_rows_within;
+
+    /// RADV's largest allocation (`maxMemoryAllocationSize`, 0xfffffffc) and
+    /// GLM-5.3 Flash IQ3's planned target workspace on a Radeon 8060S: 8,707,944,448
+    /// bytes at 512 launch rows, 2,172,924,416 at 128.
+    const RADV_LARGEST: u64 = 0xffff_fffc;
+
+    #[test]
+    fn an_arena_beyond_the_largest_allocation_steps_down_to_the_rows_it_fits() {
+        assert_eq!(launch_rows_within(512, 32, 8_707_944_448, RADV_LARGEST), Some(128));
+        // The measured arena at 128 rows fits: no further step.
+        assert_eq!(launch_rows_within(128, 32, 2_172_924_416, RADV_LARGEST), None);
+    }
+
+    #[test]
+    fn an_arena_within_the_largest_allocation_keeps_its_rows() {
+        assert_eq!(launch_rows_within(512, 32, RADV_LARGEST, RADV_LARGEST), None);
+    }
+
+    #[test]
+    fn the_step_down_never_goes_below_the_decode_allowance() {
+        assert_eq!(launch_rows_within(512, 32, u64::MAX, RADV_LARGEST), Some(32));
+        assert_eq!(launch_rows_within(32, 32, u64::MAX, RADV_LARGEST), None);
+    }
+}
