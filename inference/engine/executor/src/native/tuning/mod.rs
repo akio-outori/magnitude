@@ -2748,6 +2748,10 @@ impl TuningInputs<'_, '_> {
             return Err(format!("{slots} slots cannot share {rows} rows"));
         }
         let spans = histories.iter().map(Vec::len).max().unwrap_or(0);
+        let vocabulary = usize::try_from(self.definition.decoder.vocabulary)
+            .map_err(|_| "vocabulary exceeds usize")?;
+        // Tokens the model's vocabulary holds, however small it is.
+        let tokens = i32::try_from(vocabulary.min(1024)).map_err(|_| "tuning vocabulary exceeds i32")?.max(1);
         let mut row_index = 0i32;
         let packed = histories
             .iter()
@@ -2761,7 +2765,7 @@ impl TuningInputs<'_, '_> {
                             let destination = appends + row_index;
                             row_index += 1;
                             Row {
-                                token: (offset as i32 * 7919 + slot as i32) % 1024,
+                                token: (offset as i32 * 7919 + slot as i32) % tokens,
                                 coordinates: [position, position, position, 0],
                                 // One Token history domain.
                                 histories: vec![RowHistory {
@@ -2783,8 +2787,6 @@ impl TuningInputs<'_, '_> {
                 }
             })
             .collect::<Vec<_>>();
-        let vocabulary = usize::try_from(self.definition.decoder.vocabulary)
-            .map_err(|_| "vocabulary exceeds usize")?;
         // The span class a store seals for the most spans a row sees.
         let limits = ClassLimits {
             rows,

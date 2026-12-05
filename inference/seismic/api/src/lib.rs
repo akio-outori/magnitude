@@ -716,6 +716,18 @@ impl Device {
         Charges { inner: seismic_runtime::memory::Charges::in_store(&self.inner, contract, entry) }
     }
 
+    /// Charges of this device in the stores of `entries` alone, each to its
+    /// entry: what a granule pool whose contract places in several stores
+    /// (an APU's carve-out and host RAM) is made through, each block
+    /// charged in the store its kind lies in.
+    ///
+    /// # Panics
+    /// Where an entry is of a store the device does not reach, or two are
+    /// of one store.
+    pub fn charges_in_stores(&self, entries: Vec<Arc<dyn memory::Entry>>) -> Charges {
+        Charges { inner: seismic_runtime::memory::Charges::in_stores(&self.inner, entries) }
+    }
+
     pub fn same_device(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }

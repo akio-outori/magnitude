@@ -1416,13 +1416,14 @@ mod tests {
     use super::*;
     use seismic::{BackendName, Layout};
 
-    /// A down projection the Metal kernel's defaults cannot hold within its
-    /// register budget (`routed_down`'s `where` in `routed.seismic`: at K 2,
-    /// F 16,384, ROWS 2 LANES 16 hold 16 weight packets a lane, past 8) is
-    /// outside the kernel's domain, and graph construction names the call.
+    /// A summed down projection of more choices beside its shared expert
+    /// than a Metal threadgroup holds simdgroups (`routed_output`'s `where`
+    /// in `routed.seismic`: K + SHARED within 1,024 threads of 32, so 31
+    /// choices beside a shared expert; here 32) is outside the kernel's
+    /// domain, and graph construction names the call.
     #[test]
     fn a_call_outside_its_kernel_domain_fails_graph_construction() {
-        let (m, h, e, k, f, s) = (1, 256, 8, 2, 16_384, 256);
+        let (m, h, e, k, f, s) = (1, 256, 64, 32, 512, 256);
         let weight = Element::stored("q4k", Layout::Rows16).unwrap();
         let activation = Element::bf16();
         let elements = [("EDW", weight), ("SDW", weight), ("A", activation), ("NW", Element::f32())];

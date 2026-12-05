@@ -801,16 +801,52 @@ struct BankValueCache {
     saved: f64,
 }
 
-/// Snapshot of a store's ledger figures when a bank growth on that tier was
-/// refused by the allocator (`BankResized::GrowthRefused` or partial
-/// `BankResized::Grown { refused: Some(_), .. }`). Suppresses retrying growth
-/// on that tier until memory is actually released or `free`/`budget` genuinely
-/// increases by at least one block unit, or a shrink completes on that tier.
+/// Snapshot of the ledger figures of the stores a bank growth on a tier
+/// spans when the allocator refused it (`BankResized::GrowthRefused` or
+/// partial `BankResized::Grown { refused: Some(_), .. }`): its tier's store,
+/// and the store its records continue into (an APU's host RAM past its
+/// carve-out), whose boundary refuses what spills there. Suppresses retrying
+/// growth on that tier until memory is actually released or `free`/`budget`
+/// genuinely increases by at least one block unit in either, or a shrink
+/// completes on that tier.
 #[derive(Clone, Copy, Debug)]
 struct GrowthRefusal {
+    tier: StoreFigures,
+    beyond: Option<StoreFigures>,
+}
+
+/// One store's figures a [`GrowthRefusal`] compares later readings with.
+#[derive(Clone, Copy, Debug)]
+struct StoreFigures {
     allocated: u64,
+    /// Free room within the boundary B: what an allocation there may take
+    /// (`State::entry_take`), so others' jitter in a store B binds never
+    /// reads as room.
     free: u64,
-    budget: u64,
+    /// The budget, B where it binds.
+    limit: u64,
+}
+
+impl StoreFigures {
+    fn of(estimate: &crate::memory::ledger::Estimate) -> Self {
+        Self { allocated: estimate.allocated(), free: Self::free(estimate), limit: Self::limit(estimate) }
+    }
+
+    fn limit(estimate: &crate::memory::ledger::Estimate) -> u64 {
+        estimate.cap().map_or(estimate.budget(), |cap| cap.min(estimate.budget()))
+    }
+
+    fn free(estimate: &crate::memory::ledger::Estimate) -> u64 {
+        estimate.free().min(estimate.cap().map_or(u64::MAX, |cap| cap.saturating_sub(estimate.held_now())))
+    }
+
+    /// Whether `estimate` shows a block `unit` or more released, freed or
+    /// budgeted since: room a refused growth may find.
+    fn moved(&self, estimate: &crate::memory::ledger::Estimate, unit: u64) -> bool {
+        self.allocated.saturating_sub(estimate.allocated()) >= unit
+            || Self::free(estimate).saturating_sub(self.free) >= unit
+            || Self::limit(estimate).saturating_sub(self.limit) >= unit
+    }
 }
 /// Native executor with no erased stage or executor type parameters. The
 /// accepted map is vacant while that request's advance is in flight.

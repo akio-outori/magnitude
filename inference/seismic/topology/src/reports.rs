@@ -19,7 +19,7 @@ use crate::model::{
     Revision, StoreId, StoreKind, VolumeId,
 };
 use crate::placement::{is_window, place, Contract};
-use crate::processors::{HostNode, Processors};
+use crate::processors::{HostNode, PciLocation, Processors};
 use crate::selector::ExecutorSelector;
 use crate::system::SystemIdentity;
 use std::collections::HashMap;
@@ -176,6 +176,10 @@ pub struct VulkanMemory {
     /// `mem_info_vram_total` on Linux): on a device whose memory is the
     /// host's, its own memory where the OS reports no adapter for it.
     pub carve_out: Option<u64>,
+    /// The device's PCI location, where discovery reads it: where the
+    /// kernel driver's live count of its carve-out is read
+    /// ([`GrantSource::DriverCarveOut`]).
+    pub location: Option<PciLocation>,
 }
 
 #[derive(Debug)]
@@ -665,21 +669,32 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     Reported::new(raw_total, ReportedBy::VulkanHeaps)
                 };
                 let all = (0..heaps.heaps.len()).collect::<Vec<_>>();
-                Some(host_class_paths(
+                // A carve-out its kernel driver reports is memory apart from
+                // host RAM: its kinds lie there alone, host RAM's kinds in
+                // host RAM, each a store the ledger keeps apart. Its live
+                // grant is the driver's count where discovery read the
+                // device's location.
+                let carved = own.filter(|(_, capacity)| capacity.by == ReportedBy::DriverCarveOut);
+                let paths = host_class_paths(
                     &mut executor,
                     own,
                     host_ram,
                     total,
                     ReportedBy::VulkanHeapsBeyondDedicated,
                     GrantKind::HostBudget,
-                    |before| {
-                        Some(GrantSource::VulkanHeaps {
+                    |before| match (carved, before, vulkan.memory.location) {
+                        (Some(_), 0, Some(location)) => Some(GrantSource::DriverCarveOut { location }),
+                        _ => Some(GrantSource::VulkanHeaps {
                             uuid: vulkan.uuid,
                             heaps: all.clone(),
                             before,
-                        })
+                        }),
                     },
-                ))
+                );
+                Some(match (carved, paths.as_slice()) {
+                    (Some(_), &[carve_out, host]) => KindPaths::Own { device: carve_out, host },
+                    _ => KindPaths::Alike(paths),
+                })
             }
             Ok(Decided::Own) => None,
             Err(_) => continue,
@@ -691,7 +706,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             memory == DeviceMemory::Host,
             |executor, kind| {
                 let along = match (&alike, kind.memory) {
-                    (Some(paths), _) => paths.clone(),
+                    (Some(paths), _) => paths.along(kind),
                     (None, KindMemory::Heap { index, device_local: true, bytes })
                         if !is_window(kind) =>
                     {
@@ -791,8 +806,10 @@ fn reported_kind(kinds: &[KindReport], id: u32) -> &KindReport {
 }
 
 /// The paths a device's kinds are charged along: on a device whose memory
-/// is the host's, alike, along the host-class paths ([`host_class_paths`]);
-/// on one whose memory is its own, along the path of the memory a kind lies
+/// is the host's, alike, along the host-class paths ([`host_class_paths`]),
+/// but beside a carve-out its kernel driver reports, where each kind lies
+/// along its memory's path, the carve-out's or host RAM's, both granted; on
+/// one whose memory is its own, along the path of the memory a kind lies
 /// in, its own (granted) or host RAM (ungranted).
 enum KindPaths {
     Alike(Vec<OwnPath>),
@@ -805,9 +822,11 @@ impl KindPaths {
             (Self::Alike(paths), _) => paths.clone(),
             (Self::Own { device, .. }, KindMemory::DeviceMemory) => vec![*device],
             (Self::Own { host, .. }, KindMemory::HostRam) => vec![*host],
-            (Self::Own { .. }, memory) => panic!(
-                "invariant violated: a kind of a device whose memory is its own lies in that memory or host RAM, not {memory:?}"
-            ),
+            // A heap of a device whose memory is the host's beside a
+            // carve-out: where its storage attributes place it.
+            (Self::Own { device, host }, KindMemory::Heap { .. }) => {
+                vec![if crate::placement::lies_own(kind) { *device } else { *host }]
+            }
         }
     }
 }
@@ -942,6 +961,7 @@ mod tests {
             host_node: HostNode::Any,
             memory: VulkanMemory {
                 carve_out: None,
+                location: None,
                 luid: None,
                 heaps: vec![VulkanHeap {
                     bytes: WINDOW_BYTES,

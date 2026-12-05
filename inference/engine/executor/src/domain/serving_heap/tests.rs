@@ -264,6 +264,7 @@ fn bank_regrows_immediately_from_ledger_valuation_after_shrink() {
             reclaim_band: 0,
             counted: seismic::Counted { at, lag: Duration::ZERO },
             cold: seismic::ColdPages::default(),
+            swapped_out: None,
             own_reclaimed: Some(seismic::OwnReclaimed::NONE),
             wired: None,
             harm: Some(seismic::Harm { machine: 0, own: 0 }),
@@ -513,6 +514,7 @@ fn sub_noise_experts_grow_does_not_starve_host_grow() {
     let experts = HoldingTarget {
         holding: BankHolding::Experts,
         tier: BankTier::Bank,
+        continues: None,
         at: 100,
         owed: 0,
         shape: BankShape::new(block_bytes, 8, 512, 512),
@@ -521,6 +523,7 @@ fn sub_noise_experts_grow_does_not_starve_host_grow() {
     let host_target = HoldingTarget {
         holding: BankHolding::Host,
         tier: BankTier::Host,
+        continues: None,
         at: 146,
         owed: 0,
         shape: BankShape::new(block_bytes, 0, 512, 512),
@@ -534,15 +537,15 @@ fn sub_noise_experts_grow_does_not_starve_host_grow() {
     };
 
     // Sanity check: Experts alone is filtered out by min_partial.
-    assert_eq!(super::select_bank_move(&[(&experts, 101)], ledger_of, &[None; BankTier::COUNT]), None);
+    assert_eq!(super::select_bank_move(&[(&experts, 101)], ledger_of, |_| None, &[None; BankTier::COUNT]), None);
     // With Host eligible to grow, Host is selected instead of returning None.
     assert_eq!(
-        super::select_bank_move(&[(&experts, 101), (&host_target, 512)], ledger_of, &[None; BankTier::COUNT]),
+        super::select_bank_move(&[(&experts, 101), (&host_target, 512)], ledger_of, |_| None, &[None; BankTier::COUNT]),
         Some((BankHolding::Host, BankMove::Grow { to: 512 })),
     );
     // Shrink on a later holding still beats an eligible grow on an earlier holding.
     assert_eq!(
-        super::select_bank_move(&[(&experts, 512), (&host_target, 100)], ledger_of, &[None; BankTier::COUNT]),
+        super::select_bank_move(&[(&experts, 512), (&host_target, 100)], ledger_of, |_| None, &[None; BankTier::COUNT]),
         Some((BankHolding::Host, BankMove::Shrink { to: 100 })),
     );
 }
@@ -553,7 +556,7 @@ fn sub_noise_experts_grow_does_not_starve_host_grow() {
 /// `BankTier::Host` growth.
 #[test]
 fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_other_tier() {
-    use crate::domain::{BankHolding, GrowthRefusal};
+    use crate::domain::{BankHolding, GrowthRefusal, StoreFigures};
     use crate::experts::derived::{BankMove, BankShape, HoldingTarget};
     use crate::memory::ledger::CommittedKind;
     use crate::planning::BankTier;
@@ -574,11 +577,7 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
     device.read(device.sampled(t1), Reading::device(TOTAL, TOTAL - OTHERS - block_bytes, NO_LAG));
     let est = device.estimate();
     let mut refused = [None; BankTier::COUNT];
-    refused[BankTier::Bank.index()] = Some(GrowthRefusal {
-        allocated: est.allocated(),
-        free: est.free(),
-        budget: est.budget(),
-    });
+    refused[BankTier::Bank.index()] = Some(GrowthRefusal { tier: StoreFigures::of(&est), beyond: None });
 
     let ledger_of = |tier| match tier {
         BankTier::Bank => &device,
@@ -587,6 +586,7 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
     let experts = HoldingTarget {
         holding: BankHolding::Experts,
         tier: BankTier::Bank,
+        continues: None,
         at: 57,
         owed: 0,
         shape: BankShape::new(block_bytes, 8, 512, 512),
@@ -595,6 +595,7 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
     let host_target = HoldingTarget {
         holding: BankHolding::Host,
         tier: BankTier::Host,
+        continues: None,
         at: 98,
         owed: 0,
         shape: BankShape::new(block_bytes, 0, 512, 512),
@@ -602,14 +603,14 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
     };
 
     // Unchanged store: Experts growth is latched (no retry spam).
-    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused), None);
+    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, |_| None, &refused), None);
     // Sub-unit jitter (< block_bytes) still stays latched.
     let t2 = t1 + Duration::from_millis(50);
     device.read(device.sampled(t2), Reading::device(TOTAL, TOTAL - OTHERS - block_bytes + (block_bytes - 1), NO_LAG));
-    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused), None);
+    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, |_| None, &refused), None);
     // Host on BankTier::Host is NOT starved while BankTier::Bank is latched.
     assert_eq!(
-        super::select_bank_move(&[(&experts, 512), (&host_target, 512)], ledger_of, &refused),
+        super::select_bank_move(&[(&experts, 512), (&host_target, 512)], ledger_of, |_| None, &refused),
         Some((BankHolding::Host, BankMove::Grow { to: 512 })),
     );
 
@@ -617,20 +618,20 @@ fn growth_refusal_latches_store_until_release_or_room_grows_without_starving_oth
     let t3 = t2 + Duration::from_millis(50);
     device.read(device.sampled(t3), Reading::device(TOTAL, TOTAL - OTHERS, NO_LAG));
     assert_eq!(
-        super::select_bank_move(&[(&experts, 512)], ledger_of, &refused),
+        super::select_bank_move(&[(&experts, 512)], ledger_of, |_| None, &refused),
         Some((BankHolding::Experts, BankMove::Grow { to: 512 })),
     );
 
     // Reset reading back to refusal baseline, then release >= block_bytes of own allocation.
     let t4 = t3 + Duration::from_millis(50);
     device.read(device.sampled(t4), Reading::device(TOTAL, TOTAL - OTHERS - block_bytes, NO_LAG));
-    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, &refused), None);
+    assert_eq!(super::select_bank_move(&[(&experts, 512)], ledger_of, |_| None, &refused), None);
     device.change(|_| {
         held.entry().freed(&held.entry().change(), block_bytes, seismic::memory::Wiring::Pageable);
         drop(held);
     });
     assert_eq!(
-        super::select_bank_move(&[(&experts, 512)], ledger_of, &refused),
+        super::select_bank_move(&[(&experts, 512)], ledger_of, |_| None, &refused),
         Some((BankHolding::Experts, BankMove::Grow { to: 512 })),
     );
 }
@@ -663,6 +664,7 @@ fn post_warmup_settled_read_absorbs_load_overhead_without_poisoning_pinned_headr
         reclaim_band: RECLAIM_BAND,
         counted: seismic::Counted { at, lag: Duration::ZERO },
         cold: seismic::ColdPages::default(),
+        swapped_out: None,
         own_reclaimed: None,
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),

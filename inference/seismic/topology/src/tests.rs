@@ -243,24 +243,50 @@ fn strix_halo_on_linux_places_its_carve_out_first() {
     );
     let vulkan = executor(&topology, BackendName::Vulkan, &PhysicalIdentity::Uuid(gpu));
     let total: u64 = STRIX_HALO_CARVE_OUT_HEAPS.iter().sum();
-    for kind in Contract::ALL {
-        assert_eq!(
-            placement(&topology, vulkan, kind),
-            [
-                (
-                    radeon.clone(),
-                    grant(STRIX_HALO_CARVE_OUT, ReportedBy::DriverCarveOut, GrantKind::HostBudget)
-                ),
-                (
-                    StoreKind::HostRam,
-                    grant(
-                        total - STRIX_HALO_CARVE_OUT,
-                        ReportedBy::VulkanHeapsBeyondDedicated,
-                        GrantKind::HostBudget,
-                    )
-                ),
-            ]
-        );
+    let carve_out = (radeon.clone(), grant(STRIX_HALO_CARVE_OUT, ReportedBy::DriverCarveOut, GrantKind::HostBudget));
+    let host = (
+        StoreKind::HostRam,
+        grant(total - STRIX_HALO_CARVE_OUT, ReportedBy::VulkanHeapsBeyondDedicated, GrantKind::HostBudget),
+    );
+    // The carve-out is a store apart from host RAM: device storage and what
+    // the host writes in place lie in it first, then host RAM; what the
+    // host reads cached lies in host RAM, its GTT, alone.
+    for contract in [Contract::DeviceOnly, Contract::Upload] {
+        assert_eq!(placement(&topology, vulkan, contract), [carve_out.clone(), host.clone()], "{contract:?}");
+    }
+    for contract in [Contract::Shared, Contract::Words] {
+        assert_eq!(placement(&topology, vulkan, contract), [host.clone()], "{contract:?}");
+    }
+    // Each kind lies along its own memory's path alone: a device-local
+    // kind in the carve-out, every other in host RAM.
+    let report = &strix_halo_linux_carve_out().vulkan[0];
+    let carve_out_store = store_of(&topology, &radeon);
+    for kind in topology.kinds().iter().filter(|kind| kind.executor() == vulkan.id()) {
+        let stores = kind.paths().iter().map(|path| topology.access_path(*path).unwrap().store()).collect::<Vec<_>>();
+        let device_local = report.kinds.iter().any(|of| {
+            of.id == kind.native().id && matches!(of.memory, crate::kind::KindMemory::Heap { device_local: true, .. })
+        });
+        let expected = if device_local { carve_out_store } else { topology.host_ram().id() };
+        assert_eq!(stores, [expected], "kind {}", kind.native().id);
+    }
+    // Shared memory lies where device storage may: the device reads it in
+    // place, with no copy across a link.
+    assert!(topology.shared_ranges_lie_in_device_memory(vulkan));
+}
+
+/// Without a carve-out its driver reports, an APU's kinds are charged alike
+/// along its placement: one store, as on Windows, where DXGI's dedicated
+/// figure spans host RAM.
+#[test]
+fn an_apu_without_a_driver_carve_out_keeps_one_placement_for_every_kind() {
+    for reports in [strix_halo_linux(), strix_halo_windows()] {
+        let topology = topology(&reports);
+        let vulkan = topology.resolve(ExecutorSelector::Vulkan { uuid: reports.vulkan[0].uuid }).unwrap();
+        let along = vulkan.paths(Contract::DeviceOnly).to_vec();
+        for kind in topology.kinds().iter().filter(|kind| kind.executor() == vulkan.id()) {
+            assert_eq!(kind.paths(), along.as_slice());
+        }
+        assert!(topology.shared_ranges_lie_in_device_memory(vulkan));
     }
 }
 
@@ -1304,3 +1330,4 @@ fn vulkan_unified_grant_caps_at_heap_budget_total() {
         .sum();
     assert_eq!(granted_total, expected_total);
 }
+

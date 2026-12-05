@@ -192,8 +192,18 @@ impl State {
         }
         match entry.holding {
             _ if lacks == 0 => {}
-            Holding::Pool(_) => {
-                let free = self.free_for(at, entry.holding, lacks);
+            Holding::Pool(class) => {
+                // Records granules no claim holds are cache's (a bank's
+                // growth spilled past the store its claim was judged in):
+                // the boundary B bounds them as it bounds every cache, so
+                // a growth never takes the store past what its next
+                // reading would release at once.
+                let estimate = self.estimate_at(at);
+                let within = match class {
+                    PoolClass::Records => estimate.cap().map_or(u64::MAX, |cap| cap.saturating_sub(estimate.held_now())),
+                    PoolClass::State => u64::MAX,
+                };
+                let free = self.free_for(at, entry.holding, lacks).min(within);
                 if free < lacks {
                     return Err(seismic::memory::Refused {
                         required: bytes,
@@ -319,6 +329,19 @@ impl Ledger {
         let absent = state.insert(Holding::Committed(CommittedKind::Absent(class)), 0);
         drop(state);
         super::store::PoolEntries { blocks: Arc::new(Record::new(self.clone(), entry)), absent: Arc::new(Record::new(self.clone(), absent)) }
+    }
+
+    /// The blocks' entry of a pool of `class` whose absent granule another
+    /// store's ledger holds ([`Self::pool_block_with_absent`]): its blocks in
+    /// this store, of `block` bytes each, where its contract's placement
+    /// continues here (an APU's records, from the carve-out into host RAM).
+    pub(super) fn pool_block_beside(&self, class: PoolClass, block: NonZeroU64) -> Arc<dyn seismic::memory::Entry> {
+        let mut state = self.state();
+        assert!(state.pool(class).is_none(), "invariant violated: {:?} opens a second {class:?} pool", self.store.identity);
+        let entry = state.insert(Holding::Pool(class), 0);
+        state.pools[class.index()].pool = Some(Pool { entry, block, reclaimer: None });
+        drop(state);
+        Arc::new(Record::new(self.clone(), entry))
     }
 
     /// Like [`Self::pool_block`], but using an already-claimed `absent`

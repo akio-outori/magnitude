@@ -422,9 +422,12 @@ impl ExpertBank {
         if let Some(reactor) = &bank.decode_reactor {
             reactor.attach_bank(Arc::downgrade(&bank));
         }
-        bank.cache.set_reclaimer(BankTier::Bank, super::resize::BankReclaimer::new(&bank, BankTier::Bank));
-        if bank.host.is_some() {
-            bank.cache.set_reclaimer(BankTier::Host, super::resize::BankReclaimer::new(&bank, BankTier::Host));
+        // One reclaimer for each store a tier's records lie in: a store's
+        // demand returns its own blocks.
+        for tier in [BankTier::Bank, BankTier::Host] {
+            for store in bank.record_stores(tier) {
+                bank.cache.set_reclaimer(tier, store.clone(), super::resize::BankReclaimer::new(&bank, tier, store));
+            }
         }
         // Register the open host-tier backing claim now so `ServedBank::new`
         // finds it; actual background slot allocation (`ExpertBank::back_host_to`)

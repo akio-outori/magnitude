@@ -910,3 +910,22 @@ fn linux_cma_and_swapless_host_floor_prevent_pinned_oom() {
         "swap-backed Linux hosts keep the kernel zone low watermark"
     );
 }
+
+/// amdgpu's own memory left at a PCI location: `mem_info_vram_total` less
+/// `mem_info_vram_used`, the driver's count of every process's use; none
+/// where either figure is missing or the device has no such memory.
+#[test]
+fn own_memory_left_is_amdgpus_total_less_its_used() {
+    let location = seismic_topology::PciLocation { domain: 0, bus: 0xc2, device: 0 };
+    let device = "/sys/bus/pci/devices/0000:c2:00.0";
+    let machine = Machine::new("own-memory-left");
+    assert_eq!(own_memory_left(&*machine, location), None, "no amdgpu function");
+    machine.file(&format!("{device}/mem_info_vram_total"), "68719476736\n");
+    assert_eq!(own_memory_left(&*machine, location), None, "no usage figure");
+    machine.file(&format!("{device}/mem_info_vram_used"), "60129542144\n");
+    assert_eq!(own_memory_left(&*machine, location), Some(8 * GB));
+    machine.file(&format!("{device}/mem_info_vram_used"), "70000000000\n");
+    assert_eq!(own_memory_left(&*machine, location), Some(0), "a usage past the total leaves none");
+    machine.file(&format!("{device}/mem_info_vram_total"), "0\n");
+    assert_eq!(own_memory_left(&*machine, location), None, "no own memory");
+}

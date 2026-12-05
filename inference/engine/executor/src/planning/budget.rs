@@ -125,8 +125,10 @@ impl MemoryBudget {
     }
 
     /// Live headroom budget from an opened device's settled `DeviceReading`
-    /// and `DeviceLedgers`: `reading.room_after(ledgers).device.room() + held`
-    /// (and host room on split GPUs).
+    /// and `DeviceLedgers`: `reading.room_after(ledgers).device.room() + held`,
+    /// host RAM's room added where device storage continues into it from a
+    /// store apart (an APU's carve-out: `LoadEstimate::device_storage`), and
+    /// host room on split GPUs.
     ///
     /// `held` is device bytes the load already holds that the charges it prices
     /// count too (e.g. `AttestedPrograms::DEVICE_BYTES` during `finalize_readout`).
@@ -148,10 +150,14 @@ impl MemoryBudget {
                 .expect("invariant violated: executor has no device storage path")
         });
         let device_store = device_path.map_or(host_ram, |path| path.store());
-        let device_available = at.device.room().saturating_add(held);
+        // Device storage that continues from the device's store into host
+        // RAM's (an APU's carve-out, then its GTT, two ledgers' stores) has
+        // both stores' room, as its allocations land in one then the other.
+        let continues = crate::memory::ledger::executor_continues_into_host(topology, executor, Contract::DeviceOnly);
+        let device_available = at.device_storage(continues, crate::memory::ledger::Estimate::room).saturating_add(held);
         let device_capacity = match device_path.and_then(|path| path.grant()) {
             Some(grant) => at.device.capacity().min(grant.bytes.value).max(device_available),
-            None => at.device.capacity(),
+            None => at.device_storage(continues, crate::memory::ledger::Estimate::capacity),
         };
         let device = StoreBudget {
             store: Some(device_store),

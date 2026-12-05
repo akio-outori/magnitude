@@ -201,8 +201,7 @@ where
         alignment: u64,
         access: Option<Arc<AccessGroup>>,
     ) -> Result<Arc<Allocation>, ExecutionError> {
-        let crate::memory::AllocationCharge { entry, kinds } = charge;
-        let kind = kinds[0];
+        let (kind, entry) = charge.first();
         allocate_in(self.allocation_limits(), &self.memory, bytes, alignment, access, || {
             Ok((kind, buffer_storage::<T, E>(&self.service, self.service.allocate(kind, bytes, alignment, entry)?)))
         })

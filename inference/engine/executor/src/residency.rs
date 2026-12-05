@@ -880,7 +880,7 @@ impl ResidencyStore {
         pools: crate::experts::LoadPools,
     ) -> Result<Self, WeightImportError> {
         let backing = ledgers.host_backing(weights, execution.load()).map_err(invalid)?;
-        ledgers.split_records(weights, execution.load()).map_err(invalid)?;
+        ledgers.split_records(&device, weights, execution.load()).map_err(invalid)?;
         Self::make(device, programs, execution, domain, ledgers.changes().clone(), backing, pools)
     }
 
@@ -1826,7 +1826,7 @@ impl ResidencyStore {
             .host_backing(bank_growth, execution.load())
             .map_err(crate::ResidencyError::Invalid)?;
         ledgers
-            .split_bank_growth_records(bank_growth, execution.load())
+            .split_bank_growth_records(&self.device, bank_growth, execution.load())
             .map_err(crate::ResidencyError::Invalid)?;
         self.execution = execution;
         target.bank = self

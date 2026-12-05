@@ -150,7 +150,9 @@ impl Ledger {
     /// reclaims cache (including bank slots above floor) synchronously so
     /// physical memory is freed before the pool allocates; bank growth
     /// (`PoolClass::Records`) draws only on free room, its own spare granules,
-    /// and worthless cache without cannibalizing bank cache or the guarantee.
+    /// and worthless cache without cannibalizing bank cache or the guarantee,
+    /// within the boundary B: it becomes cache, which B bounds, so a growth
+    /// never takes the store past what its next reading releases at once.
     pub fn backing(&self, claiming: &Claiming, class: PoolClass, bytes: u64) -> Result<Claim, Short> {
         claiming.of_scope(&self.store.changes);
         let kind = CommittedKind::Backing(class);
@@ -177,7 +179,7 @@ impl Ledger {
                             || (reclaim_graph && ck == CacheKind::GraphSlots)
                             || (reclaim_prefix && ck == CacheKind::Prefix)
                     },
-                    within_boundary: false,
+                    within_boundary: true,
                     allow_guarantee: false,
                 })?
             }
@@ -208,6 +210,11 @@ impl Claim {
 
     pub(super) fn ledger(&self) -> &Ledger {
         &self.record.ledger
+    }
+
+    /// The store it is held in.
+    pub fn store(&self) -> seismic::StoreIdentity {
+        self.ledger().store()
     }
 
     pub(super) fn id(&self) -> EntryId {
@@ -247,6 +254,22 @@ impl Claim {
         }
     }
 
+    /// Release `bytes` of what its allocations have not taken: bytes its
+    /// holding's allocation took in another store instead
+    /// ([`super::Held::allocate`]).
+    ///
+    /// # Panics
+    /// Past what is unallocated, or for a pooled claim.
+    pub(super) fn shed(&mut self, bytes: u64) {
+        let mut state = self.ledger().state();
+        let entry = *state.entry(self.id());
+        assert!(!entry.holding.pooled(), "invariant violated: a {:?} claim sheds; the pool's entry allocates its granules", entry.holding);
+        assert!(bytes <= entry.bytes - entry.allocated, "invariant violated: a claim sheds {bytes} bytes of its {} unallocated", entry.bytes - entry.allocated);
+        if bytes > 0 {
+            state.resize(self.id(), entry.bytes - bytes);
+        }
+    }
+
     /// Its entry, which Seismic charges what it allocates for the claim
     /// (arena, weights, driver objects): shared with Seismic, the claim
     /// itself staying the one holder.
@@ -277,6 +300,12 @@ impl Claim {
     ///
     /// # Panics
     /// Past what its holder has not allocated.
+    pub(super) fn unallocated(&self) -> u64 {
+        let mut state = self.ledger().state();
+        let entry = *state.entry(self.id());
+        entry.bytes - entry.allocated
+    }
+
     pub(super) fn split_backing(&mut self, bytes: u64) -> Claim {
         let mut state = self.ledger().state();
         let entry = *state.entry(self.id());

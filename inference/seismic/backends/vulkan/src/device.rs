@@ -1146,7 +1146,7 @@ impl Device {
     /// or holds parked; on a device without one, on the first queue behind
     /// its submissions.
     pub fn allocate_block(&self, kind: u32, bytes: u64, entry: &Arc<dyn Entry>, fill: seismic_memory::SlabFill) -> Result<Buffer, ExecutionError> {
-        let range = self.inner.memory.block(&self.inner.device, kind, bytes, entry)?;
+        let range = self.inner.memory.block(&self.inner.device, kind, bytes, entry, &self.opened.stores)?;
         // Freed by its drop where zeroing fails.
         let buffer = Buffer::new(self.inner.clone(), range, None);
         if fill == seismic_memory::SlabFill::Zeroed {
@@ -2327,6 +2327,7 @@ mod reconcile_tests {
                     .map(|kind| (kind, store.clone()))
                     .collect(),
                 host: store,
+                own_left: None,
             };
             let device = Device::open(description.info.uuid, stores, &Default::default())
                 .expect("a device meeting the floor opens");

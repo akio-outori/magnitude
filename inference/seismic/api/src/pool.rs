@@ -139,6 +139,40 @@ impl Pool {
         self.inner.return_freed_sync(freed)
     }
 
+    /// The stores the pool's kinds lie in, in placement order: one, but
+    /// where its contract places in several (an APU's carve-out, then host
+    /// RAM).
+    pub fn stores(&self) -> Vec<crate::StoreIdentity> {
+        self.inner.stores()
+    }
+
+    /// The bytes the pool holds in `store` alone, as charged to its entries.
+    pub fn held_in(&self, store: &crate::StoreIdentity) -> u64 {
+        self.inner.held_in(store)
+    }
+
+    /// The bytes of the granules the pool's slabs hold in `store`.
+    pub fn holding_in(&self, store: &crate::StoreIdentity) -> u64 {
+        self.inner.holding_in(store)
+    }
+
+    /// Bytes `store`'s blocks owe the OS or driver not yet returned.
+    pub fn owed_in(&self, store: &crate::StoreIdentity) -> u64 {
+        self.inner.owed_in(store)
+    }
+
+    /// [`Self::return_freed`] owed by `store`'s blocks alone: what a shrink
+    /// freed for outside demand in `store`, which another store's blocks
+    /// never return for.
+    pub fn return_freed_in(&self, store: &crate::StoreIdentity, freed: u64) -> Result<u64, TensorError> {
+        self.inner.return_freed_in(store, freed)
+    }
+
+    /// [`Self::return_freed_sync`] owed by `store`'s blocks alone.
+    pub fn return_freed_sync_in(&self, store: &crate::StoreIdentity, freed: u64) -> Result<u64, TensorError> {
+        self.inner.return_freed_sync_in(store, freed)
+    }
+
     pub fn downgrade(&self) -> WeakPool {
         WeakPool { inner: self.inner.downgrade() }
     }

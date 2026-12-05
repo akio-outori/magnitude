@@ -154,7 +154,9 @@ impl UnreadLedgers {
 /// The ledgers of the stores one opened device reaches, built when the
 /// device opens and passed down its load: its own memory's (device
 /// allocations) and host RAM's (shared and host-tier allocations). On
-/// unified memory both are the one store, so both are one ledger.
+/// unified memory both are the one store, so both are one ledger. An APU's
+/// carve-out its kernel driver reports is a store apart: its ledger is the
+/// device's, host RAM's beside it, where its device storage continues.
 #[derive(Clone)]
 pub struct DeviceLedgers {
     pub(super) device: Ledger,
@@ -199,7 +201,7 @@ impl DeviceLedgers {
                 matches!(
                     path.grant().map(|grant| grant.kind),
                     Some(seismic::GrantKind::DeviceUnopened | seismic::GrantKind::DeviceOpened)
-                ),
+                ) || carve_out(device.topology(), path),
                 "invariant violated: {} has memory of its own without a device grant",
                 device.info().selector()
             );
@@ -222,7 +224,7 @@ impl DeviceLedgers {
     /// committed claim, at `reading`'s OS figures with every holding since
     /// counted: [`Self::claim_at`]'s check, holding nothing.
     fn fits(&self, reading: &DeviceReading, device: &seismic::Device, demand: crate::memory::ClaimDemand) -> Result<(), Short> {
-        let (on_device, on_host) = self.placed(device, demand);
+        let (on_device, on_host) = self.placed(Some(reading), device, demand);
         for ((ledger, held), bytes) in self.judged(Some(reading)).into_iter().zip([on_device, on_host]) {
             if bytes > 0 {
                 ledger.covers(held, bytes)?;
@@ -294,7 +296,7 @@ impl DeviceLedgers {
                 unclaimed.push((extra.clone(), kind));
             }
         }
-        Held { claims, unclaimed, changes: self.device.store.changes.clone() }
+        Held { claims, unclaimed, split: None, changes: self.device.store.changes.clone() }
     }
 
     /// The load's request slot ([`CommittedKind::RequestSlot`]) of
@@ -315,7 +317,7 @@ impl DeviceLedgers {
     }
 
     fn claim_request_slot_judged(&self, claiming: &Claiming, reading: Option<&DeviceReading>, device: &seismic::Device, demand: crate::memory::ClaimDemand) -> Result<Claim, Short> {
-        let (on_device, on_host) = self.placed(device, demand);
+        let (on_device, on_host) = self.placed(reading, device, demand);
         let mut placed = self.judged(reading).into_iter().zip([on_device, on_host]).filter(|(_, bytes)| *bytes > 0);
         let (Some(((ledger, held), bytes)), None) = (placed.next(), placed.next()) else {
             panic!("invariant violated: a request slot is claimed in other than one store");
@@ -326,7 +328,7 @@ impl DeviceLedgers {
     fn claim_judged(&self, claiming: &Claiming, reading: Option<&DeviceReading>, device: &seismic::Device, kind: CommittedKind, demand: crate::memory::ClaimDemand) -> Result<Held, Short> {
         assert!(!matches!(kind, CommittedKind::Request(_) | CommittedKind::Grant(_)), "a {kind:?} claim is taken by its own path");
         assert!(!Holding::Committed(kind).pooled(), "invariant violated: a pooled {kind:?} holding is claimed by its own path; its pool's entry allocates its granules");
-        let (on_device, on_host) = self.placed(device, demand);
+        let ((on_device, on_host), (split_device, split_host)) = self.placement(reading, device, demand);
         let unified = Arc::ptr_eq(&self.device.store, &self.host.store);
         let mut claims = Vec::new();
         let mut unclaimed = Vec::new();
@@ -340,39 +342,73 @@ impl DeviceLedgers {
         if let Some(extra) = &self.reached_host {
             unclaimed.push((extra.clone(), kind));
         }
-        Ok(Held { claims, unclaimed, changes: self.device.store.changes.clone() })
+        let split = (split_device > 0 || split_host > 0).then(|| Split {
+            device: self.device.store(),
+            host: self.host.store(),
+            on_device: split_device,
+            on_host: split_host,
+        });
+        Ok(Held { claims, unclaimed, split, changes: self.device.store.changes.clone() })
     }
 
     /// The bytes `demand` places in the device's own memory's store and in
     /// host RAM's where it is a store apart: each contract's bytes in the
     /// store its storage lies in, a host tier's backing in host RAM, and
     /// the bytes the backend stages through host RAM there too. On unified
-    /// memory every byte is the device's.
-    pub(crate) fn placed(&self, device: &seismic::Device, demand: crate::memory::ClaimDemand) -> (u64, u64) {
+    /// memory every byte is the device's. Where a contract's placement
+    /// continues from the device's store into host RAM (an APU's carve-out,
+    /// then its GTT), its bytes lie in the device's store as far as its room
+    /// at `reading` (the store's latest where none) takes them, and in host
+    /// RAM past it, as its allocations land.
+    pub(crate) fn placed(&self, reading: Option<&DeviceReading>, device: &seismic::Device, demand: crate::memory::ClaimDemand) -> (u64, u64) {
+        let (placed, _) = self.placement(reading, device, demand);
+        placed
+    }
+
+    /// [`Self::placed`], with the bytes of contracts whose placement
+    /// continues from the device's store into host RAM's that it split
+    /// between them, `(on_device, on_host)`: a guess at the room the
+    /// allocations find, which they settle as they land
+    /// ([`Held::allocate`]).
+    fn placement(&self, reading: Option<&DeviceReading>, device: &seismic::Device, demand: crate::memory::ClaimDemand) -> ((u64, u64), (u64, u64)) {
         let (mut on_device, mut on_host) = (0u64, 0u64);
+        let (mut split_device, mut split_host) = (0u64, 0u64);
+        let apart = !Arc::ptr_eq(&self.device.store, &self.host.store);
+        let room = || match reading {
+            Some(reading) => reading.device.room(),
+            None => self.device.estimate().room(),
+        };
         let mut place = |contract, bytes: u64| {
             if bytes == 0 {
                 return;
             }
-            let into = match Arc::ptr_eq(&self.of_contract(device, contract).store, &self.device.store) {
-                true => &mut on_device,
-                false => &mut on_host,
+            let device_store = Arc::ptr_eq(&self.of_contract(device, contract).store, &self.device.store);
+            let (device_part, host_part) = match (device_store, apart && continues_into_host(device, contract)) {
+                (true, true) => {
+                    let part = bytes.min(room().saturating_sub(on_device));
+                    split_device += part;
+                    split_host += bytes - part;
+                    (part, bytes - part)
+                }
+                (true, false) => (bytes, 0),
+                (false, _) => (0, bytes),
             };
-            *into = into.checked_add(bytes).expect("a load's demand fits u64");
+            on_device = on_device.checked_add(device_part).expect("a load's demand fits u64");
+            on_host = on_host.checked_add(host_part).expect("a load's demand fits u64");
         };
         place(seismic::Contract::DeviceOnly, demand.device);
         place(seismic::Contract::Upload, demand.upload);
         place(seismic::Contract::Shared, demand.shared.checked_add(demand.host).expect("a load's demand fits u64"));
-        if !Arc::ptr_eq(&self.device.store, &self.host.store) {
+        if apart {
             on_host = on_host.checked_add(demand.staged).expect("a load's demand fits u64");
         }
-        (on_device, on_host)
+        ((on_device, on_host), (split_device, split_host))
     }
 
     /// The bytes `demand` places in the store `tier` lies in
     /// ([`Self::placed`]).
     pub fn placed_in(&self, device: &seismic::Device, demand: crate::memory::ClaimDemand, tier: BankTier) -> u64 {
-        let (on_device, on_host) = self.placed(device, demand);
+        let (on_device, on_host) = self.placed(None, device, demand);
         match Arc::ptr_eq(&self.of(tier).store, &self.device.store) {
             true => on_device,
             false => on_host,
@@ -517,6 +553,14 @@ impl DeviceLedgers {
                     host: None,
                 }
             }
+            (false, DeviceGrant::CarveOut { capacity, free, host_capacity, host_left }) => {
+                // Host RAM pages and its pressure bounds it: the boundary
+                // runs on it alone. The carve-out is no host RAM: no paging
+                // reads it, so no boundary caps it.
+                let host = self.host.read_after(at, Reading::host_budget(sample.host(), host_capacity, host_left), after_idle);
+                let device = self.device.read_after(at, Reading::device(capacity, free, IN_STEP), after_idle);
+                DeviceReading { device, host: Some(host) }
+            }
             (false, DeviceGrant::Own { capacity, free, cache_reserve }) => {
                 let host = self.host.read_after(at, Reading::host(sample.host()), after_idle);
                 let lag = own_lag(&self.device.store.identity, sample.host());
@@ -532,6 +576,16 @@ impl DeviceLedgers {
                 panic!("invariant violated: a device grant {grant:?} read into ledgers of {stores}")
             }
         }
+    }
+
+    /// The ledgers of a device whose own memory is `device`, a store apart
+    /// from host RAM, in `scope`, for a load of `shape`: a test's, read from
+    /// a recorded sample ([`UnreadLedgers::read_granted`]) with no device
+    /// opened.
+    #[cfg(test)]
+    pub(crate) fn apart_in(scope: &Ledgers, device: seismic::StoreIdentity, shape: Arc<LoadShape>) -> UnreadLedgers {
+        let host = scope.view(seismic::StoreIdentity::HostRam, shape.clone());
+        UnreadLedgers(Self { device: scope.view(device, shape), host, reached_host: None })
     }
 
     /// The ledgers of host RAM's store in `scope`, as a unified device
@@ -685,29 +739,38 @@ impl DeviceLedgers {
                 })?;
             absents.push(absent);
         }
-        let largest_block = blocks.iter().map(|block| block.held).max().expect("non-empty blocks");
+        let largest_block = NonZeroU64::new(blocks.iter().map(|block| block.held).max().expect("non-empty blocks")).expect("a block holds a granule");
         let mut absents_iter = absents.into_iter();
         let first_absent = absents_iter.next().expect("non-empty absents");
-        let first_entries = ledger.pool_block_with_absent(
-            class,
-            NonZeroU64::new(largest_block).expect("a block holds a granule"),
-            first_absent,
-        );
-        let shared_blocks = first_entries.blocks.clone();
+        let first_entries = ledger.pool_block_with_absent(class, largest_block, first_absent);
+        // The bank's records continue from the device's carve-out into host
+        // RAM where its placement does: its pools' blocks are charged in the
+        // store each lands in, each store's ledger keeping its blocks' entry
+        // and returning its blocks alone for its own demand. Every other
+        // class stays in its contract's first store.
+        let beside = (class == PoolClass::Records && !Arc::ptr_eq(&self.device.store, &self.host.store) && continues_into_host(device, contract))
+            .then(|| self.host.pool_block_beside(class, largest_block));
+        let mut block_entries = vec![first_entries.blocks.clone()];
+        block_entries.extend(beside.clone());
+        let charges = |absent: Arc<dyn seismic::memory::Entry>| {
+            seismic::PoolCharges::apart(&device.charges_in_stores(block_entries.clone()), &device.charges_in(contract, absent))
+        };
         let mut pools = Vec::with_capacity(granules.len());
-        let first_pool = seismic::Pool::open(&first_entries.charges(device, contract), contract, granules[0], blocks[0].bytes)
+        let first_pool = seismic::Pool::open(&charges(first_entries.absent.clone()), contract, granules[0], blocks[0].bytes)
             .map_err(|error| OpenPoolError::Internal(format!("the {contract:?} store's {class:?} pool: {error}")))?;
         pools.push(first_pool);
         for ((&granule, block), absent) in granules[1..].iter().zip(&blocks[1..]).zip(absents_iter) {
-            let entries = PoolEntries { blocks: shared_blocks.clone(), absent: absent.entry() };
-            let pool = seismic::Pool::open(&entries.charges(device, contract), contract, granule, block.bytes)
+            let pool = seismic::Pool::open(&charges(absent.entry()), contract, granule, block.bytes)
                 .map_err(|error| OpenPoolError::Internal(format!("the {contract:?} store's {class:?} pool: {error}")))?;
             pools.push(pool);
         }
         let mut order: Vec<usize> = (0..pools.len()).collect();
         order.sort_by(|&a, &b| blocks[b].held.cmp(&blocks[a].held).then_with(|| b.cmp(&a)));
-        let reclaim_pools = order.into_iter().map(|i| pools[i].downgrade()).collect();
-        ledger.register_pool_reclaimer(class, Arc::new(PoolReclaimer(reclaim_pools)));
+        let reclaim_pools: Vec<seismic::WeakPool> = order.into_iter().map(|i| pools[i].downgrade()).collect();
+        if beside.is_some() {
+            self.host.register_pool_reclaimer(class, Arc::new(PoolReclaimer { pools: reclaim_pools.clone(), store: self.host.store() }));
+        }
+        ledger.register_pool_reclaimer(class, Arc::new(PoolReclaimer { pools: reclaim_pools, store: ledger.store() }));
         Ok(pools)
     }
 
@@ -786,7 +849,7 @@ impl DeviceLedgers {
     /// allocates their granules (`Holding::Pool`), so non-pooled buffer
     /// rounding and temporary import workspaces never consume the bank's
     /// unallocated record reserve before `ServedBank::new` carves it.
-    pub fn split_records(&self, weights: &mut Held, load: &crate::planning::ModelLoadPlan) -> Result<(), String> {
+    pub fn split_records(&self, device: &seismic::Device, weights: &mut Held, load: &crate::planning::ModelLoadPlan) -> Result<(), String> {
         let Some(bank) = load.expert_bank() else {
             return Ok(());
         };
@@ -794,10 +857,7 @@ impl DeviceLedgers {
             .resident_charge(bank.slots)?
             .checked_add(bank.tables_charge()?)
             .ok_or_else(|| "bank record charge overflows".to_owned())?;
-        if on_bank > 0 {
-            let backing = weights.split_backing(self.of(BankTier::Bank), on_bank);
-            weights.claims.push(backing);
-        }
+        self.split_bank_backing(device, weights, bank.host().contract(BankTier::Bank), on_bank);
         let on_host = bank.host_charge(0)?;
         if on_host > 0 {
             let backing = weights.split_backing(self.of(BankTier::Host), on_host);
@@ -809,7 +869,7 @@ impl DeviceLedgers {
     /// Split the pooled records of `load`'s expert bank above its floor out of
     /// `growth` as a [`CommittedKind::Backing`] claim so `ServedBank::new`
     /// carves them cleanly from `Recorded`.
-    pub fn split_bank_growth_records(&self, growth: &mut Held, load: &crate::planning::ModelLoadPlan) -> Result<(), String> {
+    pub fn split_bank_growth_records(&self, device: &seismic::Device, growth: &mut Held, load: &crate::planning::ModelLoadPlan) -> Result<(), String> {
         let Some(bank) = load.expert_bank() else {
             return Ok(());
         };
@@ -817,22 +877,49 @@ impl DeviceLedgers {
             .resident_charge(bank.slots)?
             .checked_sub(bank.resident_charge(bank.floor())?)
             .ok_or_else(|| "bank growth record charge underflows floor".to_owned())?;
-        if above > 0 {
-            let backing = growth.split_backing(self.of(BankTier::Bank), above);
-            growth.claims.push(backing);
-        }
+        self.split_bank_backing(device, growth, bank.host().contract(BankTier::Bank), above);
         Ok(())
+    }
+
+    /// Split `bytes` of the bank's pooled records out of `held` as
+    /// [`CommittedKind::Backing`] claims where `held` claimed them: in the
+    /// bank tier's store, and, where its records' `contract` continues into
+    /// host RAM's store (an APU's carve-out, then its GTT), what that store
+    /// left unallocated past it in host RAM's, as the claim itself spilled
+    /// ([`Self::placed`]).
+    fn split_bank_backing(&self, device: &seismic::Device, held: &mut Held, contract: seismic::Contract, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let bank = self.of(BankTier::Bank);
+        let spills = !Arc::ptr_eq(&bank.store, &self.host.store) && continues_into_host(device, contract);
+        let first = match spills {
+            true => bytes.min(held.unallocated_in(bank)),
+            false => bytes,
+        };
+        let backing = held.split_backing(bank, first);
+        held.claims.push(backing);
+        if first < bytes {
+            let backing = held.split_backing(&self.host, bytes - first);
+            held.claims.push(backing);
+        }
     }
 }
 
 /// Synchronous reclaimer for a granule pool's spare/releasing blocks, held
 /// weakly so it never extends the pool's lifetime.
-struct PoolReclaimer(Vec<seismic::WeakPool>);
+/// A store's ledger's reclaimer of its pools of one class: what their
+/// blocks in `store` return, never another store's, as their ledger's
+/// demand asks (`seismic::Pool::return_freed_sync_in`).
+struct PoolReclaimer {
+    pools: Vec<seismic::WeakPool>,
+    store: seismic::StoreIdentity,
+}
 
 impl CacheReclaimer for PoolReclaimer {
     fn reclaim(&self, need: u64) -> Result<u64, ReclaimError> {
         let mut freed_total = 0u64;
-        for weak in &self.0 {
+        for weak in &self.pools {
             let remaining = need.saturating_sub(freed_total);
             if remaining == 0 {
                 break;
@@ -841,7 +928,7 @@ impl CacheReclaimer for PoolReclaimer {
                 continue;
             };
             let freed = pool
-                .return_freed_sync(remaining)
+                .return_freed_sync_in(&self.store, remaining)
                 .map_err(|error| ReclaimError::Invariant(error.to_string()))?;
             freed_total = freed_total.saturating_add(freed);
         }
@@ -912,14 +999,21 @@ pub enum DeviceGrant {
     HostLimit { limit: u64, dedicated: u64 },
     /// Unified host RAM bounded by a Vulkan heap budget (`left` left of
     /// `capacity` beyond current heap usage), plus any OS-unmanaged
-    /// carve-out bytes spanned by the placement (DXGI-dedicated, or a Linux
-    /// driver's), `dedicated_left` of them free at the sample.
+    /// DXGI-dedicated bytes spanned by the placement, `dedicated_left` of
+    /// them free at the sample. A carve-out a Linux kernel driver reports is
+    /// a store apart ([`Self::CarveOut`]), never merged here.
     HostBudget { capacity: u64, left: u64, dedicated: u64, dedicated_left: u64 },
     /// A store of the device's own: `free` of its `capacity` that its grant
     /// leaves, read in step with what the ledger counts, plus an elastic-cache
     /// reserve kept free for external contexts (e.g. CUDA primary context
     /// creation) without reducing `budget()` or resident admission.
     Own { capacity: u64, free: u64, cache_reserve: u64 },
+    /// An APU's carve-out its kernel driver reports, a store apart from
+    /// host RAM: `free` of its `capacity` as the driver counts it, read in
+    /// step with what the ledger counts, and no paging of its own; host
+    /// RAM beside it, the rest of the device's placement, under a Vulkan
+    /// heap budget leaving `host_left` of `host_capacity`.
+    CarveOut { capacity: u64, free: u64, host_capacity: u64, host_left: u64 },
 }
 
 /// Each store's estimate as one reading of a device's stores left it
@@ -956,6 +1050,16 @@ impl DeviceReading {
 }
 
 impl LoadEstimate {
+    /// The room device storage has at this estimate where its placement
+    /// continues from the device's store into host RAM's (`continues`: an
+    /// APU's carve-out, then its GTT; [`continues_into_host`]): both
+    /// stores' room, as its allocations land in the one and then the other.
+    /// Elsewhere the device's store's alone. `room` reads one store's.
+    pub fn device_storage(&self, continues: bool, room: impl Fn(&Estimate) -> u64) -> u64 {
+        let host = self.host.as_ref().filter(|_| continues).map_or(0, &room);
+        room(&self.device).saturating_add(host)
+    }
+
     /// The estimate of the store `tier` lies in: the device's own memory's
     /// for the bank, host RAM's for a host tier (the device's on unified
     /// memory, where they are one store).
@@ -997,6 +1101,16 @@ impl MeasurementCharges {
     }
 }
 
+/// A holding's bytes split between the device's store and host RAM's as a
+/// guess at the device's room: its allocations land where the backend
+/// finds room, not where the guess put them.
+struct Split {
+    device: seismic::StoreIdentity,
+    host: seismic::StoreIdentity,
+    on_device: u64,
+    on_host: u64,
+}
+
 /// The committed claims of one allocation across the stores a device
 /// reaches ([`DeviceLedgers::claim`]): every store once, either claimed in
 /// (`claims`) or not yet (`unclaimed`), and never of a pooled kind, whose
@@ -1010,6 +1124,10 @@ pub struct Held {
     /// (such as a discrete GPU's `Contract::Shared` / `Contract::Words` buffer
     /// during program preparation, qualification, or resource allocation).
     unclaimed: Vec<(Ledger, CommittedKind)>,
+    /// The bytes it split between the device's store and host RAM's where
+    /// their contracts' placement continues from one into the other
+    /// ([`DeviceLedgers::placement`]), until its allocation settles them.
+    split: Option<Split>,
     /// The changes of the scope its device's ledgers are in: every
     /// allocation through it, and its record, is one of them.
     changes: Arc<Changes>,
@@ -1049,6 +1167,7 @@ impl Held {
                     Claim::held(ledger.clone(), id, *kind)
                 })
                 .collect();
+            let before: Vec<(seismic::StoreIdentity, u64)> = self.claims.iter().chain(extra.iter()).map(|claim| (claim.store(), claim.bytes())).collect();
             let charges = device.charges(|store| {
                 self.claims
                     .iter()
@@ -1069,8 +1188,31 @@ impl Held {
                 }
             }
             self.unclaimed = retained;
+            if let Some(split) = self.split.take() {
+                self.settle(&split, &before);
+            }
             outcome
         })
+    }
+
+    /// The split settled where the allocation landed: what one store's
+    /// claim grew past its bytes, the bytes the guess put in the other
+    /// store landed here instead, so that other store's claim sheds as many
+    /// of its unallocated bytes, no more than the guess put there. A claim
+    /// then holds no bytes for an allocation that landed in another store,
+    /// and turns cache whole as its holder idles it ([`Claim::into_cache`]).
+    fn settle(&mut self, split: &Split, before: &[(seismic::StoreIdentity, u64)]) {
+        let grew = |claims: &[Claim], store: &seismic::StoreIdentity| -> u64 {
+            let was = before.iter().find(|(at, _)| at == store).map_or(0, |(_, bytes)| *bytes);
+            claims.iter().find(|claim| claim.store() == *store).map_or(0, |claim| claim.bytes().saturating_sub(was))
+        };
+        let moved = [(split.host.clone(), grew(&self.claims, &split.device).min(split.on_host)), (split.device.clone(), grew(&self.claims, &split.host).min(split.on_device))];
+        for (store, moved) in moved {
+            if let Some(claim) = self.claims.iter_mut().find(|claim| claim.store() == store) {
+                let shed = moved.min(claim.unallocated());
+                claim.shed(shed);
+            }
+        }
     }
 
     /// The claims, one per store.
@@ -1086,6 +1228,11 @@ impl Held {
     /// The bytes claimed in `store`.
     pub fn bytes_in(&self, store: &seismic::StoreIdentity) -> u64 {
         self.claims.iter().filter(|claim| claim.ledger().store.identity == *store).map(Claim::bytes).sum()
+    }
+
+    /// The bytes claimed in `ledger`'s store that none has allocated yet.
+    pub fn unallocated_in(&self, ledger: &Ledger) -> u64 {
+        self.claims.iter().filter(|claim| Arc::ptr_eq(&claim.ledger().store, &ledger.store)).map(Claim::unallocated).sum()
     }
 
     /// Split off `bytes` claimed in `ledger`'s store, before any is
@@ -1169,6 +1316,21 @@ impl Recorded {
     /// For a kind the pool does not back, whose bytes are charged where they
     /// are allocated; or where the load's claims there leave fewer bytes
     /// unallocated.
+    /// The bytes of the load's claims in `store` its allocations left
+    /// unallocated: what [`Self::carve`] can carve there.
+    pub fn unallocated(&self, store: &seismic::StoreIdentity) -> u64 {
+        self.claims
+            .iter()
+            .filter(|claim| {
+                matches!(claim.kind(), CommittedKind::Backing(PoolClass::Records) | CommittedKind::Load) && claim.ledger().store.identity == *store
+            })
+            .map(|claim| {
+                let entry = *claim.ledger().state().entry(claim.id());
+                entry.bytes - entry.allocated
+            })
+            .sum()
+    }
+
     pub fn carve(&mut self, store: &seismic::StoreIdentity, kind: CommittedKind, bytes: u64) -> Claim {
         assert!(Holding::Committed(kind).pooled(), "invariant violated: {kind:?} is charged where it is allocated, never carved");
         let mut left = bytes;
@@ -1271,6 +1433,32 @@ pub(crate) fn device_grant(
         }
         (total, dedicated)
     };
+    if carve_out(topology, first) {
+        let capacity = topology.store(first.store()).expect("a path's store is of its revision").capacity().value;
+        // A sample of no executor (a scripted one) reads no grant: the
+        // carve-out and host RAM beside it read whole.
+        let read = |path: &seismic::AccessPath| match sample.status().sample.executors.contains(&path.executor()) {
+            true => sample.status().grant_left(path),
+            false => None,
+        };
+        let free = match read(first) {
+            Some(Ok(left)) => left.value.min(capacity),
+            Some(Err(error)) => panic!("invariant violated: {} read no grant of its carve-out: {error}", executor.selector()),
+            None => capacity,
+        };
+        let host = path_ids
+            .get(1)
+            .and_then(|path| topology.access_path(*path))
+            .filter(|path| path.store() == topology.host_ram().id())
+            .unwrap_or_else(|| panic!("invariant violated: {}'s placement leaves its carve-out for no host RAM", executor.selector()));
+        let host_capacity = host.grant().map_or(0, |grant| grant.bytes.value);
+        let host_left = match read(host) {
+            Some(Ok(left)) => left.value.min(host_capacity),
+            Some(Err(error)) => panic!("invariant violated: {} read no grant of host RAM beside its carve-out: {error}", executor.selector()),
+            None => host_capacity,
+        };
+        return DeviceGrant::CarveOut { capacity, free, host_capacity, host_left };
+    }
     match first.grant() {
         None => DeviceGrant::Host,
         Some(grant) => match grant.kind {
@@ -1354,17 +1542,57 @@ fn dedicated_left(topology: &seismic::DeviceTopology, path_ids: &[seismic::Acces
         .try_fold(0u64, |sum, left| left.map(|bytes| sum.saturating_add(bytes)))
 }
 
-/// Whether `device`'s own memory and host RAM are one store: unified memory,
-/// where the device's room and host RAM share one ceiling. A discrete
+/// Whether `device`'s storage and host RAM share host RAM's ceiling: its
+/// placement reaches host RAM, on unified memory as its one store and on an
+/// APU whose carve-out is a store apart after the carve-out. A discrete
 /// device's memory is apart from host RAM's. The one rule a search's room
 /// states it by ([`crate::RoomNow::host_shared`]).
 pub(crate) fn shares_host(device: &seismic::Device) -> bool {
     executor_shares_host(device.topology(), device.info())
 }
 
-/// [`shares_host`] of `executor` of `topology`, opened or not.
+/// [`shares_host`] of `executor` of `topology`, opened or not: device
+/// storage's placement reaches the store shared memory lies in
+/// (`seismic::DeviceTopology::shared_ranges_lie_in_device_memory`), one
+/// store on unified memory, and on an APU whose carve-out is a store apart,
+/// host RAM after the carve-out.
 fn executor_shares_host(topology: &seismic::DeviceTopology, executor: &seismic::Executor) -> bool {
-    placed_store(topology, executor, seismic::Contract::DeviceOnly) == placed_store(topology, executor, seismic::Contract::Shared)
+    topology.shared_ranges_lie_in_device_memory(executor)
+}
+
+/// Whether `device`'s placement of `contract` continues from its first
+/// store into host RAM: an APU whose carve-out is a store apart, whose
+/// device storage lands in host RAM once the carve-out is full.
+/// Of `stores`, the one whose holdings exceed its limit the more
+/// ([`Estimate::excess`]): the store a shrink of what spans them relieves,
+/// whose blocks it returns. None where none is over.
+pub(crate) fn pressed(stores: [&Ledger; 2]) -> Option<seismic::StoreIdentity> {
+    stores
+        .into_iter()
+        .map(|ledger| (ledger.estimate().excess(false), ledger.store()))
+        .filter(|(excess, _)| *excess > 0)
+        .max_by_key(|(excess, _)| *excess)
+        .map(|(_, store)| store)
+}
+
+pub(crate) fn continues_into_host(device: &seismic::Device, contract: seismic::Contract) -> bool {
+    executor_continues_into_host(device.topology(), device.info(), contract)
+}
+
+/// [`continues_into_host`] of `executor` of `topology`, opened or not.
+pub(crate) fn executor_continues_into_host(topology: &seismic::DeviceTopology, executor: &seismic::Executor, contract: seismic::Contract) -> bool {
+    let host_ram = topology.host_ram().id();
+    let first = executor.paths(contract).first().and_then(|path| topology.access_path(*path)).map(|path| path.store());
+    first.is_some_and(|first| first != host_ram)
+        && executor.paths(contract).iter().skip(1).filter_map(|path| topology.access_path(*path)).any(|path| path.store() == host_ram)
+}
+
+/// Whether `path` reaches an APU's carve-out its kernel driver reports
+/// (`seismic::ReportedBy::DriverCarveOut`): a store of the device's apart
+/// from host RAM, granted as host-class memory.
+fn carve_out(topology: &seismic::DeviceTopology, path: &seismic::AccessPath) -> bool {
+    let store = topology.store(path.store()).expect("a path's store is of its revision");
+    matches!(store.kind(), seismic::StoreKind::DeviceMemory(_)) && store.capacity().by == seismic::ReportedBy::DriverCarveOut
 }
 
 /// The store `device` places `contract`'s fixed storage in.
@@ -1426,6 +1654,7 @@ mod tests {
             reclaim_band: 128 << 20,
             counted: seismic::Counted { at, lag: Duration::ZERO },
             cold: seismic::ColdPages::default(),
+            swapped_out: None,
             own_reclaimed: None,
             wired: None,
             harm: None,
@@ -1511,6 +1740,266 @@ mod tests {
             .read_granted(&sample, grant);
         assert_eq!(reading.device.capacity(), expected_total);
         assert_eq!(reading.device.budget(), live_left);
+    }
+
+    /// Strix Halo on Linux with a 64 GiB carve-out amdgpu reports: its
+    /// carve-out and host RAM are two stores, read apart. The carve-out
+    /// reads as device memory, no paging of its own, so no boundary caps
+    /// it; host RAM reads with its paging, and others' swap-out sets its
+    /// boundary B alone. No carve-out is merged into host RAM's reading.
+    #[test]
+    fn a_carve_out_apu_reads_two_stores_and_host_pressure_caps_host_ram_alone() {
+        use crate::memory::ledger::{CacheKind, PoolClass};
+        const GB: u64 = seismic::fixtures::GB;
+        let topology = recorded::strix_halo_linux_carve_out();
+        let vulkan = topology.executors().iter().find(|exec| exec.backend() == BackendName::Vulkan).expect("its Vulkan executor");
+        assert!(executor_shares_host(&topology, vulkan), "device storage continues into host RAM");
+        let carve_out = topology.store(topology.access_path(vulkan.paths(Contract::DeviceOnly)[0]).unwrap().store()).unwrap();
+        let carve_out_identity = topology.store_identity(carve_out.id()).unwrap();
+        let scope = Ledgers::new();
+        let at = Instant::now();
+        let sample_at = |at: Instant, swapped: u64| {
+            let mut host = windows_host_sample(64 * GB, 6 * GB);
+            host.at = at;
+            host.counted.at = at;
+            host.swapped_out = Some(swapped);
+            Sample::scripted(scope.changes(), host)
+        };
+        let sample = sample_at(at, 0);
+        let grant = device_grant(&topology, vulkan, &sample);
+        let host_capacity = match grant {
+            DeviceGrant::CarveOut { capacity, free, host_capacity, host_left } => {
+                assert_eq!(capacity, seismic::fixtures::STRIX_HALO_CARVE_OUT);
+                assert_eq!(free, capacity, "a scripted sample reads the carve-out whole");
+                assert_eq!(host_left, host_capacity);
+                host_capacity
+            }
+            other => panic!("expected the carve-out's grant, got {other:?}"),
+        };
+        assert!(host_capacity > 0);
+        let (ledgers, reading) = DeviceLedgers::apart_in(&scope, carve_out_identity.clone(), Arc::new(LoadShape { stores: Vec::new() })).read_granted(&sample, grant);
+        assert_eq!(reading.device.capacity(), seismic::fixtures::STRIX_HALO_CARVE_OUT, "the carve-out is no host RAM");
+        let host = reading.host.as_ref().expect("host RAM is a store apart");
+        assert!(host.capacity() <= 64 * GB, "host RAM's reading holds no carve-out");
+        // The bank's records in both stores, above their floors.
+        let block = std::num::NonZeroU64::new(GB / 4).unwrap();
+        let _device_pool = ledgers.device().pool_block(PoolClass::Records, block);
+        let _host_pool = ledgers.host().pool_block(PoolClass::Records, block);
+        let _device_cache = ledgers.device().cached(CacheKind::Bank, 20 * GB).expect("the carve-out holds it");
+        let _host_cache = ledgers.host().cached(CacheKind::Bank, 4 * GB).expect("host RAM holds it");
+        // Others lose 1 GiB to swap within one step: host RAM's boundary
+        // yields; the carve-out's has none.
+        let pages = GB / 4_096;
+        for (step, swapped) in [(1, 0), (2, pages)] {
+            let sample = sample_at(at + Duration::from_millis(100 * step), swapped);
+            let grant = device_grant(&topology, vulkan, &sample);
+            ledgers.read_granted(&sample, grant);
+        }
+        assert!(ledgers.host().estimate().cap().is_some(), "others' swap-out sets host RAM's boundary");
+        assert_eq!(ledgers.device().estimate().cap(), None, "the carve-out has no boundary");
+    }
+
+    /// The live budget a carve-out APU's load plans against (the 2026-12-02
+    /// regression: GLM planned 79 bank slots against the carve-out's 68.6 GB
+    /// alone, not ~360 against the carve-out and host RAM): device storage
+    /// continues from the carve-out into host RAM, so its room is both
+    /// stores', as the merged store's was, and so is the search's room and
+    /// the import's.
+    #[test]
+    fn a_carve_out_apus_load_plans_against_both_stores_room() {
+        const GB: u64 = seismic::fixtures::GB;
+        let topology = recorded::strix_halo_linux_carve_out();
+        let vulkan = topology.executors().iter().find(|exec| exec.backend() == BackendName::Vulkan).expect("its Vulkan executor");
+        let carve_out = topology.store_identity(topology.access_path(vulkan.paths(Contract::DeviceOnly)[0]).unwrap().store()).unwrap();
+        let scope = Ledgers::new();
+        let mut host = windows_host_sample(64 * GB, 30 * GB);
+        host.swapped_out = Some(0);
+        let sample = Sample::scripted(scope.changes(), host);
+        let (ledgers, reading) = DeviceLedgers::apart_in(&scope, carve_out, Arc::new(LoadShape { stores: Vec::new() }))
+            .read_granted(&sample, device_grant(&topology, vulkan, &sample));
+        let at = reading.room_after(&ledgers);
+        let (carve_out_room, host_room) = (at.device.room(), at.host.as_ref().expect("host RAM apart").room());
+        assert!(host_room > 20 * GB, "host RAM has room: {host_room}");
+        let budget = crate::planning::MemoryBudget::live_ledger(&topology, vulkan, &reading, &ledgers, 0);
+        assert_eq!(budget.device.available, carve_out_room + host_room, "device storage spans both stores");
+        assert!(budget.device.available > seismic::fixtures::STRIX_HALO_CARVE_OUT, "never the carve-out alone");
+        assert!(budget.host.is_none(), "host RAM is device storage's, no staging store apart");
+    }
+
+    /// A carve-out APU's ledgers after others lost 1 GiB to swap, its bank
+    /// holding `in_carve_out` bytes in the carve-out and `in_host` in host
+    /// RAM beside 4 GiB of host RAM's other cache, and the derived target
+    /// of a bank of 1 GiB slots holding both, over host RAM's boundary.
+    fn derived_under_host_pressure(in_carve_out: u64, in_host: u64) -> (u64, u64) {
+        derived_under_host_pressure_taken(in_carve_out, in_host, 0)
+    }
+
+    /// [`derived_under_host_pressure`], an admission's claim in the carve-out
+    /// having taken `taken` bytes of the bank's cache there before the bank
+    /// shed them (they are what it owes claims, not what pressure cuts).
+    fn derived_under_host_pressure_taken(in_carve_out: u64, in_host: u64, taken: u64) -> (u64, u64) {
+        use crate::experts::derived::{derive, BankShape, HoldingTarget};
+        use crate::memory::ledger::{CacheKind, PoolClass};
+        const GB: u64 = seismic::fixtures::GB;
+        let topology = recorded::strix_halo_linux_carve_out();
+        let vulkan = topology.executors().iter().find(|exec| exec.backend() == BackendName::Vulkan).expect("its Vulkan executor");
+        let carve_out = topology.store_identity(topology.access_path(vulkan.paths(Contract::DeviceOnly)[0]).unwrap().store()).unwrap();
+        let scope = Ledgers::new();
+        let at = Instant::now();
+        let sample_at = |at: Instant, swapped: u64| {
+            let mut host = windows_host_sample(64 * GB, 30 * GB);
+            host.at = at;
+            host.counted.at = at;
+            host.swapped_out = Some(swapped);
+            Sample::scripted(scope.changes(), host)
+        };
+        let sample = sample_at(at, 0);
+        let (ledgers, _) = DeviceLedgers::apart_in(&scope, carve_out, Arc::new(LoadShape { stores: Vec::new() }))
+            .read_granted(&sample, device_grant(&topology, vulkan, &sample));
+        let block = std::num::NonZeroU64::new(GB).unwrap();
+        let _pools = (ledgers.device().pool_block(PoolClass::Records, block), ledgers.host().pool_block(PoolClass::Records, block));
+        let _carve_out = ledgers.device().cached(CacheKind::Bank, in_carve_out).expect("the carve-out holds it");
+        let _host = (in_host > 0).then(|| ledgers.host().cached(CacheKind::Bank, in_host).expect("host RAM holds it"));
+        let _other = ledgers.host().cached(CacheKind::Vision, 4 * GB).expect("host RAM holds it");
+        for (step, swapped) in [(1, 0), (2, GB / 4_096)] {
+            let sample = sample_at(at + Duration::from_millis(100 * step), swapped);
+            ledgers.read_granted(&sample, device_grant(&topology, vulkan, &sample));
+        }
+        assert!(ledgers.host().estimate().cap().is_some(), "host RAM is under its boundary");
+        let _admission = (taken > 0).then(|| {
+            let device = ledgers.device();
+            let claim = device
+                .change(|keeping| device.claim_at(&keeping.claims(), None, crate::memory::ledger::CommittedKind::Load, taken))
+                .expect("the admission takes the bank's cache");
+            assert!(device.estimate().hold_room() < in_carve_out, "the claim took the carve-out's room from the bank");
+            assert_eq!(device.estimate().excess(false), 0, "the carve-out is within its limit");
+            claim
+        });
+        let slots = (in_carve_out + in_host) / GB;
+        let targets = [HoldingTarget {
+            holding: crate::BankHolding::Experts,
+            tier: crate::planning::BankTier::Bank,
+            continues: Some((seismic::StoreIdentity::HostRam, in_host)),
+            at: slots,
+            owed: 0,
+            shape: BankShape::new(GB, 0, 128, 128),
+            charge: Box::new(|slots| slots * GB),
+        }];
+        let target = derive(&ledgers, &targets)[0].1;
+        (slots, target)
+    }
+
+    /// The store a shrink of an APU's bank returns blocks of
+    /// ([`pressed`], `BankCache::pressed`): host RAM, whose boundary presses the bank,
+    /// never the carve-out, which has none; none before any store is over.
+    #[test]
+    fn host_pressure_on_a_carve_out_bank_returns_host_ram_alone() {
+        use crate::memory::ledger::{CacheKind, PoolClass};
+        const GB: u64 = seismic::fixtures::GB;
+        let topology = recorded::strix_halo_linux_carve_out();
+        let vulkan = topology.executors().iter().find(|exec| exec.backend() == BackendName::Vulkan).expect("its Vulkan executor");
+        let carve_out = topology.store_identity(topology.access_path(vulkan.paths(Contract::DeviceOnly)[0]).unwrap().store()).unwrap();
+        let scope = Ledgers::new();
+        let at = Instant::now();
+        let sample_at = |at: Instant, swapped: u64| {
+            let mut host = windows_host_sample(64 * GB, 30 * GB);
+            host.at = at;
+            host.counted.at = at;
+            host.swapped_out = Some(swapped);
+            Sample::scripted(scope.changes(), host)
+        };
+        let sample = sample_at(at, 0);
+        let (ledgers, _) = DeviceLedgers::apart_in(&scope, carve_out.clone(), Arc::new(LoadShape { stores: Vec::new() }))
+            .read_granted(&sample, device_grant(&topology, vulkan, &sample));
+        let block = std::num::NonZeroU64::new(GB).unwrap();
+        let _pools = (ledgers.device().pool_block(PoolClass::Records, block), ledgers.host().pool_block(PoolClass::Records, block));
+        let _carve_out = ledgers.device().cached(CacheKind::Bank, 60 * GB).expect("the carve-out holds it");
+        let _host = ledgers.host().cached(CacheKind::Bank, 8 * GB).expect("host RAM holds it");
+        let pressed = || super::pressed([ledgers.device(), ledgers.host()]);
+        assert_eq!(pressed(), None, "neither store is over its limit");
+        for (step, swapped) in [(1, 0), (2, 2 * GB / 4_096)] {
+            let sample = sample_at(at + Duration::from_millis(100 * step), swapped);
+            ledgers.read_granted(&sample, device_grant(&topology, vulkan, &sample));
+        }
+        assert!(ledgers.host().estimate().excess(false) > 0, "others' swap-out puts host RAM over its boundary");
+        assert_eq!(ledgers.device().estimate().excess(false), 0, "the carve-out has no boundary");
+        assert_eq!(pressed(), Some(seismic::StoreIdentity::HostRam), "a shrink returns host RAM, never the carve-out");
+    }
+
+    /// A component's holding split between the carve-out and host RAM by a
+    /// guess at the carve-out's room, whose allocation found more room in
+    /// the carve-out than guessed (the 2026-12-02 abort: a drafter's host
+    /// RAM claim held 352 MB with 174 MB allocated as it idled): settled,
+    /// the host RAM claim holds what landed there alone, the carve-out's
+    /// what landed there, and both turn cache whole.
+    #[test]
+    fn a_split_holding_settles_where_its_allocation_landed() {
+        use super::Split;
+        use crate::memory::ledger::{CacheKind, CommittedKind, Ledger, Reclaim};
+        use seismic::memory::Wiring;
+        const MB: u64 = 1 << 20;
+        const GB: u64 = seismic::fixtures::GB;
+        let topology = recorded::strix_halo_linux_carve_out();
+        let vulkan = topology.executors().iter().find(|exec| exec.backend() == BackendName::Vulkan).expect("its Vulkan executor");
+        let carve_out = topology.store_identity(topology.access_path(vulkan.paths(Contract::DeviceOnly)[0]).unwrap().store()).unwrap();
+        let scope = Ledgers::new();
+        let mut host = windows_host_sample(64 * GB, 30 * GB);
+        host.swapped_out = Some(0);
+        let sample = Sample::scripted(scope.changes(), host);
+        let (ledgers, _) = DeviceLedgers::apart_in(&scope, carve_out.clone(), Arc::new(LoadShape { stores: Vec::new() }))
+            .read_granted(&sample, device_grant(&topology, vulkan, &sample));
+        let kind = CommittedKind::Component;
+        let claim = |ledger: &Ledger, bytes| ledger.change(|keeping| ledger.claim_at(&keeping.claims(), None, kind, bytes)).expect("it fits");
+        let mut held = ledgers.holding(kind, vec![claim(ledgers.device(), 100 * MB), claim(ledgers.host(), 352 * MB)]);
+        let split = Split { device: carve_out.clone(), host: seismic::StoreIdentity::HostRam, on_device: 100 * MB, on_host: 352 * MB };
+        let before: Vec<_> = held.claims().iter().map(|claim| (claim.store(), claim.bytes())).collect();
+        // 278 MB land in the carve-out, 178 MB past its claim; 174 MB in host RAM.
+        for (claim, bytes) in held.claims().iter().zip([278 * MB, 174 * MB]) {
+            claim.ledger().change(|_| {
+                let entry = claim.entry();
+                entry.take(&entry.change(), bytes, Wiring::Pageable)
+            })
+            .expect("the allocation is admitted");
+        }
+        held.settle(&split, &before);
+        let figures: Vec<_> = held.claims().iter().map(|claim| (claim.bytes(), claim.allocated_bytes())).collect();
+        assert_eq!(figures, [(278 * MB, 278 * MB), (174 * MB, 174 * MB)], "each claim holds what landed in its store");
+        for claim in held.into_claims() {
+            let _cached = claim.into_cache(CacheKind::Drafter, Reclaim::Deferred);
+        }
+    }
+
+    /// A bank the carve-out holds whole keeps its target under host RAM's
+    /// pressure: the carve-out is no host RAM, and has room for it.
+    #[test]
+    fn a_bank_within_the_carve_out_keeps_its_target_under_host_pressure() {
+        const GB: u64 = seismic::fixtures::GB;
+        let (at, target) = derived_under_host_pressure(20 * GB, 0);
+        assert!(target >= at, "a bank in the carve-out is never shrunk for host RAM: {target} of {at}");
+    }
+
+    /// A bank whose carve-out room an admission's claim took is never cut
+    /// to that room by host RAM's pressure (the 2026-12-02 cascade: one
+    /// host pressure warning beside one admission shrank GLM's bank from
+    /// 337 slots to 41, its carve-out part to the carve-out's room, reading
+    /// after reading): host RAM's boundary cuts its host RAM part alone,
+    /// and what the claim took the bank sheds as owed.
+    #[test]
+    fn host_pressure_never_cuts_a_carve_out_part_to_the_carve_outs_room() {
+        const GB: u64 = seismic::fixtures::GB;
+        let in_carve_out = seismic::fixtures::STRIX_HALO_CARVE_OUT / GB * GB - 2 * GB;
+        let (at, target) = derived_under_host_pressure_taken(in_carve_out, 4 * GB, 6 * GB);
+        assert!(at - target <= 4, "the cut is within its host RAM part: {target} of {at}");
+    }
+
+    /// A bank spilling into host RAM is cut under host RAM's pressure, and
+    /// only by what it holds there.
+    #[test]
+    fn a_bank_spilling_into_host_ram_is_cut_only_in_host_ram() {
+        const GB: u64 = seismic::fixtures::GB;
+        let (at, target) = derived_under_host_pressure(64 * GB, 4 * GB);
+        assert!(target < at, "host RAM's boundary cuts the bank: {target} of {at}");
+        assert!(at - target <= 4, "the cut is within its host RAM part: {target} of {at}");
     }
 
     /// Every available executor of every recorded machine whose ledgers

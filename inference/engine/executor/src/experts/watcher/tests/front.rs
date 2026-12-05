@@ -217,8 +217,6 @@ fn evicting_or_closing_a_request_cancels_the_unbegun_read_of_its_names() {
 /// for the step to end.
 #[test]
 fn a_non_parking_pass_retires_graced_tier_records_from_its_rings() {
-    use crate::experts::horizon::{Reader, Tier};
-
     let harness = lending("front-ring-retire", EXPERTS, 4, 2, WORDS.choices as u32 + 1, DECODE, 11, Placer::Tier, false);
     let seeding = harness.step();
     harness.request_at(&seeding, 0, &[0, 1, 2, 3]);
@@ -230,33 +228,32 @@ fn a_non_parking_pass_retires_graced_tier_records_from_its_rings() {
     harness.tier_ready();
 
     // With 11 tier records and reserve 5 (demand 4 + 1 ahead), 6 unprotected
-    // incumbents stay kept (four at layer 0 ranked below the skips' certain
-    // uses, and `(1, 0..2)` read every step) and 5 records are ready.
-    // Skipping `[4, 5, 6, 7]` at layer 0 lands all 4 and graces layer 0's
-    // four incumbents, leaving only 1 ready record; reading layer 1's front
-    // ring of `[2, 3]` advances residency past layer 0, retiring those 4
-    // graced records to ready while `step` still runs so `(1, 3)` claims a
-    // record and lands mid-step.
+    // incumbents stay kept (four at layer 0 and `(1, 0..2)`, read every
+    // step) and 5 records are ready. Skipping `[4, 5, 6, 7]` at layer 0
+    // lands all 4 (a front row's skip is read whatever the incumbents' rank)
+    // and graces layer 0's four incumbents, leaving only 1 ready record;
+    // reading layer 1's front ring of `[2, 3]` advances residency past layer
+    // 0, retiring those 4 graced records to ready while `step` still runs so
+    // `(1, 3)` claims a record and lands mid-step.
     let step = harness.two_row_step();
-    {
+    // Read under residency, asserted once it is let go: a failed assertion
+    // holding it would poison it and end the process.
+    let (counts, held, lacked, victims) = {
         let state = residency::lock(&harness.watcher.state);
         let directory = &state.core.directory;
         let host = directory.host(0);
-        assert_eq!((host.records(), host.reserve(), host.ready()), (11, 5, 5), "record counts before the pass");
-        assert!(directory.in_tier(1, 0) && directory.in_tier(1, 1), "layer 1's incumbents kept");
-        assert!((4..8).all(|expert| !directory.in_tier(0, expert)), "layer 0's skips lacked");
-        assert!((2..4).all(|expert| !directory.in_tier(1, expert)), "layer 1's skips lacked");
-        let victims: Vec<usize> = (0..EXPERTS).filter(|&expert| directory.in_tier(0, expert)).collect();
-        assert_eq!(victims.len(), 4, "four layer-0 incumbents kept before the pass: {victims:?}");
-        let reuse = directory.reuse_now();
-        for &victim in &victims {
-            let victim_rank = reuse.rank(0, victim, Tier::HOST, Reader::Move, None);
-            for skip in 4..8 {
-                let skip_rank = reuse.rank_of(0, skip, reuse.expected_with(0, skip, Tier::HOST, step.sequence() + 1, 1.0));
-                assert!(victim_rank < skip_rank, "incumbent (0, {victim}) must rank below skip (0, {skip})");
-            }
-        }
-    }
+        let in_tier = |layer: usize, experts: std::ops::Range<usize>| experts.filter(|&expert| directory.in_tier(layer, expert)).collect::<Vec<_>>();
+        (
+            (host.records(), host.reserve(), host.ready()),
+            in_tier(1, 0..2),
+            (in_tier(0, 4..8), in_tier(1, 2..4)),
+            in_tier(0, 0..EXPERTS),
+        )
+    };
+    assert_eq!(counts, (11, 5, 5), "record counts before the pass");
+    assert_eq!(held, [0, 1], "layer 1's incumbents kept");
+    assert_eq!(lacked, (Vec::new(), Vec::new()), "layers 0's and 1's skips lacked");
+    assert_eq!(victims.len(), 4, "four layer-0 incumbents kept before the pass: {victims:?}");
     harness.front_at(&step, 0, &[4, 5, 6, 7]);
     eventually("layer 0's fourth skip never landed", || harness.in_tier(0, 7).is_some());
     harness.front_at(&step, 1, &[2, 3]);
@@ -311,7 +308,10 @@ fn front_rows_read_ahead_launches_in_draft_window_and_want_adopts_once() {
         };
         state.ledger.publish(0, 5, name, Instant::now());
     }
-    harness.watcher.shared().tell(Told::DraftWindow { estimated_seconds: 1.0 });
+    // A window the test never outlives: its idle budget is what admits the
+    // read, so one that elapsed before the watcher looked (a loaded test
+    // host) would refuse it.
+    harness.watcher.shared().tell(Told::DraftWindow { estimated_seconds: 3600.0 });
 
     // `Prefetch::read_ahead` launches during `DraftWindow`.
     eventually("front-rows read ahead never launched in DraftWindow", || {

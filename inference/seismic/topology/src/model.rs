@@ -737,6 +737,11 @@ pub enum GrantSource {
     /// (`IDXGIAdapter3::QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`),
     /// matched by the adapter's LUID.
     DxgiLocalBudget { luid: [u8; 8] },
+    /// What the carve-out of the amdgpu device at `location` has left, as
+    /// its kernel driver counts it (`mem_info_vram_total` less
+    /// `mem_info_vram_used`): every process's use, wherever the Vulkan
+    /// heaps' budgets, which span the carve-out and GTT alike, put it.
+    DriverCarveOut { location: crate::processors::PciLocation },
 }
 
 impl DeviceTopology {
@@ -846,12 +851,21 @@ impl DeviceTopology {
             .map(AccessPath::store)
     }
     /// Whether memory the host and `executor` share lies where the device's
-    /// own does: the store of `Shared` is that of `DeviceOnly`, so a buffer
-    /// the host writes in place reads as device memory, with no copy across
-    /// a link.
+    /// own storage may: the store of `Shared` is one `DeviceOnly` is placed
+    /// along, so a buffer the host writes in place reads as device memory,
+    /// with no copy across a link. On unified memory both are one store; on
+    /// an APU whose carve-out is a store of its own, device storage lies in
+    /// the carve-out and then host RAM, where shared memory lies; a discrete
+    /// device places device storage in its own memory alone.
     pub fn shared_ranges_lie_in_device_memory(&self, executor: &Executor) -> bool {
-        let store = |contract| self.first_store(executor, contract);
-        store(Contract::Shared).is_some() && store(Contract::Shared) == store(Contract::DeviceOnly)
+        let Some(shared) = self.first_store(executor, Contract::Shared) else {
+            return false;
+        };
+        executor
+            .paths(Contract::DeviceOnly)
+            .iter()
+            .filter_map(|path| self.access_path(*path))
+            .any(|path| path.store() == shared)
     }
     /// Whether `executor` has a host-to-device transfer path (`HostRam -> DeviceMemory`)
     /// that shares the physical `HostRam` store with a host CPU executor's `AccessPath`

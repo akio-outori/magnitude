@@ -166,17 +166,19 @@ mod upload_region_tests {
             max_segments: 4,
             region_bytes: 0,
         };
-        let controls = layout.controls(16, 2, 1);
+        // A prefill launch: past the rows a decode launch verifies.
+        let rows = magnitude_kernels::constants::VERIFY_ROWS + 1;
+        let controls = layout.controls(rows, 2, 1);
         let at = |control| {
             controls
                 .iter()
                 .find(|(of, _)| *of == control)
                 .map(|(_, extents)| extents.clone())
         };
-        assert_eq!(at(LaunchControl::Coordinates), Some(vec![16, 4]));
-        assert_eq!(at(LaunchControl::Visible { read: 0 }), Some(vec![16, 2, 2]));
+        assert_eq!(at(LaunchControl::Coordinates), Some(vec![rows, 4]));
+        assert_eq!(at(LaunchControl::Visible { read: 0 }), Some(vec![rows, 2, 2]));
         assert_eq!(at(LaunchControl::Padded { read: 0 }), None);
-        assert_eq!(at(LaunchControl::Padded { read: 1 }), Some(vec![16, 4, 2]));
+        assert_eq!(at(LaunchControl::Padded { read: 1 }), Some(vec![rows, 4, 2]));
         assert_eq!(at(LaunchControl::Segments), Some(vec![2, 2]));
         // Each control once: coordinates, two reads' three and one padded,
         // five slot controls.
@@ -185,7 +187,7 @@ mod upload_region_tests {
             assert_eq!(controls.iter().filter(|(of, _)| of == control).count(), 1);
         }
         // At the most segments, or in a decode launch, nothing pads.
-        for (rows, segments) in [(16, 4), (8, 2)] {
+        for (rows, segments) in [(rows, 4), (magnitude_kernels::constants::VERIFY_ROWS, 2)] {
             assert!(
                 layout
                     .controls(rows, segments, 1)
@@ -629,7 +631,8 @@ mod resource_template_tests {
     struct Charged {
         reservation: u64,
         family: u64,
-        /// The largest workspace of the block's exact 512-row classes.
+        /// The largest workspace of the family's graphs: the attention
+        /// block's exact 512-row classes and every other block's.
         largest: u64,
         listed: Vec<u64>,
         unlisted: u64,
@@ -786,10 +789,22 @@ mod resource_template_tests {
                     <= context + limits.max_launch_rows as u64 + 4 * u64::from(history.page_rows)
             );
         }
+        // The family's largest graph: the attention block's largest class,
+        // or a graph of another of the family's blocks (a gated delta
+        // block's chunked whole run).
+        let largest = certificate
+            .blocks
+            .iter()
+            .flat_map(|graphs| graphs.values())
+            .map(|graph| {
+                let layout: &seismic::NativeGraphLayout = &graph.layout;
+                layout.storage_bytes().workspace
+            })
+            .fold(most, u64::max);
         Charged {
             reservation: history.rows as u64,
             family,
-            largest: most,
+            largest,
             listed: listings.tiles.iter().map(|&tiles| class(tiles)).collect(),
             unlisted: class(0),
         }
@@ -800,7 +815,7 @@ mod resource_template_tests {
     /// device's bytes) nor the context limit: on Metal over K8/V4 history
     /// every 512-row class that lists tiles is charged at least what the
     /// class that lists none is, each over the configurations it admits, and
-    /// the family, its largest class's, holds the same bytes with and
+    /// the family, its largest graph's, holds the same bytes with and
     /// without tensor operations.
     #[test]
     fn attention_graph_scratch_follows_neither_the_reservation_nor_the_context() {
@@ -820,7 +835,7 @@ mod resource_template_tests {
                     small.unlisted,
                     small.listed
                 );
-                assert_eq!(small.family, small.largest, "{heads:?} at {context}: the family's workspace is its largest class's");
+                assert_eq!(small.family, small.largest, "{heads:?} at {context}: the family's workspace is its largest graph's");
                 for &listed in small
                     .listed
                     .iter()
@@ -1270,10 +1285,12 @@ mod resource_template_tests {
         let held = certificate.group.extents(&certificate.served, 1).pass_bytes().unwrap();
         assert_eq!(certificate.passes.launches(), budget.get(), "resident load must honor planned pass {budget:?}");
         assert!(held > 0, "routed fixture must allocate merged pass buffers");
-        assert_eq!(
+        // The merged pass's graph runs in the family's workspace arena
+        // (a group's buffers hold none of their own), which grows for it.
+        assert!(
+            certificate.resources.storage.workspace > floor_cert.resources.storage.workspace,
+            "merged pass ({} bytes) must grow workspace arena above 1-launch floor ({} bytes)",
             certificate.resources.storage.workspace,
-            floor_cert.resources.storage.workspace,
-            "merged pass must keep startup floor workspace ({} bytes) unchanged while moving pass workspace to elastic group_bytes",
             floor_cert.resources.storage.workspace,
         );
         let checked = super::super::certify::checked_target_family(backend, &derived, &definition.decoder, &state, plan.target(), limits, budget).unwrap();

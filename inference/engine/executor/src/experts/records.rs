@@ -1588,7 +1588,10 @@ mod tests {
     /// begun, so the group's steps still read it in the bank and no round
     /// filled its scratch slot; the group's last step seeded it, banking
     /// the unfilled slot. Seeding an expert the map holds for any step of
-    /// the group is refused.
+    /// the group is refused. The one test of it: a running group's hit
+    /// carries the group's read as a certain use, so no promotion within the
+    /// steps in flight outweighs it, and no shrink evicts a record in flight
+    /// (`Shared::shrink`), leaving no watcher path to drive it end to end.
     #[test]
     #[should_panic(expected = "its scratch slot no round filled")]
     fn a_seed_of_a_hit_released_mid_group_panics() {

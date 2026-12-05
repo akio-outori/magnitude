@@ -101,6 +101,22 @@ pub(crate) fn carve_out(sys: &impl Sys, location: PciLocation) -> Option<u64> {
     platform::carve_out(sys, location)
 }
 
+/// What the memory the firmware reserves for the GPU at `location` has left
+/// now, as its kernel driver counts it (Linux: amdgpu's
+/// `mem_info_vram_total` less `mem_info_vram_used`); none where the OS
+/// reports no such figure.
+pub(crate) fn own_memory_left(sys: &impl Sys, location: PciLocation) -> Option<u64> {
+    platform::own_memory_left(sys, location)
+}
+
+/// What the device memory of the GPU at `location` has left now, as its
+/// kernel driver counts it, every process's use included: what a block of
+/// that memory is admitted by where the backend's own budget does not show
+/// it (`seismic_vulkan::OwnLeft`). None where the OS reports no such figure.
+pub fn device_memory_left(location: PciLocation) -> Option<u64> {
+    own_memory_left(&LiveSys, location)
+}
+
 /// The memory node of the PCI device at `location`.
 pub(crate) fn device_node(sys: &impl Sys, location: PciLocation) -> HostNode {
     platform::device_node(sys, location)
@@ -166,6 +182,16 @@ pub struct HostSample {
     /// Cold anonymous pages machine-wide and, where the OS isolates it
     /// (Linux solo cgroup v2), this process's own share. A counter ([`Counted`]).
     pub cold: ColdPages,
+    /// Pages the machine has written out to swap, compressed swap included,
+    /// cumulative and never decreasing: Linux `/proc/vmstat`'s `pswpout`;
+    /// none elsewhere, and none where the kernel counts no swap. A counter
+    /// ([`Counted`]). Other programs' pages leaving RAM is the first sign
+    /// that one of them needs memory the host has no free page for, on a
+    /// host that swaps anonymous pages before it drops clean file cache
+    /// (`vm.swappiness` above 100, the compressed-swap default), where free
+    /// and clean cache never fall to the reclaim band before others swap.
+    /// This process's own share is [`Self::own_reclaimed`]'s rise.
+    pub swapped_out: Option<u64>,
     /// This process's own anonymous memory the OS holds outside RAM at the
     /// sample, compressed or swapped ([`OwnReclaimed`]): what of the
     /// process's allocations `total − supply` no longer shows. Read live

@@ -302,6 +302,15 @@ impl Conveyor {
         matches!(self.state(layer, expert), Some(State::Held { .. } | State::Listed { .. }))
     }
 
+    /// Whether expert `expert` of `layer` is carried for a round yet to
+    /// list it: being read into its record, or held whole there. One a
+    /// round lists is that round's, its record freeing as the round passes
+    /// (`Self::release`), so a step whose round has not listed it is not
+    /// carried by it, and reads it again once it frees.
+    pub fn unlisted(&self, layer: usize, expert: usize) -> bool {
+        matches!(self.state(layer, expert), Some(State::Reading { .. } | State::Held { .. }))
+    }
+
     fn free(records: &[Option<(usize, usize)>]) -> impl Iterator<Item = u32> + '_ {
         records.iter().enumerate().filter(|(_, occupant)| occupant.is_none()).map(|(record, _)| record as u32)
     }

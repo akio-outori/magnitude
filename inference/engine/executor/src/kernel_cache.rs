@@ -609,12 +609,15 @@ mod tests {
         // once it is released.
         assert_eq!(evidence_files(&root), 3);
         drop(records);
-        // Opening evicts on a thread of its own.
-        let _evicting = KernelCache::open(root.clone(), DEFAULT_KERNEL_CACHE_BYTES).unwrap();
+        // Opening evicts on a thread of its own, and an eviction that finds
+        // the store's lock held passes, which it may be at any moment (a
+        // process another test spawns holds a copy of it until it execs):
+        // each opening begins one, until one runs.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while orphans.iter().any(|orphan| root.join(orphan).exists()) {
             assert!(std::time::Instant::now() < deadline, "eviction removes the evidence no choice names");
-            std::thread::yield_now();
+            drop(KernelCache::open(root.clone(), DEFAULT_KERNEL_CACHE_BYTES).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(evidence_files(&root), 1);
         let (choice, evidence) = cache.tuning::<u32>(&live, |_| true).unwrap().expect("the live record stays");

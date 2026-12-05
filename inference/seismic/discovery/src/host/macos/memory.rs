@@ -536,6 +536,7 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
             machine: cold,
             own: None,
         },
+        swapped_out: None,
         own_reclaimed: Some(OwnReclaimed {
             bytes: task.compressed,
             stored: compressed_stored(task.compressed, stored, logical),

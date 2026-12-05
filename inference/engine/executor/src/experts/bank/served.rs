@@ -124,7 +124,7 @@ impl ServedBank {
         ledgers: &DeviceLedgers,
         recorded: &mut Recorded,
     ) -> Result<Self, DomainError> {
-        bank.cache.served_on(ledgers, bank.plan.host_slots);
+        bank.cache.served_on(ledgers, bank.plan.host_slots, bank.continues().as_ref());
         for (index, held) in tables.iter().enumerate() {
             bank.cache.set_table_reclaimer(
                 index,
@@ -157,8 +157,27 @@ impl ServedBank {
                 BankHolding::Host => floor.saturating_sub(landed),
                 _ => floor,
             };
-            let store = ledgers.of(target.tier).store();
-            floors.push(recorded.carve(&store, CommittedKind::BankFloor, floor));
+            // Its stores, its tier's first: where its records continue into
+            // a second (an APU's host RAM past its carve-out), the load
+            // claimed them there past the first's room, so each part is
+            // carved where the load claimed it.
+            let stores = std::iter::once(ledgers.of(target.tier).store()).chain(target.continues.as_ref().map(|(store, _)| store.clone())).collect::<Vec<_>>();
+            let mut carve = |kind: CommittedKind, bytes: u64| {
+                let mut left = bytes;
+                let mut parts = Vec::new();
+                for (at, store) in stores.iter().enumerate() {
+                    let part = match at + 1 == stores.len() {
+                        true => left,
+                        false => left.min(recorded.unallocated(store)),
+                    };
+                    if part > 0 || at == 0 {
+                        parts.push((store.clone(), recorded.carve(store, kind, part)));
+                    }
+                    left -= part;
+                }
+                parts
+            };
+            floors.extend(carve(CommittedKind::BankFloor, floor).into_iter().map(|(_, claim)| claim));
             let from = (target.charge)(target.shape.floor_slots());
             let above = (target.charge)(target.at) - from;
             // A host tier's slots are allocated in its claim as each backs,
@@ -167,12 +186,15 @@ impl ServedBank {
             match target.holding {
                 BankHolding::Host if served.bank.plan.host_slots > 0 => {}
                 holding => {
-                    let reclaim = served.bank.cache.reclaim_for(holding);
                     let kind = super::cache::BankCache::cache_kind(holding);
-                    served.bank.cache.hold(holding, recorded.carve(&store, CommittedKind::Backing(crate::memory::ledger::PoolClass::Records), above).into_backed_cache(kind, reclaim));
+                    for (store, part) in carve(CommittedKind::Backing(crate::memory::ledger::PoolClass::Records), above) {
+                        let reclaim = served.bank.cache.reclaim_for(holding, &store);
+                        served.bank.cache.hold(holding, part.into_backed_cache(kind, reclaim));
+                    }
                 }
             }
         }
+        served.bank.place_cache();
 
         Ok(Self { _floors: floors, ..served })
     }
@@ -585,6 +607,11 @@ impl ElasticBank for ServedBank {
         let mut targets = vec![HoldingTarget {
             holding: BankHolding::Experts,
             tier: self.storage(BankHolding::Experts)?,
+            continues: self.bank.continues().map(|store| {
+                let above = counts.resident_charge(at).saturating_sub(counts.resident_charge(floor));
+                let there = self.bank.holding_in(&store).min(above);
+                (store, there)
+            }),
             at,
             owed: owed_for(BankHolding::Experts, self.above_floor(BankHolding::Experts, at)?, bank_block),
             shape: BankShape::new(bank_block, floor, plan.ceiling, plan.ceiling),
@@ -604,6 +631,7 @@ impl ElasticBank for ServedBank {
             targets.push(HoldingTarget {
                 holding: BankHolding::Host,
                 tier: self.storage(BankHolding::Host)?,
+                continues: None,
                 at: host,
                 owed: owed_for(BankHolding::Host, self.above_floor(BankHolding::Host, host)?, host_block),
                 shape: BankShape::host(host_block, ceiling, bound, plan.whole_at(at)),
@@ -620,6 +648,7 @@ impl ElasticBank for ServedBank {
             targets.push(HoldingTarget {
                 holding,
                 tier,
+                continues: None,
                 at: records,
                 owed: owed_for(holding, self.above_floor(holding, records)?, block.held),
                 shape: BankShape::new(block.held, table_floor, ceiling, ceiling),
@@ -684,7 +713,18 @@ impl ElasticBank for ServedBank {
         let from = self.holding_charge(holding, at)?;
         let bytes = self.holding_charge(holding, to)? - from;
         let ledger = ledgers.of(tier);
-        let Ok(claim) = ledger.change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, bytes)) else {
+        let backing = |ledger: &crate::memory::ledger::Ledger| {
+            ledger.change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, bytes))
+        };
+        // Where its records continue into a second store (an APU's host RAM
+        // past its carve-out), a growth its tier's store has no room for is
+        // the second's, as its blocks land there: admitted by that store's
+        // room, host RAM's boundary among it.
+        let continues = match holding {
+            BankHolding::Experts => self.bank.continues().and_then(|store| ledgers.keeping(&store).cloned()),
+            _ => None,
+        };
+        let Ok(claim) = backing(ledger).or_else(|short| continues.as_ref().map_or(Err(short), backing)) else {
             return Ok(BankStep::Deferred);
         };
         // Held before the growth begins: each slot's backing is charged to
@@ -734,6 +774,7 @@ impl ElasticBank for ServedBank {
             if let BankResized::Grown { holding, .. } = *resized {
                 self.bank.cache.fit(holding, self.above_floor(holding, self.size(holding))?);
             }
+            self.bank.place_cache();
         }
         Ok(finished)
     }

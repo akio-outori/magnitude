@@ -218,6 +218,31 @@ pub(crate) fn with_mtp_head(mut definition: ModelDefinition) -> ModelDefinition 
     definition
 }
 
+/// `definition` with an MTP head ([`with_mtp_head`]) whose feed-forward is
+/// the target's first routed one, as Qwen3.8-Flash-Next's and GLM-5.3-Flash's
+/// heads route: the target's routed operator in the head's own form, its
+/// norm in and its residual out, as the head's single residual takes it
+/// (a target's hyper-connection mix and scatter are its streams' alone).
+#[cfg(test)]
+pub(crate) fn with_routed_mtp_head(definition: ModelDefinition) -> ModelDefinition {
+    let mut definition = with_mtp_head(definition);
+    let routed = definition.decoder.blocks[0].sublayers[1].op.clone();
+    assert!(matches!(routed, Operator::RoutedFfn(_)), "the target's first block's second sublayer is routed");
+    definition.head.as_mut().expect("an MTP head").blocks[0].blocks[0].sublayers[1].op = routed;
+    definition
+}
+
+/// [`streamed_experts_manifest`] of a [`with_routed_mtp_head`] definition
+/// with its expert stacks stored as Q4_0 (18 bytes a 32-element block): no
+/// wider than a head's routed experts are narrowed to on import
+/// (`narrow_head_routed_experts`), so the head's stacks stay as stored and
+/// stream as raw records beside the target's.
+#[cfg(test)]
+pub(crate) fn routed_head_manifest(definition: &ModelDefinition) -> PackageManifest {
+    let stacks = expert_stacks(definition).into_iter().flatten().collect::<Vec<_>>();
+    relaid_manifest(stored_table_manifest(definition), &stacks, Encoding::Q4_0, 18)
+}
+
 pub(crate) fn fixture_manifest(definition: &ModelDefinition) -> PackageManifest {
     let decoder = &definition.decoder;
     let head = definition.head.as_ref().map_or_else(Vec::new, |head| {

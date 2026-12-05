@@ -29,7 +29,7 @@ mod tests;
 
 pub use gather::DiscoveryError;
 pub use host::{
-    host_sample, ColdPages, Counted, Harm, HostSample, Lag, OwnReclaimed, PressureLevel, Supply,
+    device_memory_left, host_sample, ColdPages, Counted, Harm, HostSample, Lag, OwnReclaimed, PressureLevel, Supply,
     WiredFigures, WiredLimit,
 };
 pub use inventory::Inventory;

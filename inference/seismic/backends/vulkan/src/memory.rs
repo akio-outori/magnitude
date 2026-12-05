@@ -41,7 +41,22 @@ const MINIMUM_ALIGNMENT: u64 = 16;
 pub struct MemoryStores {
     pub kinds: Vec<(u32, Arc<dyn Store>)>,
     pub host: Arc<dyn Store>,
+    /// What the device's own memory has left as its kernel driver counts
+    /// it, read at the device's PCI location, where the opener reads one
+    /// ([`OwnLeft`]).
+    pub own_left: Option<OwnLeft>,
 }
+
+/// What a device's own memory has left as its kernel driver counts it, read
+/// at the device's PCI location (amdgpu's `mem_info_vram_total` less
+/// `mem_info_vram_used`); None where the driver reports no such figure. A
+/// device-local heap's budget is the Vulkan driver's split of what it
+/// grants, which need not show the device's own memory full: RADV's
+/// device-local heap on an APU spans its carve-out and a share of GTT, and
+/// amdgpu places a memory object asked of its own memory in GTT, silently,
+/// when that memory is full. So a block of a device-local type is placed
+/// truthfully only where this figure admits it too ([`Memory::block`]).
+pub type OwnLeft = Arc<dyn Fn(seismic_topology::PciLocation) -> Option<u64> + Send + Sync>;
 
 impl MemoryStores {
     /// The store of `kind`. The opener names a store for every kind its
@@ -392,6 +407,9 @@ pub(crate) struct Memory {
     /// The heaps of the device's own memory, whose usage its memory budget
     /// reads.
     device_heaps: Vec<u32>,
+    /// Where the kernel driver's count of the device's own memory is read
+    /// (`MemoryStores::own_left`).
+    location: Option<seismic_topology::PciLocation>,
     /// The non-device-local heap that discrete `Contract::Shared` host-tier
     /// pool blocks allocate from, when distinct from `device_heaps`.
     host_tier_heap: Option<u32>,
@@ -622,6 +640,7 @@ impl Memory {
             staging_memory_type_bits,
             families,
             device_heaps: info.allocation.device_heaps.clone(),
+            location: info.pci,
             host_tier_heap,
             block_cap,
             max_allocation: info.limits.max_allocation_bytes,
@@ -834,10 +853,14 @@ impl Memory {
     /// remainder is charged to the store's own entry; otherwise the whole block
     /// is charged to the store's own entry
     /// ([`seismic_compiler::blocks::charge_block`]). A passable type is passed
-    /// over when its heap's budget cannot hold the allocation or its heap
+    /// over when its heap's room ([`heap_room`]: its budget, and on a
+    /// device-local heap what the kernel driver counts left of the device's
+    /// own memory, [`Self::own_left`]) cannot hold the allocation or its heap
     /// refuses the block, and a non-dedicated block holds only the allocation
-    /// where its heap's budget cannot hold the grown slab (including on
-    /// `pool.last`).
+    /// where that room cannot hold the grown slab (including on
+    /// `pool.last`). A device-local `pool.last` the driver counts no room in
+    /// is refused (`ExecutionError::AllocationCapacity`), never placed
+    /// elsewhere behind its type.
     fn create(
         &self,
         device: &ash::Device,
@@ -885,9 +908,14 @@ impl Memory {
                 }
             }
         };
-        for candidate in &pool.passable {
+        let own_left = self.own_left(stores);
+        let room_of = |candidate: &PoolType| {
             let heap = budgets[candidate.heap as usize];
-            let room = heap.budget.saturating_sub(heap.usage);
+            let device_local = self.layout.heaps[candidate.heap as usize].device_local;
+            heap_room(heap.budget, heap.usage, own_left.filter(|_| device_local))
+        };
+        for candidate in &pool.passable {
+            let room = room_of(candidate);
             if least > room {
                 continue;
             }
@@ -902,8 +930,13 @@ impl Memory {
                 Err(error) => return Err(error),
             }
         }
-        let heap = budgets[pool.last.heap as usize];
-        let room = heap.budget.saturating_sub(heap.usage);
+        let room = room_of(&pool.last);
+        // A device-local type its kernel driver counts no room in would be
+        // placed elsewhere behind its type: refused, so the allocation
+        // passes to its placement's next store.
+        if self.layout.heaps[pool.last.heap as usize].device_local && own_left.is_some_and(|left| least > left) {
+            return Err(ExecutionError::AllocationCapacity { required: least.into(), available: room });
+        }
         let holding = charge(&pool.last, room)?;
         create_block(self, device, pool.last, dedicated, shader_addressable, holding)
     }
@@ -936,18 +969,50 @@ impl Memory {
             .and_then(|heap| self.non_device_local_block_room(heap))
     }
 
+    /// Live room for one more memory object on device-local `heap`: what
+    /// its budget leaves ([`heap_room`]), within what the device's own
+    /// memory has left as its kernel driver counts it ([`Self::own_left`],
+    /// where it reads one). None for a heap that is not device-local.
+    fn device_local_block_room(&self, heap: u32, stores: &MemoryStores) -> Option<u64> {
+        if !self.layout.heaps[heap as usize].device_local {
+            return None;
+        }
+        let budget = crate::device::heap_budgets(&self.instance, self.physical)[heap as usize];
+        Some(heap_room(budget.budget, budget.usage, self.own_left(stores)))
+    }
+
+    /// What the device's own memory has left as its kernel driver counts it,
+    /// where the opener reads it ([`MemoryStores::own_left`]) at the
+    /// device's PCI location.
+    fn own_left(&self, stores: &MemoryStores) -> Option<u64> {
+        stores.own_left.as_ref().zip(self.location).and_then(|(left, location)| left(location))
+    }
+
     /// A block of its own of `bytes` of memory type `kind`, charged exactly
     /// to `entry` before its memory is allocated, and freed when its range
-    /// drops (`Device::allocate_block`, which zeroes it).
+    /// drops (`Device::allocate_block`, which zeroes it). Refused
+    /// (`ExecutionError::AllocationCapacity`) where its heap has no room for
+    /// it now: a device-local heap where its budget, or its device's own
+    /// memory as the kernel driver counts it ([`Self::own_left`]), leaves less than
+    /// the block ([`Self::device_local_block_room`]), so a block of a
+    /// device-local type lies in the device's own memory, never placed
+    /// elsewhere by the driver behind its type; a discrete device's GTT heap
+    /// past its submission headroom ([`Self::non_device_local_block_room`]).
+    /// The caller passes the block on to its next kind
+    /// (`allocate_across_kinds`).
     pub(crate) fn block(
         &self,
         device: &ash::Device,
         kind: u32,
         bytes: u64,
         entry: &Arc<dyn Entry>,
+        stores: &MemoryStores,
     ) -> Result<Range, ExecutionError> {
         let (bytes, pool) = self.own_block(kind, bytes)?;
-        if let Some(available) = self.non_device_local_block_room(pool.heap) {
+        let room = self
+            .non_device_local_block_room(pool.heap)
+            .or_else(|| self.device_local_block_room(pool.heap, stores));
+        if let Some(available) = room {
             let required = bytes.max(self.least_object);
             if required > available {
                 return Err(ExecutionError::AllocationCapacity {
@@ -1144,6 +1209,16 @@ fn non_device_local_block_room(
     effective_budget
         .saturating_sub(reserve)
         .saturating_sub(effective_usage)
+}
+
+/// What a heap has room for now: its budget less its usage
+/// (`VK_EXT_memory_budget`), within what the device's own memory has left as
+/// its kernel driver counts it (`own_left`), where that is read. The one
+/// room a new block of a heap is judged by, a pool's slab
+/// ([`Memory::create`]) and a block of its own ([`Memory::block`]) alike.
+fn heap_room(budget: u64, usage: u64, own_left: Option<u64>) -> u64 {
+    let room = budget.saturating_sub(usage);
+    own_left.map_or(room, |left| room.min(left))
 }
 
 /// Excess bytes to trim from a non-dedicated pool block charge when its heap's
@@ -1662,6 +1737,24 @@ mod tests {
         assert_eq!(trim_for_room(512 * MIB, 4 * MIB, 0, false), 508 * MIB);
         // Dedicated block: never trimmed.
         assert_eq!(trim_for_room(512 * MIB, 512 * MIB, 128 * MIB, true), 0);
+    }
+
+    /// A heap's room is its budget less its usage, within what the kernel
+    /// driver counts left of the device's own memory: RADV's device-local
+    /// heap on a Strix Halo with a 64 GiB carve-out reports 90.6 GB (the
+    /// carve-out and a share of GTT) and a budget from all of it, so with
+    /// the carve-out full it still reads tens of GB of room, which amdgpu
+    /// would place in GTT behind the device-local type.
+    #[test]
+    fn heap_room_is_the_budget_left_within_the_drivers_own_memory_left() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(heap_room(84 * GIB, 64 * GIB, None), 20 * GIB);
+        assert_eq!(heap_room(84 * GIB, 64 * GIB, Some(0)), 0);
+        assert_eq!(heap_room(84 * GIB, 60 * GIB, Some(4 * GIB)), 4 * GIB);
+        // The budget binds where it leaves less than the driver's figure.
+        assert_eq!(heap_room(84 * GIB, 83 * GIB, Some(4 * GIB)), GIB);
+        // A usage past the budget leaves none.
+        assert_eq!(heap_room(8 * GIB, 9 * GIB, None), 0);
     }
 
     #[test]

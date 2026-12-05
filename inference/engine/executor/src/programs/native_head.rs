@@ -3574,13 +3574,11 @@ mod composition_tests {
     #[test]
     fn banked_head_with_fronts_omits_target_guesses_port() {
         use crate::planning::fixtures::{
-            qwen4exp_fixture_definition_of, streamed_experts_manifest, with_mtp_head,
+            qwen4exp_fixture_definition_of, routed_head_manifest, with_routed_mtp_head,
         };
-        let mut definition = with_mtp_head(qwen4exp_fixture_definition_of(3, 128));
-        let target_routed = definition.decoder.blocks[0].sublayers[1].clone();
-        definition.head.as_mut().unwrap().blocks[0].blocks[0].sublayers[1] = target_routed;
+        let definition = with_routed_mtp_head(qwen4exp_fixture_definition_of(3, 128));
 
-        let manifest = streamed_experts_manifest(&definition);
+        let manifest = routed_head_manifest(&definition);
         let backend = BackendName::Cuda;
         let layout = crate::resident_layout(crate::ExecutionPath::Native, backend);
         let method = crate::PlannedMethod::Mtp {

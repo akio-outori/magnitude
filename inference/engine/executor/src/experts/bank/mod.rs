@@ -513,7 +513,13 @@ impl ExpertBank {
                 .ok_or_else(|| DomainError::invariant(format!("the {tier:?} pool's contract places in no store")))
                 .and_then(identity)
         };
-        charge(pooled(BankTier::Bank)?, self.charged());
+        // Records that continue into a second store (an APU's host RAM past
+        // its carve-out) are charged there as their granules lie.
+        let beyond = self.continues().map(|store| (self.holding_in(&store).min(self.charged()), store));
+        charge(pooled(BankTier::Bank)?, self.charged() - beyond.as_ref().map_or(0, |(bytes, _)| *bytes));
+        if let Some((bytes, store)) = beyond {
+            charge(store, bytes);
+        }
         if self.host.is_some() {
             charge(pooled(BankTier::Host)?, self.host_charged());
         }

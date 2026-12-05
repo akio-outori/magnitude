@@ -9,7 +9,7 @@
 //! bank keeps of it, the served bank's and a test's alike.
 
 use crate::domain::{BankHolding, BankResized};
-use crate::memory::ledger::{CacheKind, CacheReclaimer, Cached, Changes, Claim, DeviceLedgers, Reclaim, Value};
+use crate::memory::ledger::{CacheKind, CacheReclaimer, Cached, Changes, Claim, DeviceLedgers, Ledger, Reclaim, Value};
 use crate::planning::BankTier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,9 +23,16 @@ pub(crate) struct BankCache {
     growing: Mutex<Vec<Growing>>,
     /// What each holding owes claims that took its cache ([`Self::owed`]).
     owed: Mutex<Vec<(BankHolding, u64)>>,
-    /// Synchronous reclaimers for each tier's bank cache entries, owned here
-    /// (each holding only a weak reference to `ExpertBank`, so no cycle).
-    reclaimers: Mutex<[Option<Arc<dyn CacheReclaimer>>; 2]>,
+    /// Synchronous reclaimers for each tier's bank cache entries, one for
+    /// each store its records lie in, owned here (each holding only a weak
+    /// reference to `ExpertBank`, so no cycle): a store's demand returns its
+    /// own blocks.
+    reclaimers: Mutex<[Vec<(seismic::StoreIdentity, Arc<dyn CacheReclaimer>)>; 2]>,
+    /// The ledgers of the experts' records where they continue from their
+    /// tier's store into a second (an APU's carve-out, then host RAM):
+    /// their tier's and the second's, which their cache is held in as
+    /// their granules lie ([`Self::place`]).
+    spans: Mutex<Option<(Ledger, Ledger)>>,
     /// Synchronous reclaimers for each held auxiliary table (`BankHolding::Table`),
     /// indexed by table index (weak refs only, so no cycle).
     table_reclaimers: Mutex<Vec<Option<Arc<dyn CacheReclaimer>>>>,
@@ -112,18 +119,22 @@ impl BankCache {
             value: Mutex::new(Value::NONE),
             growing: Mutex::default(),
             owed: Mutex::default(),
-            reclaimers: Mutex::new([None, None]),
+            reclaimers: Mutex::new([Vec::new(), Vec::new()]),
+            spans: Mutex::new(None),
             table_reclaimers: Mutex::default(),
             host_opened: AtomicBool::new(false),
             changes,
         }
     }
 
-    /// Install `reclaimer` for `tier` before any cache entry of `tier` is
-    /// created, so every `Bank` cache entry carries its [`Reclaim::Backed`]
-    /// reclaimer from creation.
-    pub(crate) fn set_reclaimer(&self, tier: BankTier, reclaimer: Arc<dyn CacheReclaimer>) {
-        self.reclaimers.lock().expect("bank reclaimers")[tier.index()] = Some(reclaimer);
+    /// Install `reclaimer` for `tier`'s records in `store` before any cache
+    /// entry of `tier` is created there, so every `Bank` cache entry carries
+    /// its [`Reclaim::Backed`] reclaimer from creation.
+    pub(crate) fn set_reclaimer(&self, tier: BankTier, store: seismic::StoreIdentity, reclaimer: Arc<dyn CacheReclaimer>) {
+        let mut reclaimers = self.reclaimers.lock().expect("bank reclaimers");
+        let of = &mut reclaimers[tier.index()];
+        of.retain(|(held, _)| *held != store);
+        of.push((store, reclaimer));
     }
 
     /// Install `reclaimer` for stored table `table` (`BankHolding::Table`) so
@@ -141,14 +152,16 @@ impl BankCache {
     /// with the tier's installed reclaimer for `Experts`/`Host`, and the
     /// table's installed reclaimer for `Table` (falling back to `Deferred` in
     /// unit tests without tables).
-    pub(crate) fn reclaim_for(&self, holding: BankHolding) -> Reclaim {
+    pub(crate) fn reclaim_for(&self, holding: BankHolding, store: &seismic::StoreIdentity) -> Reclaim {
         match holding {
             BankHolding::Experts | BankHolding::Host => {
                 let tier = Self::tier_of(holding).expect("Experts/Host have a BankTier");
                 let guard = self.reclaimers.lock().expect("bank reclaimers");
                 let reclaimer = guard[tier.index()]
-                    .as_ref()
-                    .unwrap_or_else(|| panic!("invariant violated: {tier:?} bank cache created before its reclaimer was installed"));
+                    .iter()
+                    .find(|(of, _)| of == store)
+                    .map(|(_, reclaimer)| reclaimer)
+                    .unwrap_or_else(|| panic!("invariant violated: {tier:?} bank cache created in {store:?} before its reclaimer was installed"));
                 Reclaim::Backed(Arc::downgrade(reclaimer))
             }
             BankHolding::Table { table } => {
@@ -175,7 +188,7 @@ impl BankCache {
                     !self.host_opened.swap(true, Ordering::AcqRel),
                     "invariant violated: a host tier's backing opened twice"
                 );
-                let reclaim = self.reclaim_for(BankHolding::Host);
+                let reclaim = self.reclaim_for(BankHolding::Host, &claim.store());
                 let cached = self.changes.back(|_| claim.into_backed_cache(CacheKind::Bank, reclaim));
                 self.hold(BankHolding::Host, cached);
             }
@@ -191,14 +204,92 @@ impl BankCache {
     ///
     /// # Panics
     /// Where either does not hold.
-    pub(crate) fn served_on(&self, ledgers: &DeviceLedgers, host_slots: u64) {
+    pub(crate) fn served_on(&self, ledgers: &DeviceLedgers, host_slots: u64, continues: Option<&seismic::StoreIdentity>) {
         assert!(Arc::ptr_eq(&self.changes, ledgers.changes()), "invariant violated: a bank served on ledgers of another scope than it opened on");
+        *self.spans.lock().expect("bank spans") = continues.map(|store| {
+            let beside = ledgers.keeping(store).unwrap_or_else(|| panic!("invariant violated: a bank's records continue into {store:?}, a store its ledgers do not keep"));
+            (ledgers.of(BankTier::Bank).clone(), beside.clone())
+        });
         let host_opened = self.host_opened.load(Ordering::Acquire);
         if host_slots > 0 {
             assert!(host_opened, "invariant violated: a host tier served without its backing opened");
         } else {
             assert!(!host_opened, "invariant violated: a bank without host slots served with a host backing opened");
         }
+    }
+
+    /// Of the two stores the experts' records span ([`Self::served_on`]),
+    /// the one whose holdings exceed its limit the more
+    /// (`Estimate::excess`): what a shrink relieves, whose blocks it
+    /// returns, moving its live granules into those the shrink freed in the
+    /// other. So host RAM's pressure on an APU's bank returns host RAM and
+    /// never its carve-out, whichever records the shrink evicted. None
+    /// where the records lie in one store, or neither store is over.
+    pub(crate) fn pressed(&self) -> Option<seismic::StoreIdentity> {
+        let (home, other) = self.spans.lock().expect("bank spans").clone()?;
+        crate::memory::ledger::pressed([&home, &other])
+    }
+
+    /// Hold the experts' cache where their granules lie, where their records
+    /// span two stores ([`Self::served_on`]): `beside` bytes of it in the
+    /// second store (what the records hold there, at most the cache), the
+    /// rest in their tier's. Each store's ledger then counts exactly what
+    /// the bank holds in it, so each store's pressure reaches the bank's
+    /// part there alone. What moves is let go in one store and held in the
+    /// other's granules, which it holds already as its pool's spare there:
+    /// the total held never changes. None where the records lie in one
+    /// store.
+    pub(crate) fn place(&self, beside: u64) {
+        let Some((home, other)) = self.spans.lock().expect("bank spans").clone() else {
+            return;
+        };
+        let holding = BankHolding::Experts;
+        let (home_store, other_store) = (home.store(), other.store());
+        let (total, there) = {
+            let held = self.held.lock().expect("bank cache");
+            let of = |store: &seismic::StoreIdentity| {
+                held.iter().filter(|(of, cached)| *of == holding && cached.store() == *store).map(|(_, cached)| cached.bytes()).sum::<u64>()
+            };
+            (of(&home_store) + of(&other_store), of(&other_store))
+        };
+        let target = beside.min(total);
+        let (from, to, bytes) = match target.cmp(&there) {
+            std::cmp::Ordering::Equal => return,
+            std::cmp::Ordering::Greater => ((&home_store, &home), (&other_store, &other), target - there),
+            std::cmp::Ordering::Less => ((&other_store, &other), (&home_store, &home), there - target),
+        };
+        let cut = self.cut_in(holding, from.0, bytes);
+        let moved = cut.iter().map(Cached::bytes).sum::<u64>();
+        self.drop_pruned(cut);
+        let held = self.changes.back(|_| {
+            to.1.cache(Self::cache_kind(holding), moved, self.reclaim_for(holding, to.0))
+                .or_else(|_| from.1.cache(Self::cache_kind(holding), moved, self.reclaim_for(holding, from.0)))
+        });
+        match held {
+            Ok(cached) => self.hold(holding, cached),
+            Err(short) => panic!("invariant violated: a bank's {moved} bytes held in neither store they lie between: {short:?}"),
+        }
+    }
+
+    /// Cut `bytes` of `holding`'s pieces in `store`, the latest first: the
+    /// pieces cut, to be let go.
+    fn cut_in(&self, holding: BankHolding, store: &seismic::StoreIdentity, bytes: u64) -> Vec<Cached> {
+        let mut held = self.held.lock().expect("bank cache");
+        let mut left = bytes;
+        let mut cut = Vec::new();
+        while left > 0 {
+            let Some(at) = held.iter().rposition(|(of, cached)| *of == holding && cached.store() == *store && cached.bytes() > 0) else {
+                break;
+            };
+            let has = held[at].1.bytes();
+            let less = left.min(has);
+            match less == has {
+                true => cut.push(held.remove(at).1),
+                false => cut.push(held[at].1.split(less, Self::cache_kind(holding))),
+            }
+            left -= less;
+        }
+        cut
     }
 
     /// The changes of the scope it holds its cache in.
@@ -308,7 +399,7 @@ impl BankCache {
     pub(crate) fn grow(&self, holding: BankHolding, claim: Claim) {
         let backing = match Self::tier_of(holding) {
             Some(_) => {
-                let reclaim = self.reclaim_for(holding);
+                let reclaim = self.reclaim_for(holding, &claim.store());
                 let cached = self.changes.back(|_| claim.into_backed_cache(CacheKind::Bank, reclaim));
                 let value = *self.value.lock().expect("bank cache value");
                 cached.value(value);
@@ -478,7 +569,7 @@ impl BankCache {
                     let cache = match growing.backing {
                         GrowingBacking::Cached(cached) => cached,
                         GrowingBacking::Claim(claim) => {
-                            let reclaim = self.reclaim_for(holding);
+                            let reclaim = self.reclaim_for(holding, &claim.store());
                             self.changes.back(|_| claim.into_backed_cache(Self::cache_kind(holding), reclaim))
                         }
                     };
@@ -582,8 +673,8 @@ mod tests {
 
     fn cache_with_reclaimers(changes: Arc<Changes>) -> BankCache {
         let cache = BankCache::new(changes);
-        cache.set_reclaimer(BankTier::Bank, Arc::new(NoopReclaimer));
-        cache.set_reclaimer(BankTier::Host, Arc::new(NoopReclaimer));
+        cache.set_reclaimer(BankTier::Bank, seismic::StoreIdentity::HostRam, Arc::new(NoopReclaimer));
+        cache.set_reclaimer(BankTier::Host, seismic::StoreIdentity::HostRam, Arc::new(NoopReclaimer));
         cache
     }
 
@@ -597,7 +688,7 @@ mod tests {
         let claim = ledgers.host().change(|keeping| ledgers.host().backing(&keeping.claims(), crate::memory::ledger::PoolClass::Records, 8 * GB)).expect("room");
         let cache = cache_with_reclaimers(scope.changes().clone());
         cache.open_host(4, Some(claim));
-        cache.served_on(&ledgers, 4);
+        cache.served_on(&ledgers, 4, None);
         assert_eq!(ledgers.host().estimate().cache_of(CacheKind::Bank), 8 * GB);
     }
 
@@ -624,7 +715,7 @@ mod tests {
         let (opened, served) = (Ledgers::new(), Ledgers::new());
         let cache = cache_with_reclaimers(opened.changes().clone());
         cache.open_host(0, None);
-        cache.served_on(&device_ledgers(&served), 0);
+        cache.served_on(&device_ledgers(&served), 0, None);
     }
 
     #[test]
@@ -721,7 +812,7 @@ mod tests {
         let cache = cache_with_reclaimers(scope.changes().clone());
         cache.open_host(4, Some(claim));
         assert_eq!(cache.held.lock().unwrap().len(), 0, "0-byte host backing is not retained in held");
-        cache.served_on(&ledgers, 4);
+        cache.served_on(&ledgers, 4, None);
         assert_eq!(ledgers.host().estimate().cache_of(CacheKind::Bank), 0);
     }
 
@@ -736,7 +827,7 @@ mod tests {
         cache.open_host(4, Some(claim));
         cache.fit(BankHolding::Host, 0);
         assert_eq!(cache.held.lock().unwrap().len(), 0, "reclaim to floor empties held");
-        cache.served_on(&ledgers, 4);
+        cache.served_on(&ledgers, 4, None);
         assert_eq!(ledgers.host().estimate().cache_of(CacheKind::Bank), 0);
     }
 
@@ -747,7 +838,7 @@ mod tests {
         let ledgers = device_ledgers(&scope);
         let cache = cache_with_reclaimers(scope.changes().clone());
         cache.open_host(0, None);
-        cache.served_on(&ledgers, 4);
+        cache.served_on(&ledgers, 4, None);
     }
 
     #[test]

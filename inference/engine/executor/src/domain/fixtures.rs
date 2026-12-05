@@ -817,6 +817,13 @@ pub fn shrink_settled<F: ProgramFamily>(domain: &mut ExecutorDomain<F>, bindings
         },
         super::state::SlotRelease::None | super::state::SlotRelease::Running => 0,
     };
+    // The state pools return their blocks once the fences pinning them
+    // signal: at once where nothing is in flight (CPU), later on a GPU.
+    // Settled is once every one is returned and dropped to the driver.
+    while domain.releasing_slots() || domain.state_pools().any(|pool| pool.owed() > 0 || pool.releasing()) {
+        domain.advance_state_pool_release();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     shrunk.state.returned + slots
 }
 
@@ -1282,7 +1289,7 @@ impl crate::memory::ledger::CacheReclaimer for FakeBankReclaimer {
                     let returned = self
                         .slots
                         .pool()
-                        .return_freed(drop_slots * row)
+                        .return_freed_sync(drop_slots * row)
                         .map_err(|error| ReclaimError::Invariant(error.to_string()))?;
                     cache.fit(crate::BankHolding::Experts, to.saturating_sub(1) * row);
                     Ok(returned)
@@ -1315,6 +1322,7 @@ impl FakeBank {
         for tier in [crate::planning::BankTier::Bank, crate::planning::BankTier::Host] {
             cache.set_reclaimer(
                 tier,
+                seismic::StoreIdentity::HostRam,
                 Arc::new(FakeBankReclaimer {
                     slots: Arc::clone(&slots),
                     host: Arc::clone(&host),
@@ -1357,6 +1365,19 @@ impl FakeBank {
         committed: u64,
     ) {
         let ledger = ledgers.of(crate::planning::BankTier::Bank);
+        // Each tier reclaims in the store its ledger keeps.
+        for tier in [crate::planning::BankTier::Bank, crate::planning::BankTier::Host] {
+            self.cache.set_reclaimer(
+                tier,
+                ledgers.of(tier).store(),
+                Arc::new(FakeBankReclaimer {
+                    slots: Arc::clone(&self.slots),
+                    host: Arc::clone(&self.host),
+                    cache: Arc::downgrade(&self.cache),
+                    tier,
+                }),
+            );
+        }
         // A host tier's slots are charged to its store's pool entry: the
         // device store's own on unified memory.
         let mut pools = vec![device_pool];
@@ -1372,7 +1393,7 @@ impl FakeBank {
             .cache(
                 crate::memory::ledger::CacheKind::Bank,
                 above,
-                self.cache.reclaim_for(crate::BankHolding::Experts),
+                self.cache.reclaim_for(crate::BankHolding::Experts, &ledger.store()),
             )
             .expect("the fixture's ledger holds its bank");
         self.cache.hold(crate::BankHolding::Experts, cache);
@@ -1406,6 +1427,17 @@ impl FakeBank {
     /// `steps` of the bank's run from now.
     pub fn running_steps(&self, steps: usize) {
         self.steps.store(steps, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Wait until every block the bank's pool returned has dropped to the
+    /// driver: a GPU drops each once the flight that read it ends, after the
+    /// shrink that returned it reported (`seismic::Pool::releasing`); a CPU
+    /// at once.
+    pub fn settle(&self) {
+        let pool = self.slots.pool();
+        while pool.releasing() || pool.owed() > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     /// Take an installed shrink's release now, as the bank's resize thread
@@ -1609,6 +1641,7 @@ impl ElasticBank for FakeBank {
         let mut targets = vec![HoldingTarget {
             holding: crate::BankHolding::Experts,
             tier: crate::planning::BankTier::Bank,
+            continues: None,
             at,
             owed: self.cache.owed(crate::BankHolding::Experts, at.saturating_sub(1) * unit),
             shape: BankShape::new(unit, 1, rows, rows),
@@ -1618,6 +1651,7 @@ impl ElasticBank for FakeBank {
             targets.push(HoldingTarget {
                 holding: crate::BankHolding::Host,
                 tier: crate::planning::BankTier::Host,
+                continues: None,
                 at: self.host.load(std::sync::atomic::Ordering::Relaxed),
                 owed: self.cache.owed(crate::BankHolding::Host, self.host.load(std::sync::atomic::Ordering::Relaxed)),
                 shape: BankShape::new(1, 0, self.host_ceiling, self.host_ceiling),

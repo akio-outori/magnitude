@@ -262,6 +262,21 @@ pub(crate) fn carve_out(sys: &impl Sys, location: PciLocation) -> Option<u64> {
     sys.text(Path::new(&path))?.trim().parse::<u64>().ok().filter(|bytes| *bytes > 0)
 }
 
+/// What the memory the firmware sets aside for the amdgpu device at
+/// `location` has left now, as the kernel driver counts it:
+/// `mem_info_vram_total` less `mem_info_vram_used`, every process's use and
+/// the driver's own included. `None` where either file is absent, refused or
+/// unparsable, or the device has none.
+pub(crate) fn own_memory_left(sys: &impl Sys, location: PciLocation) -> Option<u64> {
+    let PciLocation { domain, bus, device } = location;
+    let read = |file: &str| {
+        let path = format!("/sys/bus/pci/devices/{domain:04x}:{bus:02x}:{device:02x}.0/{file}");
+        sys.text(Path::new(&path))?.trim().parse::<u64>().ok()
+    };
+    let total = read("mem_info_vram_total").filter(|bytes| *bytes > 0)?;
+    Some(total.saturating_sub(read("mem_info_vram_used")?))
+}
+
 /// The PCI function's `numa_node` (`crate::processors::device_node`): that
 /// node where it is one (0 or more); no preference ([`HostNode::Any`]) where
 /// it is `-1` (firmware giving no proximity, a single-node host), absent

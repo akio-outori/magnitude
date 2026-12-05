@@ -236,6 +236,7 @@ impl Os {
                     None => Some(0),
                 },
             },
+            swapped_out: None,
             own_reclaimed: self.reports_reclaimed.then_some(seismic::OwnReclaimed {
                 bytes: self.swapped - self.unreported,
                 stored: if self.reports_stored { self.own_stored } else { 0 },
@@ -1401,6 +1402,57 @@ fn non_pooled_cache_without_open_pool_reads_and_relieves_under_pressure() {
     );
 
     drop((graph_slots, drafter, load));
+}
+
+/// A records pool's block no claim holds (a bank's growth spilling from an
+/// APU's carve-out into host RAM) is cache, and the boundary B bounds it as
+/// it bounds every cache: refused past B, so a growth never takes the store
+/// past what its next reading releases at once; admitted again once B lifts.
+#[test]
+fn unclaimed_records_blocks_stay_within_the_boundary() {
+    let mut os = Os::new();
+    os.hot = 53 * GB;
+    os.cache = 0;
+    let now = Arc::new(Lock::new(Instant::now()));
+    let clock = now.clone();
+    let scope = Ledgers::scripted(move || *clock.lock().expect("the clock"));
+    let ledger = scope.ledger(seismic::StoreIdentity::HostRam, super::tests::shape());
+    let tick = |os: &mut Os, ms: u64| {
+        *now.lock().expect("the clock") += Duration::from_millis(ms);
+        read(&ledger, os, *now.lock().expect("the clock"));
+    };
+    tick(&mut os, 0);
+    let weights = 2 * GB;
+    let load = ledger.change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, weights)).expect("load fits");
+    ledger.change(|_| { let entry = load.entry(); entry.take(&entry.change(), weights, Wiring::Pageable) }).expect("load allocated");
+    os.grow(*now.lock().expect("the clock"), weights, Wiring::Pageable);
+    let drafter_bytes = 64 * MB;
+    let drafter = ledger.cached(CacheKind::Drafter, drafter_bytes).expect("drafter fits");
+    os.grow(*now.lock().expect("the clock"), drafter_bytes, Wiring::Pageable);
+    tick(&mut os, 100);
+    os.pressure = seismic::PressureLevel::Warn;
+    ledger.pressure_event();
+    tick(&mut os, 100);
+    let cap = ledger.estimate().cap().expect("pressure sets B");
+    assert!(ledger.estimate().held_now() >= cap);
+
+    let block = 32 * MB;
+    let records = ledger.pool_block(PoolClass::Records, std::num::NonZeroU64::new(block).unwrap()).blocks;
+    let refused = ledger.change(|_| records.take(&records.change(), block, Wiring::Pageable));
+    assert!(refused.is_err(), "a records block past B is refused: {refused:?}");
+
+    // Pressure clears and others release 1 GiB: B lifts, and the block fits.
+    os.pressure = seismic::PressureLevel::Normal;
+    os.hot = os.hot.saturating_sub(GB);
+    for _ in 0..4 {
+        tick(&mut os, SNAPSHOT_MS);
+    }
+    let estimate = ledger.estimate();
+    assert!(estimate.cap().is_none_or(|cap| cap >= estimate.held_now() + block), "B lifted: {:?}", estimate.cap());
+    ledger.change(|_| records.take(&records.change(), block, Wiring::Pageable)).expect("a records block within B is admitted");
+    ledger.change(|_| records.freed(&records.change(), block, Wiring::Pageable));
+
+    drop((drafter, load));
 }
 
 /// Pooled cache (`CacheKind::Bank`, `Prefix`, `Spare`) held in a store whose

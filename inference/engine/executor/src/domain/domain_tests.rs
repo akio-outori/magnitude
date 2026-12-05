@@ -836,12 +836,18 @@ fn spare_slabs_owed_wait_for_a_held_chain_and_release_once_it_ends() {
 
     domain.conclude_chain().unwrap();
     assert_eq!(domain.chain_holder(), None);
-    assert!(matches!(
-        domain
-            .release_yielded(&mut bindings, crate::CompletionWake::new(|| {}))
-            .unwrap(),
-        super::Yielded::Released { released, .. } if released > 0
-    ));
+    // The slabs release now; their blocks return to the driver now where
+    // nothing pins them (CPU), else once the fences pinning them signal, a
+    // later flight boundary finishing it as the owner's does.
+    match domain.release_yielded(&mut bindings, crate::CompletionWake::new(|| {})).unwrap() {
+        super::Yielded::Released { released, .. } => assert!(released > 0, "the spare slabs released"),
+        super::Yielded::Pending => {
+            while !domain.advance_state_pool_release() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        super::Yielded::Nothing => panic!("the spare slabs owed release once the chain ends"),
+    }
     assert_eq!(domain.state_slabs.spare_owed(), 0);
 }
 
@@ -1169,7 +1175,8 @@ fn fresh_memory_observation_reads_released_state_backing() {
     let before = charged(&domain);
     let released = super::fixtures::shrink_settled(&mut domain, &mut bindings);
     assert!(released > 0);
-    assert!(before - charged(&domain) >= released);
+    let after = charged(&domain);
+    assert!(before - after >= released, "released {released} of {before}, the ledgers count {after}");
 }
 
 /// A tier copy whose grid the device refuses is the caller's error and
@@ -1557,7 +1564,8 @@ fn an_expert_bank_shrink_credits_what_seismic_releases() {
             assert_eq!((residency.slots, residency.disk_bytes), (slots, 4 - slots));
         }
         assert_eq!(domain.shrink_expert_bank_by(&mut bindings, 1, unwatched()).unwrap(), BankStep::AtLimit);
-        assert_eq!(before - charged(&domain), 3 * row);
+        domain.family.bank.as_ref().unwrap().settle();
+        assert_eq!(before - charged(&domain), 3 * row, "{backend:?}: three rows of {row} released of {before}");
         // A growth step, priced on the measured resident step, backs exactly
         // what it claimed, the holding following: one step to every row, where
         // the record's misses stop falling.

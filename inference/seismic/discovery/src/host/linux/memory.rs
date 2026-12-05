@@ -97,9 +97,9 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     let swap_free = resolve(&[((), &|| field("SwapFree:"))], (), || 0).0;
     let cold_reclaimable = cold_machine.min(swap_free).min(total.saturating_sub(immediate));
     let pressure = pressure(sys, &cgroups);
-    let machine = sys
-        .text(Path::new("/proc/vmstat"))
-        .and_then(|vmstat| refault_count(&vmstat));
+    let vmstat = sys.text(Path::new("/proc/vmstat"));
+    let machine = vmstat.as_deref().and_then(refault_count);
+    let swapped_out = vmstat.as_deref().and_then(|vmstat| vmstat_count(vmstat, "pswpout"));
     // Read after the machine's, so an event between the two counts as this
     // process's alone: never another program's.
     let own = cgroups.own(sys).and_then(|cgroup| {
@@ -154,6 +154,7 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
             machine: cold_machine,
             own: cold_own,
         },
+        swapped_out,
         own_reclaimed,
         wired: None,
         harm,
@@ -416,6 +417,22 @@ fn parse_psi(text: &str) -> Option<PressureLevel> {
         (_, full) if full >= 0.5 => PressureLevel::Critical,
         (some, _) if some >= 1.0 => PressureLevel::Warn,
         _ => PressureLevel::Normal,
+    })
+}
+
+/// One count of a `/proc/vmstat` text, none where it lacks the name.
+///
+/// # Panics
+/// Where the count does not parse.
+fn vmstat_count(text: &str, name: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        (fields.next() == Some(name)).then(|| {
+            fields
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("invariant violated: a vmstat count reads {line:?}"))
+        })
     })
 }
 

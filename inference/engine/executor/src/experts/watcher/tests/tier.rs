@@ -101,7 +101,11 @@ fn a_traffic_hold_cancels_the_covers_queued_reads() {
 /// hold: a shrink of the bank, which waits for the reads that run, is
 /// answered while the cover's queue still stands behind others, never
 /// after the queue drains. The cover, paused rather than ended, reads its
-/// experts again once the line moves.
+/// experts again once the line moves. The shrink is the bank's, not the
+/// tier's: one of the tier evicts its records wherever the cancelled reads
+/// freed them before it is served (residency may first see the ask in a
+/// turn that only pauses the cover), leaving it short of a record for
+/// every expert, which ends the cover rather than pausing it.
 #[test]
 fn a_resize_ask_cancels_the_covers_queued_reads() {
     let _alone = alone();
@@ -113,7 +117,7 @@ fn a_resize_ask_cancels_the_covers_queued_reads() {
     let outstanding = || residency::lock(&harness.watcher.state).prefetch.outstanding();
     eventually("the cover never read ahead", outstanding);
     let asking = shared.clone();
-    let shrink = std::thread::spawn(move || asking.shrink(Evicting::Landed, Candidates::one(1, vec![1]), None).map(drop));
+    let shrink = std::thread::spawn(move || asking.shrink(Evicting::Bank, Candidates::one(1, vec![1]), None).map(drop));
     eventually("the shrink waited for the cover's queued reads", || shrink.is_finished());
     shrink.join().unwrap().expect("the shrink is planned");
     assert!(shared.cover().reading, "the ask pauses the cover");

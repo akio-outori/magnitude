@@ -5066,8 +5066,10 @@ mod representation_byte_tests {
         // Qwen3.5 K = 2560, q4k: codes 1280 | scales 120 -> 128 | supers 40 -> 48.
         let rows16 = Element::stored("q4k", Layout::Rows16).unwrap();
         assert_eq!(representation_bytes(rows16, &[3, 2560]).unwrap(), 3 * 1456);
+        // An mma16 tile packs a row's factors in one plane (`TileFactors`):
+        // codes 1280 | scales 120 and supers 40 together, 160, 16-aligned.
         let mma16 = Element::stored("q4k", Layout::Mma16).unwrap();
-        assert_eq!(representation_bytes(mma16, &[17, 2560]).unwrap(), 32 * 1456);
+        assert_eq!(representation_bytes(mma16, &[17, 2560]).unwrap(), 32 * 1440);
         // A q6k row of one group: codes 128 | 64 | scales 16 | supers 2 -> 16.
         let q6 = Element::stored("q6k", Layout::Rows16).unwrap();
         assert_eq!(representation_bytes(q6, &[1, 256]).unwrap(), 224);

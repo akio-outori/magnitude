@@ -21,49 +21,6 @@ fn a_promotion_is_carried_while_a_scratch_request_awaits_its_arrival() {
     prompt.complete().unwrap();
 }
 
-/// A group's hit stays a hit for the group's steps when a promotion evicts
-/// it meanwhile: the promotion unmaps it only from the first step not yet
-/// begun, so the group's pass reads it where the bank held it and nothing
-/// fills its scratch slot. Decode reads 5 and 6 at every step after they
-/// land, then 6 and 7: 7, read as 5 and 6 were at their first reads, which
-/// every later step read again, is expected at nearly every step of the
-/// turnover, and outweighs 5, whose one expected use is the group's read. The group's last step therefore never seeds it,
-/// though the bank no longer holds it: its seed copy would copy the slot,
-/// which holds no byte of it, and map that record as the expert.
-#[test]
-fn a_hit_a_promotion_evicts_during_its_group_is_never_seeded() {
-    let harness = promoting("seed-hit", 2, TIER);
-    let map = &harness.layer.0;
-    harness.promoted(0, &[5, 6]);
-    let five = map.held(5).expect("5 is banked");
-    for _ in 0..8 {
-        harness.request(&[5, 6]).complete().unwrap();
-    }
-    // Two decode steps reading 6 and 7, begun before the group: their
-    // reads are ranked once they end, which every step before them has.
-    let sevens = [harness.request(&[6, 7]), harness.request(&[6, 7])];
-    let steps = harness.group(&[StepRoute::Grouped; 2]);
-    // Step 0 routes 5, a hit: read where the bank holds it.
-    harness.publish(&steps[0], 0, &[5]);
-    harness.rounds(&steps[0], 0);
-    // 7 is promoted over 5, which it outweighs, while the group's steps may
-    // still read 5's record.
-    for seven in sevens {
-        seven.complete().unwrap();
-    }
-    eventually("5 was never evicted", || map.held(5).is_none());
-    assert_eq!(map.resolve(5, steps[1].sequence()), Some(five), "the group's steps still hold 5");
-    // Step 1, the group's last, routes nothing new and seeds: 5, which the
-    // bank no longer holds, is the group's only candidate.
-    harness.publish(&steps[1], 0, &[]);
-    harness.rounds(&steps[1], 0);
-    let seeds = harness.commit_seeds(&steps[1], 0);
-    assert!(seeds.iter().all(|&(expert, _)| expert != 5), "5, a hit no round filled, is seeded: {seeds:?}");
-    for step in steps {
-        step.complete().unwrap();
-    }
-}
-
 /// No promotion takes a lent bank record, the scratch's: decode's reads
 /// promote into the records past them alone, however the ranking moves
 /// while a prompt group begins, so the group's lease takes the lent records

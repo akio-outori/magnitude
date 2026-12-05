@@ -94,6 +94,11 @@ pub(crate) fn carve_out(_sys: &impl Sys, _location: PciLocation) -> Option<u64> 
     None
 }
 
+/// macOS reads no device's own memory.
+pub(crate) fn own_memory_left(_sys: &impl Sys, _location: PciLocation) -> Option<u64> {
+    None
+}
+
 /// macOS reads no device's memory node.
 pub(crate) fn device_node(_sys: &impl Sys, _location: PciLocation) -> HostNode {
     HostNode::Any

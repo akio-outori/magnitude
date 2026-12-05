@@ -1096,10 +1096,12 @@ mod tests {
         assert_eq!(parks.scratch_visible_end(1, true, 10), 10);
     }
 
-    /// Active decode `ParkKind::Land` arrivals are answered with microsecond
-    /// latency (no coarse millisecond sleep accumulation across layers), and
-    /// long waits keep `rested` bounded by `MAX_POLL` while remaining
-    /// immediately interruptible by `stop()`.
+    /// Active decode `ParkKind::Land` arrivals are answered within a notice
+    /// of arriving, the keeper resting at most `MAX_POLL` between looks (no
+    /// coarse sleep accumulating across layers), and long waits stay so
+    /// bounded while remaining interruptible by `stop()`. Each bound is the
+    /// keeper's own or [`NOTICE`]: a sum of wall-clock latencies measures the
+    /// test host's load, not the keeper.
     #[test]
     fn active_land_parks_answer_without_coarse_sleep_and_rest_stays_bounded() {
         let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
@@ -1108,21 +1110,18 @@ mod tests {
         let land = ParkSite { layer: 0, kind: ParkKind::Land };
         // Simulate 40 streamed layers of a decode step where each layer's
         // GPU arrival lands shortly after registration.
-        let began = Instant::now();
         for value in (1..80u64).step_by(2) {
             parks.register(value, 7, land);
             std::hint::spin_loop();
             parks.timeline.reach(value).unwrap();
+            assert!(answered_within(&parks.timeline, value, NOTICE), "park {value} was not answered promptly");
             assert!(
-                answered_within(&parks.timeline, value, Duration::from_millis(50)),
-                "park {value} was not answered promptly"
+                parks.rested().get() <= MAX_POLL,
+                "keeper rest {:?} exceeded MAX_POLL {:?} answering park {value}",
+                parks.rested().get(),
+                MAX_POLL
             );
         }
-        let elapsed = began.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(100),
-            "40 sequential Land parks took {elapsed:?}, indicating coarse sleep overhead"
-        );
         // An unreached park backs off to at most MAX_POLL (never unbounded).
         parks.register(81, 8, land);
         std::thread::sleep(Duration::from_millis(5));
@@ -1137,7 +1136,7 @@ mod tests {
         parks.stop();
         keeper.join().unwrap();
         assert!(
-            stopping.elapsed() < Duration::from_millis(100),
+            stopping.elapsed() < NOTICE,
             "stop() did not wake keeper promptly: {:?}",
             stopping.elapsed()
         );

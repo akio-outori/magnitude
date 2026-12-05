@@ -1784,6 +1784,13 @@ impl Scratch {
                     if owned_by_earlier_set {
                         continue;
                     }
+                    // Listed by the round of a step that failed and forfeited
+                    // it: its record frees as that round passes, and the
+                    // expert is read again then, unless this set's round
+                    // lists it first.
+                    if !self.conveyor.unlisted(layer, expert) {
+                        continue;
+                    }
                     // Orphaned in the conveyor (e.g. forfeited by an earlier set): adopt it.
                     self.tiers[index].sets[set_idx].mark_active(layer, expert);
                     continue;
@@ -2497,7 +2504,7 @@ impl Scratch {
                     if !opened.cold.contains(&expert) {
                         opened.cold.push(expert);
                     }
-                    let carried = self.conveyor.state(layer, expert).is_some()
+                    let carried = self.conveyor.unlisted(layer, expert)
                         && !self.tiers[index].sets[..set_idx].iter().any(|earlier| earlier.experts[expert].is_cold());
                     self.tiers[index].sets[set_idx].assign(expert, sequence, carried);
                     adopted = true;
@@ -3402,6 +3409,11 @@ impl Scratch {
                     continue;
                 }
                 let record = self.conveyor.list(layer, expert);
+                // Listed, the conveyor carries it for this round: also one a
+                // failed step forfeited still listed by its round, which this
+                // round lists again before that listing frees.
+                let tier = self.tiers.iter_mut().find(|tier| (tier.group, tier.layer) == (group, layer)).expect("a served request's tier");
+                tier.sets[set_index].mark_active(layer, expert);
                 let from = self.conveyor.listed_from(record);
                 core.layers[layer].rounds[(base + round) as usize]
                     .append(sequence, from, (expert % lw) as i32)
@@ -3576,7 +3588,7 @@ impl Scratch {
                 continue;
             }
             if let Some(reader) = reader {
-                let carried = self.conveyor.state(layer, expert).is_some()
+                let carried = self.conveyor.unlisted(layer, expert)
                     && !tier.sets[..set_idx].iter().any(|earlier| earlier.experts[expert].is_cold());
                 tier.sets[set_idx].assign(expert, reader, carried);
             } else if set_idx > open_set {
@@ -3592,7 +3604,7 @@ impl Scratch {
                         request.cold.push(expert);
                     }
                     let seq = request.sequence;
-                    let carried = self.conveyor.state(layer, expert).is_some()
+                    let carried = self.conveyor.unlisted(layer, expert)
                         && !tier.sets[..set_idx].iter().any(|earlier| earlier.experts[expert].is_cold());
                     tier.sets[set_idx].assign(expert, seq, carried);
                 } else {
@@ -3637,7 +3649,7 @@ impl Scratch {
                 Some((None, later)) => {
                     let reader = later.sequence;
                     later.cold.push(expert);
-                    let carried = self.conveyor.state(layer, expert).is_some()
+                    let carried = self.conveyor.unlisted(layer, expert)
                         && !tier.sets[..set_index].iter().any(|earlier| earlier.experts[expert].is_cold());
                     tier.sets[set_index].assign(expert, reader, carried);
                 }

@@ -1433,6 +1433,15 @@ pub struct StateResourcePlan {
 }
 
 impl StateResourcePlan {
+    /// This drafted plan's state as `load` of its target alone holds it:
+    /// the target's store as planned beside the drafter's (its rows what
+    /// the domain backs of both), without the drafter's. What a drafted
+    /// load's undrafted target family is sealed over.
+    #[cfg(test)]
+    pub(crate) fn target_alone(&self, definition: &ModelDefinition, load: &ModelLoadPlan) -> Self {
+        Self { definition: definition.clone(), load: load.clone(), head_state: None, ..self.clone() }
+    }
+
     pub fn limits(&self) -> ResourceLimits {
         self.limits
     }

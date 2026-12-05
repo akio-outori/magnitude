@@ -743,7 +743,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
         };
         let device = self.domain.device().clone();
-        let on_device = self.resources.ledgers().placed(&device, demand).0;
+        let on_device = self.resources.ledgers().placed(None, &device, demand).0;
         let bound = held.allocate(&device, |charges| self.family.hold_bound_head(charges, places));
         if let Err(error) = bound {
             self.unbind(super::OptionalComponent::Drafter);
@@ -1080,7 +1080,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             // Each store's part of the class, as its allocations lie: a
             // discrete GPU's slots hold their upload regions in host RAM.
             // Short-circuit so a device refusal never reclaims host cache.
-            let (on_device, on_host) = ledgers.placed(&device, demand);
+            let (on_device, on_host) = ledgers.placed(None, &device, demand);
             let mut yielded = true;
             let mut claims = Vec::with_capacity(2);
             for (ledger, bytes) in [(ledgers.device(), on_device), (ledgers.host(), on_host)] {
@@ -1360,12 +1360,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         match &finished {
             super::BankResized::GrowthRefused { .. }
             | super::BankResized::Grown { refused: Some(_), .. } => {
-                let est = self.resources.ledgers().of(tier).estimate();
-                self.growth_refused[tier.index()] = Some(super::GrowthRefusal {
-                    allocated: est.allocated(),
-                    free: est.free(),
-                    budget: est.budget(),
+                let ledgers = self.resources.ledgers();
+                let beyond = bank.targets()?.into_iter().find(|target| target.holding == holding).and_then(|target| target.continues.map(|(store, _)| store));
+                let beyond = beyond.map(|store| {
+                    let ledger = ledgers.keeping(&store).unwrap_or_else(|| panic!("invariant violated: a bank continuing into {store:?}, a store its device's ledgers do not keep"));
+                    super::StoreFigures::of(&ledger.estimate())
                 });
+                self.growth_refused[tier.index()] = Some(super::GrowthRefusal { tier: super::StoreFigures::of(&ledgers.of(tier).estimate()), beyond });
             }
             super::BankResized::Shrunk { .. }
             | super::BankResized::Grown { refused: None, .. } => {

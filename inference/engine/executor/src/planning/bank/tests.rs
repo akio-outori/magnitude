@@ -263,7 +263,7 @@ fn the_minimum_is_what_progress_holds_at_once() {
     let request = (VERIFY_ROWS * 8).min(256);
     // The tier's reserve: its priced path's (a demand reclaims at its park).
     let reserve = PATHS.reserve;
-    assert_eq!((request, reserve, linked.tier_reserve()), (64, 16, 16));
+    assert_eq!((request, reserve, linked.tier_reserve()), (128, 16, 16));
     for group in 0..2 {
         for plan in [&linked, &unified] {
             let need = plan.decode_records(group).max(plan.prompt_records(group)).max(1);
@@ -280,17 +280,17 @@ fn the_minimum_is_what_progress_holds_at_once() {
     let (q4, q6) = (tensor("gguf_q4_k", "q4k").record_bytes().unwrap(), tensor("gguf_q6_k", "q6k").record_bytes().unwrap());
     let conveyor = unified.conveyor().conveyor.bytes;
     let (scratch, lent) = ((256 * q6).div_ceil(q4), (conveyor.down + 256 * q6).div_ceil(q4));
-    assert_eq!((scratch, lent), (374, 438));
+    assert_eq!((scratch, lent), (374, 502));
     assert_eq!((linked.scratch().lender.records, unified.scratch().lender.records), (scratch, lent));
     assert_eq!((linked.least_records(0), linked.least_records(1)), (scratch, 1));
     assert_eq!((unified.least_records(0), unified.least_records(1)), (lent + reserve, request + reserve));
     // Linked, the small group's one record holds no slot of its three
-    // layers; unified, the lender's least holds 438 / 37 = 11 slots.
-    assert_eq!((linked.needed_slots(), unified.needed_slots()), (0, 11));
+    // layers; unified, the lender's least holds 502 / 37 = 13 slots.
+    assert_eq!((linked.needed_slots(), unified.needed_slots()), (0, 13));
     // A load holds what a step needs to make progress, and no more is
     // required of it: fewer slots cost the decode reads, which the settle
     // weighs.
-    assert_eq!((linked.floor(), unified.floor()), (0, 11));
+    assert_eq!((linked.floor(), unified.floor()), (0, 13));
     for plan in [&linked, &unified] {
         for slots in 0..=plan.needed_slots() {
             assert_eq!(plan.records_at(0, slots), plan.least_records(0));
@@ -304,9 +304,11 @@ fn the_minimum_is_what_progress_holds_at_once() {
         }
     }
     // Past the floor the large group commits its slots, the small one
-    // its least records until its slots exceed them.
-    assert_eq!((unified.records_at(0, 12), unified.records_at(1, 12)), (37 * 12 + reserve, request + reserve));
-    assert_eq!(unified.records_at(1, 22), 3 * 22 + reserve);
+    // its least records until its 3 layers' slots exceed them.
+    let past = unified.floor() + 1;
+    assert_eq!((unified.records_at(0, past), unified.records_at(1, past)), (37 * past + reserve, request + reserve));
+    let exceeding = request / 3 + 1;
+    assert_eq!(unified.records_at(1, exceeding), 3 * exceeding + reserve);
     // Beside a host tier the lender holds its lent scratch until its
     // slots exceed it, the other group its slots.
     assert_eq!((linked.records_at(0, 10), linked.records_at(1, 10)), (scratch, 30));
@@ -540,16 +542,23 @@ fn a_tiered_records_host_held_misses_are_priced_as_served() {
     let step = |held: &HeldSlots| price.step(held);
     let (bank_alone, tiered) = (step(&HeldSlots::bank(1)), step(&held));
     assert!(tiered.total_seconds < bank_alone.total_seconds, "{tiered:?} against {bank_alone:?}");
-    // Four cold tier misses of one row a step and no hit, of 1 MB
-    // records: three on the CPU after its handshake (4 + 3 · 20.7 µs)
-    // and one in place over the link (44.6 µs) end at 66.2 µs, but every
-    // one leaves host memory at its record's 19.7 µs, so the four take
-    // 78.8 µs of it.
-    let cpu = lines.host.cpu.unwrap();
-    let served = (cpu.handshake.get() + 3. * cpu.expert.nanoseconds(1.)).max(lines.gpu.link.nanoseconds(1.)) * 1e-9;
-    let memory = 4. * lines.host.memory.unwrap().get() * 1e-9;
-    assert!(served < memory, "host memory bounds this step: {served} against {memory}");
-    assert!((tiered.exposed_seconds - memory).abs() < 1e-12, "{tiered:?}");
+    // Four cold tier misses of one row a step and no hit, of 1 MB records,
+    // each on the CPU or in place over the link, whichever split ends
+    // soonest: the CPU's line its share of host memory beside the link's
+    // reads (`ExpertLines::effective_cpu`), its first paying the handshake.
+    // Every one leaves host memory at its record's time too, which bounds
+    // the step as well as the split's end.
+    let cpu = lines.effective_cpu().expect("the CPU site pays beside the link");
+    let (one, link) = (cpu.expert.nanoseconds(1.), lines.gpu.contended_link_line().nanoseconds(1.));
+    let served = (0..=4u32)
+        .map(|on_cpu| {
+            let cpu_end = if on_cpu == 0 { 0. } else { cpu.handshake.get() + f64::from(on_cpu) * one };
+            cpu_end.max(f64::from(4 - on_cpu) * link)
+        })
+        .fold(f64::INFINITY, f64::min)
+        * 1e-9;
+    let memory = 4. * lines.host.contended_memory().unwrap().get() * 1e-9;
+    assert!((tiered.exposed_seconds - served.max(memory)).abs() < 1e-12, "{tiered:?}: served {served}, host memory {memory}");
 }
 
 /// A host tier is each group's record tensors again in their resident
@@ -626,8 +635,10 @@ fn a_host_tier_holds_each_groups_records_in_their_resident_form() {
         let layout = plan.layout().unwrap();
         ClaimDemand::checked_sum(layout.lent.iter().flat_map(|lent| lent.iter().map(|(_, lent)| lent.storage_demand(plan.host()).unwrap()))).unwrap()
     };
-    // Beside the commits, each placer's own records' span.
-    let commits = |plan: &ExpertBankPlan| (0..plan.groups().len()).map(|group| 4 * plan.records(group)).sum::<u64>();
+    // Beside the commits, a word for each record of the group's tensor: its
+    // own records' span, and on a host tier its decode stage slots past it
+    // (`ExpertBankPlan::decode_stage_slots`).
+    let commits = |plan: &ExpertBankPlan| plan.groups().iter().map(|group| 4 * plan.binding(group.layers[0]).unwrap().records).sum::<u64>();
     // Every landing launch declares its list, whoever places.
     assert_eq!(
         held.shared - lent(&plan).shared - commits(&plan),
@@ -1512,13 +1523,18 @@ fn every_byte_the_bank_demands_has_its_owner() {
 #[test]
 fn scratch_rounds_deliver_every_expert() {
     let plan = bank(&[4], 64);
-    assert_eq!(plan.staging_records(), (VERIFY_ROWS * 8).min(256) + PATHS.ahead);
-    assert_eq!(plan.round_records(), 32);
-    assert_eq!(plan.rounds(), 8);
+    // A decode launch's distinct experts, of 256 with `K` 8, and a round
+    // half of them: the 256 experts take `256 / round` rounds.
+    let request = (VERIFY_ROWS * 8).min(256);
+    let (round, rounds) = (request / 2, 256 / (request / 2));
+    assert_eq!(plan.staging_records(), request + PATHS.ahead);
+    assert_eq!(plan.round_records(), round);
+    assert_eq!(plan.rounds(), rounds);
     let table = plan.binding(0).unwrap().words.scratch();
-    assert_eq!(table.lanes(), constants::ROUND_LANE(8));
+    assert_eq!(table.lanes(), constants::ROUND_LANE(rounds));
     assert_eq!(table.width(), constants::SCRATCH_SLOT);
-    assert_eq!(table.lane(1, constants::ROUND_LANE(7)), (table.lanes() + constants::ROUND_LANE(7)) * table.width());
+    let last = constants::ROUND_LANE(rounds - 1);
+    assert_eq!(table.lane(1, last), (table.lanes() + last) * table.width());
 }
 
 /// Every placed part's instances begin at whole u64s at any count of
@@ -2124,15 +2140,13 @@ fn whole_partial_whole_disjoint_host_tier_resize_and_shrink_safety() {
 #[test]
 fn causal_head_sublayer_banks_when_streamable_and_falls_back_when_transformed() {
     use crate::planning::fixtures::{
-        qwen4exp_fixture_definition_of, streamed_experts_manifest, with_mtp_head,
+        qwen4exp_fixture_definition_of, routed_head_manifest, with_routed_mtp_head,
     };
-    let mut definition = with_mtp_head(qwen4exp_fixture_definition_of(3, 128));
-    // Give the MTP head block a routed FFN matching the target's routed block
+    // The MTP head block routes its FFN as the target's routed block does
     // (as on Qwen3.8-Flash-Next and GLM-5.3-Flash).
-    let target_routed = definition.decoder.blocks[0].sublayers[1].clone();
-    definition.head.as_mut().unwrap().blocks[0].blocks[0].sublayers[1] = target_routed;
+    let definition = with_routed_mtp_head(qwen4exp_fixture_definition_of(3, 128));
 
-    let manifest = streamed_experts_manifest(&definition);
+    let manifest = routed_head_manifest(&definition);
     let backend = seismic::BackendName::Cuda;
     let layout = crate::resident_layout(crate::ExecutionPath::Native, backend);
     let selection = crate::ComponentSelection { head: true, vision: false };
@@ -2147,8 +2161,8 @@ fn causal_head_sublayer_banks_when_streamable_and_falls_back_when_transformed() 
     .unwrap();
     let substrate = cuda(HostTier::Linked);
 
-    // 1. Streamable HeadSublayer (raw stored records): all 3 target layers + 1
-    //    HeadSublayer are banked and share the marginal-value schedule without
+    // 1. Streamable HeadSublayer (raw stored records): every target layer and
+    //    the HeadSublayer are banked and share the marginal-value schedule without
     //    pinning whole at partial slots.
     let banked = resident
         .clone()
@@ -2159,7 +2173,10 @@ fn causal_head_sublayer_banks_when_streamable_and_falls_back_when_transformed() 
         block: 0,
         sublayer: 1,
     });
-    assert_eq!(bank.layers().len(), 4, "3 target layers + 1 HeadSublayer");
+    // Every target block routes its own experts: its gated delta block and
+    // each attention block.
+    let target_layers = definition.decoder.blocks.len();
+    assert_eq!(bank.layers().len(), target_layers + 1, "every target layer and the HeadSublayer");
     let (_, head_layer) = bank.layer(head_scope).expect("HeadSublayer is banked");
     assert!(head_layer.is_draft());
     let head_vram = bank.layer_vram_slots(head_layer, 64);
@@ -2185,7 +2202,7 @@ fn causal_head_sublayer_banks_when_streamable_and_falls_back_when_transformed() 
         .with_expert_bank(&definition, 64, None, 1, FlightDepth::PIPELINED, substrate)
         .expect("transformed HeadSublayer must not refuse the target expert bank");
     let bank = banked_target_only.expert_bank().expect("target bank succeeds");
-    assert_eq!(bank.layers().len(), 3, "only the 3 target layers are banked");
+    assert_eq!(bank.layers().len(), target_layers, "only the target layers are banked");
     assert!(bank.layer(head_scope).is_none(), "transformed HeadSublayer stays Holding::Whole");
     assert!(
         banked_target_only
@@ -2204,15 +2221,13 @@ fn causal_head_sublayer_banks_when_streamable_and_falls_back_when_transformed() 
 #[test]
 fn banked_mtp_head_sizes_routing_records_for_max_head_steps() {
     use crate::planning::fixtures::{
-        qwen4exp_fixture_definition_of, streamed_experts_manifest, with_mtp_head,
+        qwen4exp_fixture_definition_of, routed_head_manifest, with_routed_mtp_head,
     };
     use magnitude_family_contracts::{ImportTransform, WeightKind, WeightScope};
 
-    let mut definition = with_mtp_head(qwen4exp_fixture_definition_of(3, 128));
-    let target_routed = definition.decoder.blocks[0].sublayers[1].clone();
-    definition.head.as_mut().unwrap().blocks[0].blocks[0].sublayers[1] = target_routed;
+    let mut definition = with_routed_mtp_head(qwen4exp_fixture_definition_of(3, 128));
 
-    let manifest = streamed_experts_manifest(&definition);
+    let manifest = routed_head_manifest(&definition);
     let backend = seismic::BackendName::Cuda;
     let layout = crate::resident_layout(crate::ExecutionPath::Native, backend);
     let selection = crate::ComponentSelection { head: true, vision: false };

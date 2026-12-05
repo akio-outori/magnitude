@@ -405,8 +405,10 @@ fn placed_chain(target: &(String, ModelDefinition, magnitude_artifacts::PackageM
 /// charge fits (a chain of one launch), while every expert held whole at a
 /// whole-context prompt's chain of 250 launches is short of the room: the
 /// load is placed whole on the longest shorter chain the room holds. At the
-/// served floor of 32,768 it fits on its whole-context chain of 64 launches,
-/// which it keeps.
+/// served floor of 32,768 it fits whole on the chain its experts' tiles
+/// saturate at (`ExecutionPlanDraft::whole_places`): 32 experts, 4 selected,
+/// one launch's rows already fill a tile of every expert, so one launch, and
+/// no longer chain that would only grow its arena.
 #[test]
 fn lfm2_5_8b_on_an_a10_8q_is_placed_whole_on_the_longest_chain_its_room_holds() {
     let target = super::catalog::artifact_target("lfm2.5-8b-a1b-q4");
@@ -414,14 +416,15 @@ fn lfm2_5_8b_on_an_a10_8q_is_placed_whole_on_the_longest_chain_its_room_holds() 
     let status = unopened(&topology);
     let executor = topology.executors().iter().find(|executor| executor.backend() == BackendName::Cuda).unwrap();
     // At 128,000 and 32,768 on a10_8q (6.60 GB room vs 7.37 GB resident),
-    // the load is placed whole via its expert bank (`bank.pass = 16`).
-    for (context, chain) in [(128_000, None), (SERVED_FLOOR, Some(16))] {
+    // the load is placed whole via its expert bank, its pass the one launch
+    // its tiles saturate at.
+    for (context, chain) in [(128_000, None), (SERVED_FLOOR, Some(1))] {
         let workload = Workload { label: "service", context, limits: service(BackendName::Cuda, &target.1) };
         let row = row(&target.0, &target.1, &target.2, "a10_8q", &topology, &status, executor, workload);
         assert!(!row.regression && !row.panicked, "{}", row.line);
         let placed = placed_chain(&target, "a10_8q", &topology, BackendName::Cuda, context).expect("placed whole");
         match chain {
-            Some(chain) => assert_eq!(placed, chain, "at {context} the load keeps its whole-context chain: {}", row.line),
+            Some(chain) => assert_eq!(placed, chain, "at {context} the load keeps its tile-saturated chain: {}", row.line),
             None => assert!(placed < 250, "at {context} the load runs a shorter chain than a whole-context prompt's: {}", row.line),
         }
     }

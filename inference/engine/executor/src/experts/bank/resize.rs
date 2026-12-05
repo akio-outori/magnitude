@@ -173,6 +173,12 @@ impl Stores {
             .collect()
     }
 
+    /// The store the records' pools continue into past their first, where
+    /// their contract places in two (an APU's carve-out, then host RAM).
+    pub(super) fn continues(&self) -> Option<seismic::StoreIdentity> {
+        self.pools.iter().find_map(|(pool, _)| pool.stores().get(1).cloned())
+    }
+
     /// What the pools charge the records: the sum of each distinct-granule
     /// pool's whole-block charge (`BlockSize::charge`) for each record beyond
     /// the lent ones (the same formula as `ExpertBankPlan::resident_charge`
@@ -271,6 +277,20 @@ impl Stores {
         Ok(returned)
     }
 
+    /// [`Self::return_freed_per_pool`] owed by `store`'s blocks alone
+    /// (`seismic::Pool::return_freed_in`): what a shrink freed for `store`'s
+    /// excess, its live granules moving into those freed in another store.
+    fn return_freed_in_per_pool(&self, per_pool: &[u64], store: &seismic::StoreIdentity) -> Result<u64, TensorError> {
+        seismic::memory::assert_blocking_allocation_allowed("Stores::return_freed_in_per_pool");
+        let mut returned = 0u64;
+        for ((pool, _), &freed) in self.pools.iter().zip(per_pool) {
+            if freed > 0 || pool.owed() > 0 {
+                returned = returned.saturating_add(pool.return_freed_in(store, freed)?);
+            }
+        }
+        Ok(returned)
+    }
+
     /// Drain settled blocks owed to the OS/driver across all pools.
     fn drain_owed(&self) -> Result<u64, TensorError> {
         seismic::memory::assert_blocking_allocation_allowed("Stores::drain_owed");
@@ -288,9 +308,10 @@ impl Stores {
         self.pools.iter().any(|(pool, _)| pool.owed() > 0)
     }
 
-    /// Synchronously return at least `need` bytes across the pools
-    /// (`seismic::Pool::return_freed_sync`).
-    fn return_freed_sync(&self, need: u64) -> Result<u64, TensorError> {
+    /// Synchronously return at least `need` bytes of `store`'s blocks
+    /// across the pools (`seismic::Pool::return_freed_sync_in`): what that
+    /// store's demand asks, which another store's blocks never answer.
+    fn return_freed_sync(&self, need: u64, store: &seismic::StoreIdentity) -> Result<u64, TensorError> {
         seismic::memory::assert_blocking_allocation_allowed("Stores::return_freed_sync");
         let mut returned = 0u64;
         for (pool, _) in &self.pools {
@@ -298,25 +319,45 @@ impl Stores {
             if remaining == 0 {
                 break;
             }
-            returned = returned.saturating_add(pool.return_freed_sync(remaining)?);
+            returned = returned.saturating_add(pool.return_freed_sync_in(store, remaining)?);
         }
         Ok(returned)
     }
 
-    /// Synchronously return each pool's `per_pool` released bytes, then any
-    /// remaining shortfall up to `need` across pools.
-    fn return_freed_sync_per_pool(&self, per_pool: &[u64], need: u64) -> Result<u64, TensorError> {
+    /// Synchronously return each pool's `per_pool` released bytes of
+    /// `store`'s blocks, then any remaining shortfall up to `need` across
+    /// pools.
+    fn return_freed_sync_per_pool(&self, per_pool: &[u64], need: u64, store: &seismic::StoreIdentity) -> Result<u64, TensorError> {
         seismic::memory::assert_blocking_allocation_allowed("Stores::return_freed_sync_per_pool");
         let mut returned = 0u64;
         for ((pool, _), &freed) in self.pools.iter().zip(per_pool) {
             if freed > 0 {
-                returned = returned.saturating_add(pool.return_freed_sync(freed)?);
+                returned = returned.saturating_add(pool.return_freed_sync_in(store, freed)?);
             }
         }
         if returned < need {
-            returned = returned.saturating_add(self.return_freed_sync(need - returned)?);
+            returned = returned.saturating_add(self.return_freed_sync(need - returned, store)?);
         }
         Ok(returned)
+    }
+
+    /// The bytes of granules the records hold in `store`
+    /// (`seismic::Pool::holding_in`).
+    pub(super) fn holding_in(&self, store: &seismic::StoreIdentity) -> u64 {
+        self.pools.iter().map(|(pool, _)| pool.holding_in(store)).sum()
+    }
+
+    /// The stores the records' pools lie in, in placement order.
+    pub(super) fn stores(&self) -> Vec<seismic::StoreIdentity> {
+        let mut stores: Vec<seismic::StoreIdentity> = Vec::new();
+        for (pool, _) in &self.pools {
+            for store in pool.stores() {
+                if !stores.contains(&store) {
+                    stores.push(store);
+                }
+            }
+        }
+        stores
     }
 
     /// Largest block size across the pools.
@@ -759,6 +800,34 @@ impl ExpertBank {
         self.stores.charged()
     }
 
+    /// The store the records continue into past their tier's
+    /// ([`Stores::continues`]).
+    pub(super) fn continues(&self) -> Option<seismic::StoreIdentity> {
+        self.stores.continues()
+    }
+
+    /// The bytes of granules the experts' records hold in `store`.
+    pub(super) fn holding_in(&self, store: &seismic::StoreIdentity) -> u64 {
+        self.stores.holding_in(store)
+    }
+
+    /// The stores `tier`'s records lie in, in placement order.
+    pub(super) fn record_stores(&self, tier: BankTier) -> Vec<seismic::StoreIdentity> {
+        match tier {
+            BankTier::Bank => self.stores.stores(),
+            BankTier::Host => self.host().map_or_else(Vec::new, |host| host.stores.stores()),
+        }
+    }
+
+    /// Hold the experts' cache where their granules lie
+    /// (`BankCache::place`): what they hold in the store they continue
+    /// into there, the rest in their tier's. None where they lie in one.
+    pub(super) fn place_cache(&self) {
+        if let Some(store) = self.continues() {
+            self.cache.place(self.stores.holding_in(&store));
+        }
+    }
+
     /// The host tier's records' charge: its pool's granules they hold.
     pub(super) fn host_charged(&self) -> u64 {
         self.host().map_or(0, |tier| tier.stores.charged())
@@ -1092,7 +1161,7 @@ impl ExpertBank {
         to: u64,
         charged: u64,
         evicted: &[Vec<u32>],
-        sync_need: Option<u64>,
+        sync_need: Option<(u64, &seismic::StoreIdentity)>,
     ) -> Result<(u64, u64), DomainError> {
         let holding = match tier {
             BankTier::Bank => BankHolding::Experts,
@@ -1108,11 +1177,18 @@ impl ExpertBank {
             let after: u64 = after_per_pool.into_iter().sum();
             let released = charged.checked_sub(after).ok_or_else(|| DomainError::invariant("a shrink raised its records' charge"))?;
             self.cache.fit(holding, self.above_floor(tier, to));
+            // An outside demand's shrink returns the blocks of the store it
+            // is for: admission's own, or the store whose excess presses the
+            // bank ([`BankCache::pressed`]), never another's.
             let returned = match sync_need {
-                Some(need) => stores.return_freed_sync_per_pool(&released_per_pool, released.max(need)),
-                None => stores.return_freed_per_pool(&released_per_pool),
+                Some((need, store)) => stores.return_freed_sync_per_pool(&released_per_pool, released.max(need), store),
+                None => match self.cache.pressed().filter(|_| tier == BankTier::Bank) {
+                    Some(store) => stores.return_freed_in_per_pool(&released_per_pool, &store),
+                    None => stores.return_freed_per_pool(&released_per_pool),
+                },
             }
             .map_err(|error| DomainError::invariant(format!("the expert bank's pool could not return a shrink's blocks: {error}")))?;
+            self.place_cache();
             tracing::debug!(?holding, released, returned, sync = sync_need.is_some(), "a shrink's granules return to the pool, its empty blocks to the OS");
             Ok((released, returned))
         })
@@ -1344,7 +1420,7 @@ impl ExpertBank {
     /// sizes (no 1-block jitter tolerance), evict from the watcher (waiting on
     /// in-flight bank traffic if needed), free slabs, trim `BankCache`, and
     /// synchronously return freed blocks to the OS (`return_freed_sync`).
-    pub(super) fn reclaim(&self, tier: BankTier, need: u64) -> Result<u64, ReclaimError> {
+    pub(super) fn reclaim(&self, tier: BankTier, need: u64, store: &seismic::StoreIdentity) -> Result<u64, ReclaimError> {
         if need == 0 {
             return Ok(0);
         }
@@ -1424,6 +1500,7 @@ impl ExpertBank {
                         BankTier::Host => self.host().map_or(0, |h| h.commitment.slots.load(Ordering::Acquire)),
                     };
                     self.cache.fit(holding, self.above_floor(tier, slots));
+                    self.place_cache();
                     if !was_backing {
                         match tier {
                             BankTier::Bank => self.commitment().resize = Resize::Reported(resized),
@@ -1494,7 +1571,7 @@ impl ExpertBank {
                 .cache
                 .changes()
                 .clone()
-                .back(|_| stores.return_freed_sync(deficit))
+                .back(|_| stores.return_freed_sync(deficit, store))
                 .map_err(|error| ReclaimError::Invariant(error.to_string()))?;
             // If at least one full block's worth of granules is already free
             // in any pool yet nothing returned, an in-flight promotion or
@@ -1510,7 +1587,7 @@ impl ExpertBank {
                     .cache
                     .changes()
                     .clone()
-                    .back(|_| stores.return_freed_sync(deficit))
+                    .back(|_| stores.return_freed_sync(deficit, store))
                     .map_err(|error| ReclaimError::Invariant(error.to_string()))?;
             }
             total_returned = total_returned.saturating_add(flushed);
@@ -1577,7 +1654,7 @@ impl ExpertBank {
                 }
             }
             let (released, returned) = self
-                .release_evicted(&stores, tier, to, charged, &records, Some(deficit))
+                .release_evicted(&stores, tier, to, charged, &records, Some((deficit, store)))
                 .map_err(|error| ReclaimError::Invariant(error.to_string()))?;
             evicted_any = true;
             current_from = to;
@@ -1608,11 +1685,14 @@ impl ExpertBank {
 pub(super) struct BankReclaimer {
     bank: Weak<ExpertBank>,
     tier: BankTier,
+    /// The store whose ledger reclaims through it: its demand returns that
+    /// store's blocks alone.
+    store: seismic::StoreIdentity,
 }
 
 impl BankReclaimer {
-    pub(super) fn new(bank: &Arc<ExpertBank>, tier: BankTier) -> Arc<Self> {
-        Arc::new(Self { bank: Arc::downgrade(bank), tier })
+    pub(super) fn new(bank: &Arc<ExpertBank>, tier: BankTier, store: seismic::StoreIdentity) -> Arc<Self> {
+        Arc::new(Self { bank: Arc::downgrade(bank), tier, store })
     }
 }
 
@@ -1621,7 +1701,7 @@ impl CacheReclaimer for BankReclaimer {
         let Some(bank) = self.bank.upgrade() else {
             return Err(ReclaimError::AtFloor);
         };
-        bank.reclaim(self.tier, need)
+        bank.reclaim(self.tier, need, &self.store)
     }
 }
 
@@ -1727,6 +1807,7 @@ mod rise_gate_tests {
                 reclaim_band: RECLAIM_BAND,
                 counted: seismic::Counted { at, lag: Duration::ZERO },
                 cold: seismic::ColdPages { machine: cold_reclaimable, own: None },
+                swapped_out: None,
                 own_reclaimed: None,
                 wired: None,
                 harm: monitored.then_some(seismic::Harm { machine: 0, own: 0 }),

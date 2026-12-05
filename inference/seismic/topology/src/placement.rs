@@ -67,6 +67,13 @@ fn lies(kind: &KindReport) -> Lies {
     }
 }
 
+/// Whether `kind` lies in the device's own memory by its storage
+/// attributes (`Lies::Own`): a device-local heap that is no window, or the
+/// device's memory.
+pub(crate) fn lies_own(kind: &KindReport) -> bool {
+    lies(kind) == Lies::Own
+}
+
 /// Whether `kind` lies in a small host-visible device-local BAR window
 /// (`Lies::Window`), which counts as host RAM rather than the device's own
 /// memory.

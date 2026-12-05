@@ -586,22 +586,55 @@ impl Banked {
                     .with_bank::<crate::AssessmentMemoryCharge>(definition, None, &prices)
                     .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
                     .into_draft();
-                let bank = whole
+                let half = whole
                     .load()
                     .expert_bank()
-                    .unwrap_or_else(|| panic!("{backend:?}: the uncapped load banks its experts"));
-                let whole_bytes = whole.load().weight_bytes().unwrap();
-                let widest = bank.widest().get();
-                let whole_charge = bank.resident_charge(widest).unwrap();
-                let target_bytes = whole_bytes - (whole_charge - bank.resident_charge(widest / 2).unwrap());
+                    .unwrap_or_else(|| panic!("{backend:?}: the uncapped load banks its experts"))
+                    .widest()
+                    .get()
+                    / 2;
+                // The slots the planner's bank holds under a bound of `cap`
+                // bytes, its paths priced as it prices them; none below its
+                // floor, or where the experts are held resident.
+                let slots_at = |cap: u64| {
+                    draft
+                        .clone()
+                        .with_bank::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(cap)), &prices)
+                        .ok()
+                        .and_then(|planned| planned.into_draft().load().expert_bank().map(|bank| bank.slots))
+                };
+                // The least bound holding half the widest layer's slots, below
+                // the resident experts so the bank is partial: else the most
+                // a bound below them holds. The slots a bound holds are
+                // monotone in it.
                 let resident = draft.load().weight_bytes().unwrap();
-                let cap = target_bytes.min(resident.saturating_sub(1));
+                let most = resident.saturating_sub(1);
+                let cap = match slots_at(most) >= Some(half) {
+                    true => {
+                        let (mut short, mut holds) = (0, most);
+                        while short + 1 < holds {
+                            let cap = short + (holds - short) / 2;
+                            match slots_at(cap) >= Some(half) {
+                                true => holds = cap,
+                                false => short = cap,
+                            }
+                        }
+                        holds
+                    }
+                    false => most,
+                };
                 match draft.clone().with_bank::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(cap)), &prices) {
                     Ok(planned) => planned.into_draft(),
-                    Err(crate::PlanError::WeightBound { needed, .. }) => draft
-                        .with_bank::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(needed)), &prices)
-                        .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
-                        .into_draft(),
+                    // Below its floor the bank is at its floor, which must
+                    // still weigh less than the resident experts: else the
+                    // plan holds them resident, and no bank is partial.
+                    Err(crate::PlanError::WeightBound { needed, .. }) => {
+                        assert!(needed < resident, "{backend:?}: the fixture's floor bank ({needed} bytes) weighs no less than its resident experts ({resident} bytes): no bank is partial");
+                        draft
+                            .with_bank::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(needed)), &prices)
+                            .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
+                            .into_draft()
+                    }
                     Err(error) => panic!("{backend:?}: {error}"),
                 }
             }

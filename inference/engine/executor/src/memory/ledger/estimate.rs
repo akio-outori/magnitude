@@ -420,6 +420,19 @@ impl Estimate {
         self.read.cap
     }
 
+    /// What the store's holdings exceed its limit by: the budget, or B
+    /// where it binds; `pinned` measures against the pinned budget a host
+    /// tier's unreclaimable memory sizes by. What presses the bank's part
+    /// in the store, and the store whose blocks a shrink then returns.
+    pub fn excess(&self, pinned: bool) -> u64 {
+        let budget = match pinned {
+            true => self.pinned_budget(),
+            false => self.budget(),
+        };
+        let limit = self.cap().map_or(budget, |cap| budget.min(cap));
+        self.held().saturating_sub(limit)
+    }
+
     /// Whether a change of the process's is not yet shown by the reading.
     pub fn pending(&self) -> bool {
         self.pending

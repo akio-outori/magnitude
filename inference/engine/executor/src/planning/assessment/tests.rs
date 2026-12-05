@@ -730,15 +730,9 @@ fn assert_undrafted_is_the_target_alone(
     let definition = &ModelDefinition { draft: None, ..definition.clone() };
     let selection = ComponentSelection { head: false, vision: false };
     let plain = ModelLoadPlan::derive(&alone, definition, selection, Layout::Rows16, PlannedMethod::Plain, limits).unwrap();
-    let plain_state = crate::ResourcePlanner::state_plan(
-        definition,
-        &plain,
-        PlannedMethod::Plain,
-        KvCodec::Dense,
-        limits,
-        crate::ResourceCapacity { domain_bytes: 512 << 20, tensor_operations: crate::TensorOperations::Absent, allocations: seismic::NativeAllocations::EXACT },
-    )
-    .unwrap();
+    // Under the drafted load's own state: the target's store as the
+    // drafted load plans it beside its drafter's.
+    let plain_state = state.target_alone(definition, &plain);
     let alone =
         AssessmentGraphResourceBounds::derive(definition, &plain, &plain_state, PlannedMethod::Plain, KvCodec::Dense, limits, backend)
             .unwrap();
@@ -3015,8 +3009,10 @@ fn stable_live_status_and_live_ledger_agree_on_store_demands() {
         cold_reclaimable: 0,
     };
 
-    let expected_metal_capacity =
-        seismic::fixtures::M4_PRO_WORKING_SET - seismic::fixtures::M4_PRO_WORKING_SET / 12;
+    // The working set less Metal's execution reserve (a twelfth of it, at
+    // most 2 GiB).
+    let expected_metal_capacity = seismic::fixtures::M4_PRO_WORKING_SET
+        - crate::memory::supply::Ceiling::execution_reserve_for(seismic::fixtures::M4_PRO_WORKING_SET);
     let stable = MemoryBudget::stable(&m4_pro, metal, &status).unwrap();
     let live_status = MemoryBudget::live_status(&m4_pro, metal, &status).unwrap();
     assert_eq!(stable.capacity(), expected_metal_capacity);

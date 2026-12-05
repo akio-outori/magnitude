@@ -3605,9 +3605,10 @@ mod tests {
     /// Gemma 26B q4's routed shape on the recorded RTX 3090 (24 GB, CUDA,
     /// its graphs priced as the device measured them), uncapped, planned
     /// into the device's stable room: its bank holds every expert beside
-    /// an arena whose pass merges at least 512 rows, the largest whose
-    /// buffers fit beside the whole bank, the largest of all where the room
-    /// holds that one's. The arena holds a group of one place; a group's
+    /// an arena whose pass merges at least 512 rows, the largest within its
+    /// tiles' saturation (`whole_pass_cap`) whose buffers fit beside the
+    /// whole bank, the largest within it where the room holds that one's.
+    /// The arena holds a group of one place; a group's
     /// class beyond it is claimed as the group opens, never charged at load
     /// (memory-failures items 7 and 27).
     #[test]
@@ -3662,13 +3663,20 @@ mod tests {
             charge.store_demands(&topology, executor).unwrap().allocation_bytes()
         };
         assert!(committed_at(bank.pass) <= bound, "{:?} and its arena fit beside the whole bank", bank.pass);
-        let ladder = super::super::pass_ladder(PassLaunches::new(NonZeroUsize::new(bank.places as usize).unwrap()));
+        // A whole bank's passes stop where its experts' tiles saturate: a
+        // larger one only grows its arena.
+        let cap = planned.draft().whole_pass_cap(&definition).unwrap();
+        let ladder = super::super::pass_ladder(PassLaunches::new(NonZeroUsize::new(bank.places as usize).unwrap()))
+            .into_iter()
+            .filter(|&pass| pass <= cap)
+            .collect::<Vec<_>>();
+        assert!(bank.pass <= cap, "{:?} past the tiles' saturation {cap:?}", bank.pass);
         if let Some(&next) = ladder.iter().find(|&&pass| pass > bank.pass) {
             let with_class = committed_at(next);
             assert!(with_class > bound, "{next:?} and its arena ({with_class} bytes) fit the room ({bound}) beside the whole bank");
         }
-        // With room for the largest pass and its arena beside the whole
-        // bank, the largest pass is held.
+        // With room for the largest pass within the cap and its arena
+        // beside the whole bank, that pass is held.
         let largest = *ladder.last().unwrap();
         let wider = committed_at(largest).max(bound);
         let wider_budget = crate::MemoryBudget::fixed(wider, None);
@@ -3899,15 +3907,20 @@ mod tests {
         )
         .unwrap();
         let target_state = state.target_state();
-        assert_eq!(target_state.block.granules(target_state.granule), 2, "two 62.6 MiB state granules pack into 63 × 2 MiB on CUDA");
+        // A block of the fewest state granules filling whole pages of CUDA's
+        // 2 MiB granularity, nothing rounded: 32 of 2.1875 MiB, 35 pages.
+        assert_eq!(target_state.granule, 2_293_760, "the KL load's state granule");
+        assert_eq!(target_state.block.granules(target_state.granule), 32, "32 state granules pack into 35 × 2 MiB on CUDA");
+        assert_eq!(target_state.block.held, target_state.block.bytes, "a block of whole pages rounds nothing");
+        // The load is charged its state plan at the harness's limits: the
+        // workload's state, its eight conversations' history beside their
+        // recurrent banks, and at startup the history and banks it opens on.
         assert_eq!(
             (charge.state_bytes, charge.startup_state_bytes),
-            (
-                target_state.slab_charge(54 * target_state.granule).unwrap() + target_state.table_bytes().unwrap() + target_state.block.absent,
-                target_state.slab_charge(4 * target_state.granule).unwrap() + target_state.table_bytes().unwrap() + target_state.block.absent,
-            ),
+            (state.capacity().workload_state_bytes, state.startup_state_bytes().unwrap()),
             "the KL load's state at the harness's limits"
         );
+        assert!(charge.startup_state_bytes < charge.state_bytes, "the workload's state exceeds its startup's");
         // The card at the least grant whose stable room is the cold load's.
         let room = |grant| {
             let (topology, status, device) = granted(grant);
@@ -3938,7 +3951,10 @@ mod tests {
         match draft.placed::<AssessmentMemoryCharge>(&definition, None, &memory_alone(), &super::MemoryBudget::of_stable(&planned).unwrap()).unwrap() {
             Placed::Whole(placed) => {
                 assert!(placed.draft.load().expert_bank().is_none_or(|bank| bank.whole()), "the served load holds every expert");
-                assert_eq!(placed.draft.policy.limits.chain_capacity.get(), 2, "the served whole load chains enough launches to saturate one 32-row tile per expert (256 experts / 8 selected / 512 rows = 2)");
+                // A whole bank's merged pass is the chain a prompt group runs
+                // (`ExpertBankPlan::pass`), else the policy's chain.
+                let chain = placed.draft.load().expert_bank().map_or(placed.draft.policy.limits.chain_capacity.get(), |bank| bank.pass.get());
+                assert_eq!(chain, 2, "the served whole load chains enough launches to saturate one 32-row tile per expert (256 experts / 8 selected / 512 rows = 2)");
             }
             Placed::Short(_) => panic!("the served load's one conversation holds the experts whole"),
         }
@@ -4437,7 +4453,13 @@ mod tests {
             fn exit(&self, _: &tracing::span::Id) {}
         }
         let events = Arc::new(Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(Events(events.clone()), run);
+        // Each callsite's interest is cached as it is first registered: built
+        // again under this subscriber, so one cached before it was set (by
+        // no subscriber, or another thread's) still reaches it.
+        tracing::subscriber::with_default(Events(events.clone()), || {
+            tracing::callsite::rebuild_interest_cache();
+            run()
+        });
         let logged = events.lock().unwrap().clone();
         logged
     }
@@ -4567,8 +4589,8 @@ mod tests {
         assert!(slots == bank.slots || at(slots + 1).unwrap().device > target, "{slots} slots are the most that fit");
     }
 
-    /// When a device budget is below `W == widest`'s floor but above `W_min == round_records`'s
-    /// floor, `with_held_experts` picks the largest `W ∈ [round_records, widest]` whose plan fits.
+    /// When the weight bound is below `W == widest`'s floor weights but holds a narrower
+    /// window's, `with_held_experts` picks the largest `W ∈ [round_records, widest)` it holds.
     #[test]
     fn tight_budget_shrinks_scratch_window_to_largest_fitting_w() {
         use crate::planning::fixtures::{LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition};
@@ -4601,51 +4623,21 @@ mod tests {
         let round = full_bank.round_records();
         assert_eq!(full_bank.window_slots(), widest);
 
-        // Compute the floor allocation bytes at W = widest and W = round_records.
-        let full_floor_bytes = full
-            .load()
-            .clone()
-            .with_load_slots(full_bank.floor(), full_bank.host_slots)
-            .unwrap();
-        let full_floor_draft = ExecutionPlanDraft {
-            load: Box::new(full_floor_bytes),
-            ..full.clone()
+        // The weights a plan's bank needs at its floor at each window, its
+        // paths priced (`bank_ceiling`): under a bound of one byte every
+        // window is short, and the refusal names the narrowest's need.
+        let probe = HeldBound::of(Some(WeightBound::Cap(1)), budget.capacity());
+        let narrowest = match draft.bank_ceiling(&definition, probe, Some(&synthetic())).unwrap() {
+            Err(NoBank::Bound { needed, .. }) => needed,
+            Err(other) => panic!("a one-byte bound holds no window: {other:?}"),
+            Ok(_) => panic!("a one-byte bound holds no window"),
         };
-        let full_floor_alloc = full_floor_draft.allocation_bytes(&definition).unwrap();
-
-        let min_load = full.load().clone().banked_as(&definition, full_bank, round).unwrap();
-        let min_floor_load = min_load
-            .clone()
-            .with_load_slots(min_load.expert_bank().unwrap().floor(), min_load.expert_bank().unwrap().host_slots)
-            .unwrap();
-        let min_floor_programs = min_floor_load
-            .program_plan(&definition, full.policy().codec())
-            .unwrap();
-        let min_floor_alloc = ExecutionPlanDraft {
-            load: Box::new(min_floor_load),
-            programs: Box::new(min_floor_programs),
-            ..full.clone()
-        }
-        .allocation_bytes(&definition)
-        .unwrap();
-        assert!(min_floor_alloc < full_floor_alloc, "smaller W reduces floor allocation: {min_floor_alloc} < {full_floor_alloc}");
-
-        // Place a device memory cap halfway between W_min's floor and W_widest's floor,
-        // with a weight cap at W_widest's floor weights so the unbanked resident plan
-        // is excluded and the bank must settle by shrinking W.
-        let cap = min_floor_alloc + (full_floor_alloc - min_floor_alloc) / 2;
-        let weight_cap = full_floor_draft
-            .memory_charge(&definition)
-            .unwrap()
-            .weight_demand
-            .checked_bytes()
-            .unwrap();
-        let bound = HeldBound::of(Some(WeightBound::Cap(weight_cap)), budget.capacity());
+        // A bound at the narrowest window's need, under the widest's: the
+        // unbanked resident plan is excluded and the bank settles by
+        // shrinking W to the widest window the bound holds.
+        let bound = HeldBound::of(Some(WeightBound::Cap(narrowest)), budget.capacity());
         let (settled, _) = draft
-            .with_held_experts(&definition, bound, &synthetic(), &budget, |_, charge| {
-                let bytes = charge.store_demands(draft.device().topology(), draft.device().executor()).unwrap().allocation_bytes();
-                Ok::<_, PlanError>(if bytes <= cap { Ok(()) } else { Err(NonZeroU64::new(bytes - cap).unwrap()) })
-            })
+            .with_held_experts(&definition, bound, &synthetic(), &budget, |_, _| Ok::<_, PlanError>(Ok(())))
             .unwrap()
             .unwrap();
         let chosen_bank = settled.draft().load().expert_bank().unwrap();
@@ -5164,26 +5156,15 @@ mod tests {
             ),
         }
 
-        // Compute the stepped-down 8-row floor bounds (since `place` steps
-        // dense plans from 16 -> 8 decode rows before refusing).
-        let floor_8_charge = draft
-            .with_decode_rows_cap(8)
-            .held_whole_at(&definition, 1)
-            .unwrap()
-            .memory_charge(&definition)
-            .unwrap();
-        let floor_8_full = floor_8_charge
-            .store_demands(&topology, &device.info)
-            .unwrap()
-            .allocation_bytes();
-        let floor_8_startup = floor_8_charge
-            .startup_required_bytes(&topology, &device.info)
-            .unwrap();
+        // Its decode rows are its one conversation's, within the 8 a plan
+        // steps down to (`bank_decode_rows`), so `place` refuses the plan
+        // as it is, by its own floor.
+        assert!(draft.bank_decode_rows() <= 8, "one conversation decodes few rows");
 
-        // If full served context exceeds structural capacity even after stepping
-        // down to 8 decode rows, refuse even when startup fits live room.
+        // Full served context past structural capacity is refused even when
+        // startup fits live room.
         let mut over_capacity = super::MemoryBudget::fixed(live_available, None);
-        over_capacity.device.capacity = floor_8_full - 1;
+        over_capacity.device.capacity = floor_full - 1;
         assert!(
             matches!(
                 draft
@@ -5194,10 +5175,9 @@ mod tests {
             "dense model exceeding structural capacity must be refused"
         );
 
-        // If startup demand itself exceeds live headroom even after stepping
-        // down to 8 decode rows, refuse immediately reporting exact startup
-        // required vs live available.
-        let short_live = floor_8_startup - 1;
+        // Startup demand past live headroom is refused at once, reporting
+        // the exact startup required against live available.
+        let short_live = floor_startup - 1;
         let mut short_budget = super::MemoryBudget::fixed(short_live, None);
         short_budget.device.capacity = structural_capacity;
         let err = match draft.placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &short_budget) {
@@ -5207,7 +5187,7 @@ mod tests {
         };
         assert_eq!(err.resource, crate::ResourceKind::DeviceMemory);
         assert_eq!(err.available, short_live);
-        assert_eq!(err.required, floor_8_startup);
+        assert_eq!(err.required, floor_startup);
     }
 
     /// Stepping a plain (non-drafting) draft's decode rows cap down below

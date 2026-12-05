@@ -4426,8 +4426,11 @@ fn mandatory_census_longer_than_budget_still_searches() {
         context_tokens: 256,
         image_cells: 0,
     };
-    let search_budget = Duration::from_millis(500);
-    let census_sleep = Duration::from_millis(600);
+    // The census outlasts the whole budget, and the budget is far past the
+    // search's own work (well under a second alone), so a loaded test host
+    // cannot spend the budget before the search concludes.
+    let search_budget = Duration::from_secs(5);
+    let census_sleep = Duration::from_millis(5500);
     let mut case = FakeCase::new(&implementation, &statics, "census-longer-than-budget");
     case.grounding_sleep = census_sleep;
     let recorder = Recorder::default();

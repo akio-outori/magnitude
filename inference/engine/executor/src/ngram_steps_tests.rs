@@ -303,7 +303,7 @@ fn a_verification_row_scores_its_history_as_plain_decode_does() {
     assert!(failures.is_empty(), "verification rows that do not score as plain decode:\n{}", failures.join("\n"));
 }
 
-/// On Metal and on the CPU, a load streaming its experts through a bank
+/// On every backend experts stream on, a load streaming them through a bank
 /// (some layers' experts partly held, some held whole as the bank fills):
 /// a prompt chunk, then two decode steps of the device's selected tokens,
 /// each step's routing record written at every streamed layer the watcher
@@ -311,11 +311,10 @@ fn a_verification_row_scores_its_history_as_plain_decode_does() {
 /// the selections the resident load makes.
 #[test]
 fn a_streamed_decoder_steps_twice_through_its_bank() {
-    let (directory, definition, package) = fixture_of("streamed-steps", streamed_experts_manifest);
+    let (directory, definition, package) = fixture_with("streamed-steps", qwen4exp_fixture_definition_of(9, 256), streamed_experts_manifest);
     let _placement = crate::test_support::process_placement();
     let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
-    let backends = [seismic::BackendName::Metal, seismic::BackendName::Cpu];
-    for backend in backends.into_iter().filter(|&backend| available(&catalog, backend)) {
+    for backend in STREAMING_BACKENDS.into_iter().filter(|&backend| available(&catalog, backend)) {
         let selections = |banked| {
             let (mut domain, mut bindings, _, _) = load(&catalog, &definition, &package, backend, limits(2, false, 1, 0), banked);
             let request = RequestId(1);
@@ -381,14 +380,15 @@ fn a_partial_banks_shared_graphs_read_each_layers_own_experts() {
     banked_shared_graphs_score_as_resident("partial-bank-shared", definition, &STREAMING_BACKENDS, Banked::Half);
 }
 
-/// A partial bank of a general routed model (no shared expert: 128 experts
-/// choosing 8), whose gate/up runs in two passes around the tier wait (the
+/// A partial bank of a general routed model (no shared expert: 256 experts
+/// choosing 8, so a partial bank's slots, beside the records its paths
+/// hold, reach most of a layer's experts), whose gate/up runs in two passes around the tier wait (the
 /// up-only wait after its latent projection included), scores as the resident
 /// load does, each streamed decode launch meeting every residency
 /// ([`Scores::assert_every_residency`]).
 #[test]
 fn a_partial_banks_general_routed_layers_score_as_resident() {
-    let mut definition = routed_fixture_definition(RoutedShape { layers: 12, experts: 128, selected: 8, hidden: 192, intermediate: 64 });
+    let mut definition = routed_fixture_definition(RoutedShape { layers: 12, experts: 256, selected: 8, hidden: 192, intermediate: 64 });
     // `routed_fixture_definition` defaults to 16K context for planning tests;
     // this test runs a 2-token prompt and 32 decode steps, so 128 matches
     // `fixture_definition` and keeps the bank's floor below the model's weight.
@@ -464,6 +464,25 @@ fn fronting_prompt(request: RequestId, tokens: &[u32]) -> Operation {
     }
 }
 
+/// `request`'s plain pass from its `pending` token at `position`: its exact
+/// row alone, no head entry, selecting greedily (`FrontGrant::Plain`), as
+/// the host rebuilds a claim of a pass queued at depth 0 (`at_plain`).
+fn plain_pass(request: RequestId, pending: TokenId, position: usize) -> Operation {
+    Operation::Forward {
+        request,
+        kind: WorkKind::Decode,
+        tokens: vec![pending],
+        position,
+        conditioning: None,
+        demand: crate::batching::Demand::SELECT,
+        select: vec![greedy(position)],
+        committed: 1,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    }
+}
+
 /// `request`'s front pass of `rows` from its `pending` token at
 /// `position`, which enters the head right behind it at the same position
 /// (its closing chunk left the head level with the target's rows), every
@@ -476,7 +495,8 @@ fn front_pass(request: RequestId, rows: &crate::Rows, pending: TokenId, position
         tokens: rows.tokens(pending),
         position,
         conditioning: None,
-        demand: crate::batching::Demand::SELECT | crate::batching::Demand::FEATURES | demand,
+        // A chained decode keeps its features on the device for the head.
+        demand: crate::batching::Demand::SELECT | crate::batching::Demand::DEVICE_FEATURES | demand,
         select: vec![greedy(position)],
         committed: 1,
         prime: None,
@@ -588,14 +608,15 @@ fn two_row_exact_rows_score_alike_across_guesses_and_banks() {
 /// on the device from the selection behind it, its rows as deep as the
 /// queue ran them. On [`fronting_fixture`]'s load, which measures no
 /// expert lines, no regime is priced (`ExecutorDomain::two_row_pricing`),
-/// so each continuation is queued with its exact row alone
-/// (`at_chain_depths`): a pass of one row claims it, and a pass the host
-/// builds deeper, on the chain the head launch behind the pass before made
-/// (`guess_chain`), orphans it, running as submitted. Each pass, its rows
-/// and their guesses, the token its exact row selects and the chain its
-/// head launch makes are those of the same pass submitted without
-/// lookahead, at the same history: a partial bank on every backend experts
-/// stream on.
+/// so each continuation is queued plain, its exact row alone
+/// (`at_chain_depths`, `at_plain`), and the host claims it as it was
+/// queued (`FrontGrant::Plain`): a plain pass enters nothing in the head,
+/// and a front pass the host builds where nothing was queued re-enters the
+/// head where it stopped, behind the target by the plain passes
+/// (`FrontState::front`). Each pass, its rows and their guesses, the token
+/// its exact row selects and the chain its head launch makes are those of
+/// the same pass submitted without lookahead, at the same history: a
+/// partial bank on every backend experts stream on.
 ///
 /// The chain behind each pass is the head's: its consistent front rows'
 /// selections, chained, then the head's guess one past them; one deeper
@@ -609,8 +630,8 @@ fn two_row_exact_rows_score_alike_across_guesses_and_banks() {
 /// counted as the passes saw them.
 #[test]
 fn pipelined_two_row_passes_claim_their_successors_and_emit_their_unpipelined_tokens() {
-    /// The front rows each pass the host builds runs at most, by index: a
-    /// pass of none claims the queued one.
+    /// The front rows each pass the host builds where nothing is queued
+    /// runs at most, by index.
     const DEPTHS: [usize; 12] = [0, 1, 0, 2, 2, 0, 0, 1, 2, 0, 1, 0];
     let (directory, definition, package) = fronting_fixture("two-row-pipelined");
     let _placement = crate::test_support::process_placement();
@@ -618,8 +639,10 @@ fn pipelined_two_row_passes_claim_their_successors_and_emit_their_unpipelined_to
     let request = RequestId(1);
     for backend in STREAMING_BACKENDS.into_iter().filter(|&backend| available(&catalog, backend)) {
         // Each pass, `lookahead` or not: its rows, its exact row's token and
-        // the chain made behind it.
-        let passes = |lookahead: bool| {
+        // the chain made behind it; and which passes were plain. Without
+        // lookahead the passes `plain` names are built plain, as the
+        // pipelined run claimed them.
+        let passes = |lookahead: bool, plain: &[bool]| {
             let (mut domain, mut bindings) = load_fronting(&catalog, &definition, &package, backend, lookahead, 0, Banked::Half);
             assert!(
                 domain.two_row_pricing().unwrap_or_else(|error| panic!("{backend:?}: {error}")).is_none(),
@@ -636,11 +659,28 @@ fn pipelined_two_row_passes_claim_their_successors_and_emit_their_unpipelined_to
             let front = |domain: &ExecutorDomain| domain.expert_costs().expect("a banked load's record").front;
             let mut queued_passes = 0usize;
             let mut claimed_passes = 0usize;
+            // The plain passes, which enter nothing in the head: a front pass
+            // after them re-enters the head where it stopped, as many rows
+            // behind the target (`FrontState::front`).
+            let mut skipped = 0usize;
+            let mut plains = Vec::new();
             for (index, depth) in DEPTHS.into_iter().enumerate() {
-                let rows = two_row.pass(crate::FrontGrant::UpTo(depth));
+                let queued = domain.queued_steps();
+                // A pass queued behind the one before is claimed, at the
+                // depth it was queued at: its exact row alone, no regime
+                // being priced (`at_chain_depths`), so the host builds it
+                // plain (`FrontGrant::Plain`).
+                let is_plain = match lookahead {
+                    true => queued == 1,
+                    false => plain[index],
+                };
+                plains.push(is_plain);
+                let rows = match is_plain {
+                    true => two_row.pass(crate::FrontGrant::Plain),
+                    false => two_row.pass(crate::FrontGrant::UpTo(depth)),
+                };
                 let guesses = rows.guesses().to_vec();
                 let before = front(&domain);
-                let queued = domain.queued_steps();
                 if lookahead && index > 0 {
                     // The bank's watcher may stage a policy update (e.g. the
                     // hint gate's first flip after timing) and break the
@@ -652,14 +692,20 @@ fn pipelined_two_row_passes_claim_their_successors_and_emit_their_unpipelined_to
                 } else {
                     assert_eq!(queued, 0, "{backend:?} pass {index}: no pass is queued");
                 }
-                let operation = front_pass(request, &rows, exact, 2 + index, crate::batching::Demand::NONE);
+                let position = 2 + index;
+                let operation = match is_plain {
+                    true => plain_pass(request, exact, position),
+                    false => {
+                        let mut operation = front_pass(request, &rows, exact, position, crate::batching::Demand::NONE);
+                        if let Operation::Forward { chain, .. } = &mut operation {
+                            *chain = Some(crate::ChainEntry { position: position - skipped });
+                        }
+                        operation
+                    }
+                };
                 let (mut pending, next, claimed) = launched(&mut domain, bindings, &[operation], backend);
                 let pending = pending.pop().expect("one pass");
-                assert_eq!(
-                    claimed,
-                    queued == 1 && guesses.is_empty(),
-                    "{backend:?} pass {index}: whether it claims the queued pass"
-                );
+                assert_eq!(claimed, lookahead && queued == 1, "{backend:?} pass {index}: whether it claims the queued pass");
                 claimed_passes += usize::from(claimed);
                 let Outcome::Forward { rows: results, guesses: chain } = pending.outcome().clone() else {
                     panic!("{backend:?}: a pass's outcome")
@@ -669,15 +715,20 @@ fn pipelined_two_row_passes_claim_their_successors_and_emit_their_unpipelined_to
                     panic!("{backend:?} pass {index}: an exact row selects a token");
                 };
                 exact = token;
-                let kinds = chain.iter().map(|guess| guess.kind).collect::<Vec<_>>();
-                let (head, chained) = kinds.split_last().unwrap_or_else(|| panic!("{backend:?} pass {index}: the head guesses behind every pass"));
-                assert!(
-                    *head == crate::GuessKind::Head && chained.iter().all(|&kind| kind == crate::GuessKind::Chained),
-                    "{backend:?} pass {index}: its chain's consistent selections, then the head's guess: {kinds:?}"
-                );
-                assert!(chain.len() <= guesses.len() + 1, "{backend:?} pass {index}: one deeper than its guesses at most");
-                if guesses.first().is_none_or(|guess| guess.token != exact) {
-                    assert_eq!(chain.len(), 1, "{backend:?} pass {index}: the head's guess alone where no guess stood");
+                if is_plain {
+                    assert!(chain.is_empty(), "{backend:?} pass {index}: a plain pass enters nothing in the head: {chain:?}");
+                    skipped += 1;
+                } else {
+                    let kinds = chain.iter().map(|guess| guess.kind).collect::<Vec<_>>();
+                    let (head, chained) = kinds.split_last().unwrap_or_else(|| panic!("{backend:?} pass {index}: the head guesses behind every front pass"));
+                    assert!(
+                        *head == crate::GuessKind::Head && chained.iter().all(|&kind| kind == crate::GuessKind::Chained),
+                        "{backend:?} pass {index}: its chain's consistent selections, then the head's guess: {kinds:?}"
+                    );
+                    assert!(chain.len() <= guesses.len() + 1, "{backend:?} pass {index}: one deeper than its guesses at most");
+                    if guesses.first().is_none_or(|guess| guess.token != exact) {
+                        assert_eq!(chain.len(), 1, "{backend:?} pass {index}: the head's guess alone where no guess stood");
+                    }
                 }
                 let decision = PhysicalDecision { accepted_rows: 1, ahead: crate::AheadVerdict::new(&rows, &[exact]) };
                 domain.reconcile(pending, decision).unwrap_or_else(|error| panic!("{backend:?}: {error}"));
@@ -730,9 +781,11 @@ fn pipelined_two_row_passes_claim_their_successors_and_emit_their_unpipelined_to
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             assert_eq!(verdicts(&domain), (judged, stood, judged_at, stood_at), "{backend:?}: each verdict judged its own pass");
-            passes
+            (passes, plains)
         };
-        assert_eq!(passes(true), passes(false), "{backend:?}: pipelined passes run and emit as the same passes unpipelined");
+        let (pipelined, plain) = passes(true, &[]);
+        let (unpipelined, _) = passes(false, &plain);
+        assert_eq!(pipelined, unpipelined, "{backend:?}: pipelined passes run and emit as the same passes unpipelined");
     }
     std::fs::remove_dir_all(&directory).ok();
 }
@@ -1179,13 +1232,13 @@ fn selected_token(outcome: &Outcome, backend: seismic::BackendName) -> u32 {
     selected.0
 }
 
-/// On Metal and CPU, a streamed load's prompt groups at the kl's shape (a
+/// On every backend experts stream on, a streamed load's prompt groups at the kl's shape (a
 /// 4096-token context, groups of 7 chunks of 512 rows, two prompts in
 /// turn, the second's experts held in the host tier the first filled) end,
 /// then decode, and select the resident load's tokens.
 #[test]
 fn a_streamed_load_runs_its_prompt_groups_then_decodes() {
-    let (directory, definition, package) = fixture_of("streamed-groups", streamed_experts_manifest);
+    let (directory, definition, package) = fixture_with("streamed-groups", qwen4exp_fixture_definition_of(9, 256), streamed_experts_manifest);
     let mut long = (*definition).clone();
     long.decoder.context_limit = SPLIT_CONTEXT;
     let definition = Rc::new(long);
@@ -1193,8 +1246,7 @@ fn a_streamed_load_runs_its_prompt_groups_then_decodes() {
     let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
     let chunks = (SPLIT_CONTEXT as usize - 2) / SPLIT_CHUNK_ROWS;
     let prompts = Prompts { requests: 2, chunks, rows: SPLIT_CHUNK_ROWS };
-    let backends = [seismic::BackendName::Metal, seismic::BackendName::Cpu];
-    for backend in backends.into_iter().filter(|&backend| available(&catalog, backend)) {
+    for backend in STREAMING_BACKENDS.into_iter().filter(|&backend| available(&catalog, backend)) {
         let selected = |banked| {
             let (steps, _) = chained_prompts(&catalog, &definition, &package, backend, prompts, chunks, banked);
             steps.iter().filter_map(|(bits, _)| bits.last().and_then(|(_, _, selected)| *selected)).collect::<Vec<_>>()
@@ -1865,6 +1917,10 @@ fn shrunk_bank_scores_as_resident(
         // two-row prompt chunk's among them), and the resident forms' runs
         // as it began.
         let mut first_shrink = None;
+        // The resident forms' runs as the first shrink that left an expert
+        // out of every slot ended: a shrink that cuts only the tier's spare
+        // records keeps every layer whole, so resident.
+        let mut first_partial = None;
         for position in 2..2 + DECODE_STEPS {
             // From a quarter of the decode, one slot a step, each shrink
             // beside the misses the last ones made land; then to the floor
@@ -1888,6 +1944,9 @@ fn shrunk_bank_scores_as_resident(
                         while domain.advance_expert_bank(crate::CompletionWake::new(|| {})).unwrap().is_none() {}
                         let priced = domain.expert_costs().map(|costs| costs.slots as u64);
                         assert_eq!(priced, domain.expert_bank_slots(), "{test}: the record counts misses at the bank's slots");
+                        if domain.expert_residency().unwrap().expect("a whole bank").disk_bytes > 0 {
+                            first_partial.get_or_insert(domain.resident_decodes());
+                        }
                     }
                     step => assert!(matches!(step, crate::BankStep::AtLimit | crate::BankStep::Deferred), "{step:?}"),
                 }
@@ -1904,13 +1963,15 @@ fn shrunk_bank_scores_as_resident(
             bindings = next;
         }
         // Every step before the first shrink ran the resident forms (with
-        // lookahead, a successor begun then too), and none from it on: a
-        // shrink begins only once every begun step has ended.
+        // lookahead, a successor begun then too), and none once a shrink
+        // left an expert out: a shrink begins only once every begun step
+        // has ended.
         if matches!(banked, Banked::Whole) {
             let (decoded, ran) = first_shrink.expect("the whole bank shrank");
             assert!(ran >= decoded, "{test}, lookahead {lookahead}: {ran} resident runs before the first shrink, of {decoded} steps");
             assert!(lookahead || ran == decoded, "{test}: {ran} resident runs before the first shrink, of {decoded} steps");
-            assert_eq!(domain.resident_decodes(), ran, "{test}, lookahead {lookahead}: a decode step after the first shrink ran the resident forms");
+            let partial = first_partial.expect("a shrink left an expert out");
+            assert_eq!(domain.resident_decodes(), partial, "{test}, lookahead {lookahead}: a decode step after a shrink left an expert out ran the resident forms");
         }
         (steps, shrinks)
     };

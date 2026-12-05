@@ -315,6 +315,7 @@ pub fn vulkan(
         host_node: HostNode::Any,
         memory: VulkanMemory {
             carve_out: None,
+            location: None,
             luid,
             heaps: heaps
                 .iter()
