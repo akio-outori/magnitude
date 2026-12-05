@@ -1663,9 +1663,12 @@ impl<'d> MemoryProbe<'d> {
             crate::memory::ledger::ReliefBoundary::InFlight,
             || derived_targets_for(self.ledgers, bank).unwrap_or_default(),
         ));
-        match before - bank_cache() {
-            0 => None,
-            bytes => Some(RunningPressure { bytes }),
+        // What the answer released of the bank's cache in its store; a cache
+        // the answer left larger there (its records moved into this store
+        // from the one they continue into) released nothing here.
+        match before.checked_sub(bank_cache()) {
+            None | Some(0) => None,
+            Some(bytes) => Some(RunningPressure { bytes }),
         }
     }
 }
