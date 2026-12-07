@@ -914,8 +914,8 @@ fn freshly_retained_zero_hit_prefix_is_valued_ahead_of_lower_value_bank_slot() {
         ledger.change(|_| domain.state_slabs.settle(&ledger, prefix_bytes, prefix_bytes, 0, 0));
         assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes, "{backend:?}");
 
-        // Value caches with a freshly retained prefix (`hits == 0`).
-        domain.value_cache(Some((10_000, 0))).unwrap();
+        // Value caches with one freshly retained prefix saving 10,000 tokens.
+        domain.value_cache(Some((10_000, 1))).unwrap();
 
         // Relief past cheaper cache (Spare/GraphSlots) by half a bank slot must
         // take from the lower-value Bank and leave the zero-hit Prefix untouched.
@@ -1645,4 +1645,46 @@ fn discrete_gpu_parks_taken_idle_drafter_to_host_and_falls_back_cleanly() {
 
     drop(domain);
     let _ = std::fs::remove_dir_all(directory);
+}
+
+/// A debt on the retained prefixes' cache is paid by the slabs that leave
+/// it: when the ledger takes half an entry's bytes and the holder evicts one
+/// of two entries, the evicted entry's slabs pay the debt and the other
+/// entry stays. Settling once owed only what fell below the debt, so any
+/// debt, however small, evicted every retained prefix.
+#[test]
+fn a_prefix_debt_is_paid_by_the_slabs_an_eviction_frees() {
+    use crate::domain::fixtures::{misses_at, price_growth};
+    use crate::memory::ledger::{CacheKind, Frees, Relief, ReliefBoundary};
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked(backend, 4, 4);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+        // The bank priced and serving, so its cache is worth more than a
+        // prefix saving one token.
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+        domain.served_round(true);
+
+        // Two retained entries' slabs, the cheapest saving no prefill, so
+        // the prefixes' cache is worth least.
+        let entry = domain.retained_entry_bytes();
+        assert!(entry > 1, "{backend:?}: a retained entry holds slabs");
+        ledger.change(|_| domain.state_slabs.settle(&ledger, 2 * entry, 2 * entry, 0, 0));
+        domain.value_cache(Some((0, 2))).unwrap();
+        assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), 2 * entry, "{backend:?}");
+
+        // Relief takes cheaper cache, then half an entry of the prefixes'.
+        let debt = entry / 2;
+        let need = cheaper_than_the_bank(&ledger) + debt;
+        let plan = ledger.plan_relief(need, Relief::CacheOnly, Frees::Room).expect("cache covers the relief");
+        ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::Idle));
+        assert_eq!(domain.prefix_owed(), debt, "{backend:?}: the prefixes owe what relief took");
+
+        // The holder evicts one entry: its slabs leave and pay the debt.
+        ledger.change(|_| domain.state_slabs.settle(&ledger, entry, entry, 0, 0));
+        assert_eq!(domain.prefix_owed(), 0, "{backend:?}: the evicted entry's slabs pay the debt");
+    }
 }

@@ -766,12 +766,31 @@ impl<S> PrefixCache<S> {
         Ok(())
     }
 
+    /// What the entries without submitted uses are worth together, what
+    /// the ledger values the prefixes' cache by: the prefill tokens a hit on
+    /// each saves times its hits since it was retained (at least one),
+    /// summed, and how many entries hold them. A yield of the cache takes
+    /// its bytes at one price whatever it drops, and the holder drops the
+    /// entries worth least first ([`Self::evict_one`]): priced at that
+    /// entry alone, a checkpoint saving a few tokens beyond its fallback
+    /// would price every entry's state as cheap as its own, and a yield
+    /// larger than one entry would take the deep prefixes behind it at that
+    /// price. None with no such entry.
+    pub fn value(&self) -> Option<(u64, u64)> {
+        let (tokens, entries) = self
+            .entries
+            .iter()
+            .filter(|entry| entry.submitted == 0)
+            .fold((0u64, 0u64), |(tokens, entries), entry| {
+                (tokens + entry.saved_tokens as u64 * entry.hits.max(1), entries + 1)
+            });
+        (entries > 0).then_some((tokens, entries))
+    }
+
     /// The entry worth least without submitted uses ([`Self::worth`]): the
-    /// prefill tokens a hit on it saves and its hits since it was retained,
-    /// what the ledger values the prefixes' cache by, since it is the entry
-    /// their holder evicts first ([`Self::evict_one`]). None with no such
-    /// entry.
-    pub fn least_value(&self) -> Option<(u64, u64)> {
+    /// prefill tokens a hit on it saves and its hits since it was retained.
+    #[cfg(test)]
+    fn least_value(&self) -> Option<(u64, u64)> {
         self.victim(|_| true)
             .map(|index| (self.entries[index].saved_tokens as u64, self.entries[index].hits))
     }
@@ -2045,6 +2064,9 @@ mod tests {
         assert_invariants(&cache);
         // 80 now saves 16 beyond 64.
         assert_eq!(cache.least_value(), Some((16, 0)));
+        // Together the entries save the deepest one's tokens: the cache is
+        // valued by them all, not by the entry worth least.
+        assert_eq!(cache.value(), Some((160, 4)));
 
         // Below MIN_PREFIX_HIT: never acts as a fallback for deeper entries.
         assert!(retain(&mut cache, &owned, 40, rows(4..5)));

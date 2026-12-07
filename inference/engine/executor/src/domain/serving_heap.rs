@@ -849,10 +849,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// since it was retained (`Value::recompute`), no time decay:
     /// - the bank's slots above its floor: the decode step they save, at
     ///   the decode's price, over the decode steps served (`ElasticBank::value`);
-    /// - the retained prefixes: the prefill of the tokens the entry worth
-    ///   least saves, at the prefill rate the load's step prices, over its
-    ///   hits (at least 1, since a freshly retained prefix has already paid
-    ///   its prefill), `prefix` (its holder's figures: saved tokens and hits);
+    /// - the retained prefixes: the prefill of the tokens their entries
+    ///   save, each over its hits (at least 1, since a freshly retained
+    ///   prefix has already paid its prefill), at the prefill rate the load's
+    ///   step prices, over the entries' bytes, `prefix` (its holder's
+    ///   figures: those tokens and how many entries hold them);
     /// - an idle drafter or projector: the read of its weights a use would
     ///   pay again, along the model store's read line, over its uses.
     /// A kind whose figures are not priced yet keeps the ledger's value of a
@@ -861,14 +862,20 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let mut held_step_seconds = None;
         if let Some(bank) = self.family.expert_bank() {
             let device_ledger = self.resources.ledgers().device().clone();
-            // Value the bank over at least the workload prior's expected
-            // decode steps for the prompt groups already admitted, so at
-            // decode start (`decode_steps == 0`, `prompt_groups >= 1`) and
-            // during early drafted decode `CacheKind::Bank` is compared to
-            // `CacheKind::GraphSlots` (`IdleClass`) on a commensurate
-            // per-request horizon instead of `0` uses.
-            let prior_steps = self.served.prompt_groups.saturating_mul(self.prior()?.decode_steps());
-            let bank_uses = self.served.decode_steps.max(prior_steps);
+            // Value the bank over the decode steps served, as every other
+            // kind is valued over its uses served. Before the load decodes
+            // (`decode_steps == 0`, `prompt_groups >= 1`) it has none, and
+            // the workload prior's expected decode steps for the prompt
+            // groups admitted stand in, so `CacheKind::Bank` is compared to
+            // `CacheKind::GraphSlots` (`IdleClass`) on a per-request horizon
+            // instead of `0` uses. The prior holds only until then: it has
+            // each prompt decode half the planned context, which kept as a
+            // floor priced the bank over steps never served, above every
+            // prefix whose prefill a hit saves.
+            let bank_uses = match self.served.decode_steps {
+                0 => self.served.prompt_groups.saturating_mul(self.prior()?.decode_steps()),
+                served => served,
+            };
             if let Some(bytes) = std::num::NonZeroU64::new(device_ledger.estimate().cache_of(CacheKind::Bank)) {
                 if let Some(held) = self.held_slots()? {
                     let live_steps = bank.live_steps();
@@ -997,14 +1004,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             device_ledger.set_bank_marginal_values(gs_marginal, prefix_marginal);
         }
         self.value_idle_class();
-        if let (Some((tokens, hits)), Some(bytes)) = (prefix, std::num::NonZeroU64::new(self.retained_entry_bytes())) {
+        let bytes = |entries: u64| std::num::NonZeroU64::new(self.retained_entry_bytes().saturating_mul(entries));
+        if let Some(((tokens, _), bytes)) = prefix.and_then(|(tokens, entries)| Some(((tokens, entries), bytes(entries)?))) {
             let rates = match held_step_seconds {
                 Some(seconds) => self.serving_prior_at(Some(seconds))?,
                 None => self.serving_prior()?,
             };
             if let Some(rates) = rates {
                 let seconds = tokens as f64 / rates.prefill_tokens_per_s;
-                self.state_slabs.value_prefix(Value::recompute(seconds, hits.max(1), bytes));
+                self.state_slabs.value_prefix(Value::per_byte(seconds, bytes));
             }
         }
         if let Some(read) = self.expert_measures().and_then(|measures| measures.read.measured().copied()) {
