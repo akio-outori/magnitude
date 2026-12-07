@@ -15,25 +15,81 @@
 //! threads, which is why the handles below are `Send + Sync`.
 
 use libloading::Library;
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_void, CStr};
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
+
+type DeferredFlightDone = Box<dyn Fn() -> bool + Send>;
 
 #[derive(Default)]
 struct MemoryGateState {
     /// Active compute-stream flights that may park on a host-signaled
     /// `WAIT_VALUE_32` (`DecodeReactor` unified decode flights).
     active_host_gated: u32,
+    /// Threads currently holding an un-deferred [`HostGatedFlightGuard`] (one
+    /// entry per held guard). A thread that already owns an un-deferred guard
+    /// prevents `active_host_gated` from reaching zero while it is blocked, so
+    /// a re-entrant `begin_host_gated_flight()` on that same thread must not
+    /// block behind `changing_memory_waiting > 0` (which would AB-BA deadlock).
+    unreleased_owners: Vec<std::thread::ThreadId>,
+    /// Event-backed completion predicates for launched host-gated flights,
+    /// drained lock-free via `cuEventQuery` instead of `cuLaunchHostFunc`
+    /// (which takes the CUDA driver's context write-lock and can deadlock
+    /// against parked `WAIT_VALUE_32` graphs on WDDM).
+    deferred_flights: VecDeque<DeferredFlightDone>,
     /// Threads waiting to enter `Context::changing_memory()`.
     changing_memory_waiting: u32,
     /// True while a thread holds `Context::changing_memory()`.
     changing_memory_active: bool,
 }
 
+fn remove_unreleased_owner(owners: &mut Vec<std::thread::ThreadId>, owner: std::thread::ThreadId) {
+    if let Some(pos) = owners.iter().position(|&id| id == owner) {
+        owners.swap_remove(pos);
+    }
+}
+
 #[derive(Default)]
 struct MemoryGate {
     state: Mutex<MemoryGateState>,
     changed: Condvar,
+    /// Lock-free mirror of `state.active_host_gated` so hot-path callers
+    /// (such as `EventPool` drop/release) can defer `cuEventDestroy_v2`
+    /// without touching the gate mutex while a host-gated flight is active.
+    active_host_gated: AtomicU32,
+}
+
+impl MemoryGate {
+    /// Pop any completed `deferred_flights`, updating `active_host_gated` and
+    /// returning the completed closures so callers drop them OUTSIDE
+    /// `self.state` (avoiding re-entering `MemoryGate` from `PooledEvent::drop`).
+    fn prune_deferred_locked(&self, state: &mut MemoryGateState) -> Vec<DeferredFlightDone> {
+        if state.deferred_flights.is_empty() {
+            return Vec::new();
+        }
+        let mut done = Vec::new();
+        let mut remaining = VecDeque::with_capacity(state.deferred_flights.len());
+        while let Some(pred) = state.deferred_flights.pop_front() {
+            if pred() {
+                done.push(pred);
+            } else {
+                remaining.push_back(pred);
+            }
+        }
+        state.deferred_flights = remaining;
+        if !done.is_empty() {
+            state.active_host_gated = state.active_host_gated.saturating_sub(done.len() as u32);
+            self.active_host_gated
+                .store(state.active_host_gated, AtomicOrdering::Release);
+            if state.active_host_gated == 0 && state.changing_memory_waiting > 0 {
+                self.changed.notify_all();
+            }
+        }
+        done
+    }
 }
 
 pub(crate) struct ChangingMemoryGuard<'a> {
@@ -59,19 +115,55 @@ impl Drop for ChangingMemoryGuard<'_> {
 /// signaled or self-gated, preventing `libcuda.so` context-lock deadlocks.
 pub struct HostGatedFlightGuard {
     stack: Arc<StackGrowth>,
+    owner: std::thread::ThreadId,
+    released: bool,
+}
+
+impl HostGatedFlightGuard {
+    /// Transfer this flight permit to `MemoryGate` to be retired automatically
+    /// once `done()` returns `true` (e.g. a recorded `PooledEvent::query()`),
+    /// eliminating `cuLaunchHostFunc` from the decode hot path.
+    pub(crate) fn release_when(mut self, done: impl Fn() -> bool + Send + 'static) {
+        self.released = true;
+        let gate = &self.stack.memory_gate;
+        let retired = {
+            let mut state = gate
+                .state
+                .lock()
+                .expect("a device's driver memory gate lock is never poisoned");
+            remove_unreleased_owner(&mut state.unreleased_owners, self.owner);
+            state.deferred_flights.push_back(Box::new(done));
+            let retired = gate.prune_deferred_locked(&mut state);
+            // Wake any `changing_memory()` waiter that entered indefinite
+            // `wait()` while `deferred_flights` was empty so it transitions to
+            // the bounded `wait_timeout` pruning loop for this deferred flight.
+            if state.changing_memory_waiting > 0 {
+                gate.changed.notify_all();
+            }
+            retired
+        };
+        drop(retired);
+    }
 }
 
 impl Drop for HostGatedFlightGuard {
     fn drop(&mut self) {
-        let mut state = self
-            .stack
-            .memory_gate
+        if self.released {
+            return;
+        }
+        let gate = &self.stack.memory_gate;
+        let mut state = gate
             .state
             .lock()
             .expect("a device's driver memory gate lock is never poisoned");
+        remove_unreleased_owner(&mut state.unreleased_owners, self.owner);
         state.active_host_gated = state.active_host_gated.saturating_sub(1);
-        if state.active_host_gated == 0 && state.changing_memory_waiting > 0 {
-            self.stack.memory_gate.changed.notify_all();
+        gate.active_host_gated
+            .store(state.active_host_gated, AtomicOrdering::Release);
+        if state.changing_memory_waiting > 0
+            && (state.active_host_gated == 0 || !state.deferred_flights.is_empty())
+        {
+            gate.changed.notify_all();
         }
     }
 }
@@ -180,6 +272,10 @@ driver! {
     occupancy_max_active_blocks: unsafe extern "system" fn(*mut c_int, Handle, c_int, usize) -> ResultCode => "cuOccupancyMaxActiveBlocksPerMultiprocessor",
     error_string: unsafe extern "system" fn(ResultCode, *mut *const c_char) -> ResultCode => "cuGetErrorString";
     optional {
+        // Driver API 5.5+: stream priority range and prioritized stream creation
+        // (used to isolate high-priority decode demand H2D from background copies).
+        ctx_get_stream_priority_range: unsafe extern "system" fn(*mut c_int, *mut c_int) -> ResultCode => "cuCtxGetStreamPriorityRange",
+        stream_create_with_priority: unsafe extern "system" fn(*mut Handle, c_uint, c_int) -> ResultCode => "cuStreamCreateWithPriority",
         // Driver API 11.7+: a graph node of stream memory operations on a
         // 32-bit word (a host gate's wait, a device signal to the host), and
         // its word and value set on an executable graph.
@@ -198,6 +294,10 @@ driver! {
         graph_exec_destroy: unsafe extern "system" fn(Handle) -> ResultCode => "cuGraphExecDestroy",
         graph_destroy: unsafe extern "system" fn(Handle) -> ResultCode => "cuGraphDestroy",
         graph_exec_kernel_node_set_params: unsafe extern "system" fn(Handle, Handle, *const KernelNodeParams) -> ResultCode => "cuGraphExecKernelNodeSetParams_v2",
+        // Driver API 10.0+: a node that performs a host/device memcpy, and its
+        // parameters updated on an executable graph.
+        graph_add_memcpy_node: unsafe extern "system" fn(*mut Handle, Handle, *const Handle, usize, *const Memcpy3DParams, Handle) -> ResultCode => "cuGraphAddMemcpyNode",
+        graph_exec_memcpy_node_set_params: unsafe extern "system" fn(Handle, Handle, *const Memcpy3DParams, Handle) -> ResultCode => "cuGraphExecMemcpyNodeSetParams",
         // Driver API 11.1+: a node that records an event, and that event set
         // on an executable graph.
         graph_add_event_record_node: unsafe extern "system" fn(*mut Handle, Handle, *const Handle, usize, Handle) -> ResultCode => "cuGraphAddEventRecordNode",
@@ -348,6 +448,12 @@ pub(crate) struct ContextInner {
     /// default stream it would also wait for every later queued launch of
     /// the blocking execution streams (a pipelined next step).
     transfer: Handle,
+    /// Pre-allocated `CU_EVENT_BLOCKING_SYNC` events reused by
+    /// [`Context::synchronize`] and [`transfer_and_sync`] so uploads, downloads,
+    /// and stream waits never call `cuEventCreate` or `cuEventDestroy_v2`
+    /// while a host-gated compute flight is active (avoiding driver context
+    /// lock deadlocks on Windows WDDM).
+    blocking_events: std::sync::Mutex<Vec<Handle>>,
     /// Where the device's memory is the host's, what the driver holds for
     /// the process outside its resident set: each allocation below adds
     /// itself as it is made and takes itself off as it is freed (device
@@ -418,6 +524,7 @@ impl Context {
             raw,
             ordinal,
             transfer: std::ptr::null_mut(),
+            blocking_events: std::sync::Mutex::new(Vec::new()),
             driver_memory: OnceLock::new(),
             own_entry: OnceLock::new(),
             stack: stack_growth(ordinal),
@@ -431,10 +538,52 @@ impl Context {
             let _current = context.enter()?;
             let mut stream = std::ptr::null_mut();
             unsafe { context.driver.check((context.driver.stream_create)(&mut stream, CU_STREAM_NON_BLOCKING), "transfer stream creation")? };
+            // Pre-warm blocking sync events while the context is idle so
+            // runtime uploads/downloads/waits never call `cuEventCreate` or
+            // `cuEventDestroy_v2` during host-gated flights.
+            let mut events = Vec::with_capacity(2);
+            for _ in 0..2 {
+                let mut event = std::ptr::null_mut();
+                if unsafe { (context.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC) } == 0 && !event.is_null() {
+                    events.push(event);
+                }
+            }
+            *context
+                .blocking_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = events;
             stream
         };
         context.raise_stack(RESERVED_STACK_BYTES)?;
         Ok(Arc::new(context))
+    }
+
+    /// Borrow a pooled `CU_EVENT_BLOCKING_SYNC` handle for this context,
+    /// creating one only on pool miss. Caller must have already entered this
+    /// context and must return the handle via [`Self::release_blocking_event`].
+    fn acquire_blocking_event(&self, what: &'static str) -> Result<Handle, DriverError> {
+        if let Some(event) = self
+            .blocking_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+        {
+            return Ok(event);
+        }
+        let mut event = std::ptr::null_mut();
+        unsafe { self.driver.check((self.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC), what)? };
+        Ok(event)
+    }
+
+    /// Return a `CU_EVENT_BLOCKING_SYNC` handle to this context's pool so it
+    /// is never destroyed via `cuEventDestroy_v2` during active flights.
+    fn release_blocking_event(&self, event: Handle) {
+        if !event.is_null() {
+            self.blocking_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(event);
+        }
     }
 
     /// Wait for every command queued on `stream` to complete, the thread
@@ -442,13 +591,12 @@ impl Context {
     /// them. This is the one way the host waits for a stream.
     pub(crate) fn synchronize(&self, stream: Handle, what: &'static str) -> Result<(), DriverError> {
         let _current = self.enter()?;
-        let mut event = std::ptr::null_mut();
-        unsafe { self.driver.check((self.driver.event_create)(&mut event, EVENT_BLOCKING_SYNC), what)? };
+        let event = self.acquire_blocking_event(what)?;
         let waited = self
             .driver
             .check(unsafe { self.enqueue().event_record(event, stream) }, what)
             .and_then(|()| self.driver.check(unsafe { (self.driver.event_synchronize)(event) }, what));
-        unsafe { (self.driver.event_destroy)(event) };
+        self.release_blocking_event(event);
         waited
     }
 
@@ -549,46 +697,33 @@ impl Context {
     /// unresolved host-signaled `WAIT_VALUE_32` gate in flight (which would
     /// deadlock inside `libcuda.so`'s context lock).
     pub(crate) fn changing_memory(&self) -> ChangingMemoryGuard<'_> {
-        let gate = &self.stack.memory_gate;
-        let mut state = gate
-            .state
-            .lock()
-            .expect("a device's driver memory gate lock is never poisoned");
-        state.changing_memory_waiting += 1;
-        while state.changing_memory_active || state.active_host_gated > 0 {
-            state = gate
-                .changed
-                .wait(state)
-                .expect("a device's driver memory gate lock is never poisoned");
-        }
-        state.changing_memory_waiting -= 1;
-        state.changing_memory_active = true;
-        drop(state);
-        ChangingMemoryGuard { gate }
+        self.stack.changing_memory()
     }
 
     /// Acquire a shared permit before submitting a compute-stream flight that
     /// may park on a host-signaled `WAIT_VALUE_32` gate. Waits for any active
-    /// or waiting `changing_memory()` call first, then blocks subsequent
-    /// `changing_memory()` calls until this guard is dropped (when the gate is
-    /// signaled on the Copy stream or self-gated on GPU).
+    /// or waiting `changing_memory()` call first (unless this thread already
+    /// holds an un-deferred permit), then blocks subsequent `changing_memory()`
+    /// calls until this guard is dropped (or its deferred completion predicate
+    /// retires).
     pub(crate) fn begin_host_gated_flight(&self) -> HostGatedFlightGuard {
+        StackGrowth::begin_host_gated_flight(&self.stack)
+    }
+
+    /// Whether any compute-stream flight that may park on a host-signaled
+    /// `WAIT_VALUE_32` gate is currently active on this device.
+    pub(crate) fn has_active_host_gated_flight(&self) -> bool {
         let gate = &self.stack.memory_gate;
-        let mut state = gate
-            .state
-            .lock()
-            .expect("a device's driver memory gate lock is never poisoned");
-        while state.changing_memory_active || state.changing_memory_waiting > 0 {
-            state = gate
-                .changed
-                .wait(state)
-                .expect("a device's driver memory gate lock is never poisoned");
+        if gate.active_host_gated.load(AtomicOrdering::Acquire) == 0 {
+            return false;
         }
-        state.active_host_gated += 1;
-        drop(state);
-        HostGatedFlightGuard {
-            stack: Arc::clone(&self.stack),
-        }
+        let retired = if let Ok(mut state) = gate.state.try_lock() {
+            gate.prune_deferred_locked(&mut state)
+        } else {
+            Vec::new()
+        };
+        drop(retired);
+        gate.active_host_gated.load(AtomicOrdering::Acquire) > 0
     }
 
     /// Charge the driver memory of this context's device that no
@@ -622,7 +757,7 @@ impl Context {
     /// (`stack_growth`), and this context charges it to its device store's
     /// own entry and, where the device's memory is the host's, to the driver
     /// memory.
-    pub(crate) fn reserve_function_stack(&self, function: Handle) -> Result<(), DriverError> {
+    pub(crate) fn reserve_function_stack(&self, name: &str, function: Handle) -> Result<(), DriverError> {
         let mut local = 0;
         {
             let _current = self.enter()?;
@@ -647,6 +782,15 @@ impl Context {
                 stack.1.push(Charge::took(change, entry, taken, Wiring::Pageable));
             }
         }
+        if local > 1024 || taken > 0 {
+            tracing::info!(
+                kernel = name,
+                local_bytes = local,
+                taken_bytes = taken,
+                stack_limit = self.stack_limit.load(std::sync::atomic::Ordering::Acquire),
+                "CUDA kernel local stack reservation"
+            );
+        }
         Ok(())
     }
 
@@ -669,6 +813,13 @@ impl Context {
         let next = Charge::took(change, entry, peak_bytes, Wiring::Pageable);
         drop(guard.1.replace(next));
         self.driver_allocated(delta);
+        if delta >= (32 << 20) {
+            tracing::info!(
+                delta_bytes = delta,
+                peak_bytes,
+                "CUDA context graph pool charge grew"
+            );
+        }
     }
 
     pub fn ordinal(&self) -> c_int {
@@ -717,7 +868,13 @@ impl DropInChange for ContextInner {
     /// The context's release, which returns the stack and retained graph pool
     /// memory it holds, runs before the fields' charges drop inside one change.
     fn before_drop(&mut self) {
-        if !self.transfer.is_null() {
+        let blocking_events = std::mem::take(
+            &mut *self
+                .blocking_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if !self.transfer.is_null() || !blocking_events.is_empty() {
             let mut previous = std::ptr::null_mut();
             let entered = unsafe {
                 self.driver
@@ -732,8 +889,17 @@ impl DropInChange for ContextInner {
                     })
             };
             if let Ok(_current) = entered {
-                unsafe {
-                    (self.driver.stream_destroy)(self.transfer);
+                for event in blocking_events {
+                    if !event.is_null() {
+                        unsafe {
+                            (self.driver.event_destroy)(event);
+                        }
+                    }
+                }
+                if !self.transfer.is_null() {
+                    unsafe {
+                        (self.driver.stream_destroy)(self.transfer);
+                    }
                 }
             }
         }
@@ -770,10 +936,12 @@ const CU_LIMIT_STACK_SIZE: c_int = 0;
 const LOCAL_SIZE_BYTES: c_int = 3;
 
 /// The per-thread stack every context of the process reserves when it is
-/// retained, before anything measures the device: the usable capacity then
-/// already excludes it, and the engine's kernels, whose frames reach 1,528
-/// bytes on Ada and Ampere, never grow it.
-pub(crate) const RESERVED_STACK_BYTES: usize = 2048;
+/// retained, before anything measures the device: matches CUDA's default
+/// 1024-byte stack limit (all tuned DS4/Qwen kernels stay well under 1024 B,
+/// e.g. `<= 96 B` on SM120/SM86), avoiding ~340 MiB of unnecessary pre-reserved
+/// stack on 170-SM GPUs while [`Context::reserve_function_stack`] still raises
+/// the limit dynamically for any kernel whose `LOCAL_SIZE_BYTES` exceeds it.
+pub(crate) const RESERVED_STACK_BYTES: usize = 1024;
 
 /// Device memory the process's stack reservation took beyond
 /// `RESERVED_STACK_BYTES`, per device ordinal: the driver keeps it for the
@@ -797,6 +965,87 @@ impl StackGrowth {
 
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn changing_memory(&self) -> ChangingMemoryGuard<'_> {
+        let gate = &self.memory_gate;
+        let mut state = gate
+            .state
+            .lock()
+            .expect("a device's driver memory gate lock is never poisoned");
+        state.changing_memory_waiting += 1;
+        loop {
+            let retired = gate.prune_deferred_locked(&mut state);
+            if !retired.is_empty() {
+                drop(state);
+                drop(retired);
+                state = gate
+                    .state
+                    .lock()
+                    .expect("a device's driver memory gate lock is never poisoned");
+                continue;
+            }
+            if !state.changing_memory_active && state.active_host_gated == 0 {
+                break;
+            }
+            if state.active_host_gated > 0 && !state.deferred_flights.is_empty() {
+                let (guard, _) = gate
+                    .changed
+                    .wait_timeout(state, Duration::from_micros(200))
+                    .expect("a device's driver memory gate lock is never poisoned");
+                state = guard;
+            } else {
+                state = gate
+                    .changed
+                    .wait(state)
+                    .expect("a device's driver memory gate lock is never poisoned");
+            }
+        }
+        state.changing_memory_waiting -= 1;
+        state.changing_memory_active = true;
+        drop(state);
+        ChangingMemoryGuard { gate }
+    }
+
+    fn begin_host_gated_flight(self: &Arc<Self>) -> HostGatedFlightGuard {
+        let gate = &self.memory_gate;
+        let me = std::thread::current().id();
+        let retired = {
+            let mut state = gate
+                .state
+                .lock()
+                .expect("a device's driver memory gate lock is never poisoned");
+            while state.changing_memory_active
+                || (state.changing_memory_waiting > 0 && !state.unreleased_owners.contains(&me))
+            {
+                let pruned = gate.prune_deferred_locked(&mut state);
+                if !pruned.is_empty() {
+                    drop(state);
+                    drop(pruned);
+                    state = gate
+                        .state
+                        .lock()
+                        .expect("a device's driver memory gate lock is never poisoned");
+                    continue;
+                }
+                state = gate
+                    .changed
+                    .wait(state)
+                    .expect("a device's driver memory gate lock is never poisoned");
+            }
+            let pruned = gate.prune_deferred_locked(&mut state);
+            state.active_host_gated += 1;
+            state.unreleased_owners.push(me);
+            gate.active_host_gated
+                .store(state.active_host_gated, AtomicOrdering::Release);
+            pruned
+        };
+        drop(retired);
+        HostGatedFlightGuard {
+            stack: Arc::clone(self),
+            owner: me,
+            released: false,
+        }
     }
 }
 
@@ -824,15 +1073,6 @@ pub(crate) const NOT_READY: c_int = 600;
 pub(crate) struct Stream {
     raw: Handle,
     context: Arc<Context>,
-    /// Where the host's wakes behind this stream's writes of host words run
-    /// (`direct::HostWord`), made at its first such write. Each wake waits
-    /// there for its write, so this stream's work waits for no host
-    /// function, and a stream runs its work in order, so the only wakes
-    /// ahead of one are behind writes that landed before its own. No other
-    /// stream's unfinished work can hold it, as one wake stream for all
-    /// writers would: a wake queued behind a running kernel's later write
-    /// held every wake queued after it.
-    wakes: OnceLock<Arc<Stream>>,
 }
 
 unsafe impl Send for Stream {}
@@ -854,22 +1094,43 @@ impl Stream {
         Ok(Arc::new(Self {
             raw,
             context: context.clone(),
-            wakes: OnceLock::new(),
+        }))
+    }
+
+    /// Create a non-blocking CUDA stream at the device's highest priority
+    /// (`greatestPriority` from `cuCtxGetStreamPriorityRange`), falling back to
+    /// [`Self::new`] if the driver does not expose stream priorities.
+    pub fn new_high_priority(context: &Arc<Context>) -> Result<Arc<Self>, DriverError> {
+        let (Some(get_range), Some(create_prio)) = (
+            context.driver.ctx_get_stream_priority_range,
+            context.driver.stream_create_with_priority,
+        ) else {
+            return Self::new(context);
+        };
+        let _current = context.enter()?;
+        let mut least: c_int = 0;
+        let mut greatest: c_int = 0;
+        unsafe {
+            context.driver.check(
+                get_range(&mut least, &mut greatest),
+                "stream priority range query",
+            )?;
+        }
+        let mut raw = std::ptr::null_mut();
+        unsafe {
+            context.driver.check(
+                create_prio(&mut raw, CU_STREAM_NON_BLOCKING, greatest),
+                "high-priority stream creation",
+            )?;
+        }
+        Ok(Arc::new(Self {
+            raw,
+            context: context.clone(),
         }))
     }
 
     pub fn raw(&self) -> Handle {
         self.raw
-    }
-
-    /// The stream the host's wakes behind this stream's writes run on
-    /// ([`Self::wakes`]).
-    pub(crate) fn wakes(&self) -> Result<&Stream, DriverError> {
-        if let Some(wakes) = self.wakes.get() {
-            return Ok(wakes);
-        }
-        let made = Self::new(&self.context)?;
-        Ok(self.wakes.get_or_init(|| made))
     }
 
     pub fn context(&self) -> &Arc<Context> {
@@ -878,6 +1139,20 @@ impl Stream {
 
     pub fn synchronize(&self) -> Result<(), DriverError> {
         self.context.synchronize(self.raw, "stream synchronization")
+    }
+
+    /// Synchronize the stream directly via `cuStreamSynchronize`, without
+    /// creating or destroying any CUDA event handles (`cuEventCreate` /
+    /// `cuEventDestroy_v2` take the driver's context write-lock and deadlock
+    /// against parked `WAIT_VALUE_32` host-gated compute graphs on WDDM).
+    pub fn synchronize_direct(&self) -> Result<(), DriverError> {
+        let _current = self.context.enter()?;
+        unsafe {
+            self.context.driver.check(
+                (self.context.driver.stream_synchronize)(self.raw),
+                "stream synchronization",
+            )
+        }
     }
 
     /// `true` once every command queued on the stream has completed; it
@@ -1003,6 +1278,10 @@ impl Event {
 
     pub(crate) fn raw(&self) -> Handle {
         self.raw
+    }
+
+    pub(crate) fn context(&self) -> &Arc<Context> {
+        &self.context
     }
 
     pub fn record(&self, stream: &Stream) -> Result<(), DriverError> {
@@ -1608,13 +1887,7 @@ fn transfer_and_sync(
     let _current = context.enter()?;
     let driver = &context.driver;
     run_transfer_and_sync(
-        || {
-            let mut event = std::ptr::null_mut();
-            unsafe {
-                driver.check((driver.event_create)(&mut event, EVENT_BLOCKING_SYNC), sync_operation)?;
-            }
-            Ok(event)
-        },
+        || context.acquire_blocking_event(sync_operation),
         || driver.check(enqueue(), operation),
         |&event| {
             driver.check(
@@ -1626,9 +1899,7 @@ fn transfer_and_sync(
         || unsafe {
             (driver.stream_synchronize)(context.transfer);
         },
-        |event| unsafe {
-            (driver.event_destroy)(event);
-        },
+        |event| context.release_blocking_event(event),
     )
 }
 
@@ -1677,6 +1948,73 @@ pub(crate) fn download(
             .enqueue()
             .download_async(bytes.as_mut_ptr().cast(), pointer, bytes.len(), context.transfer)
     })
+}
+
+/// `CUDA_MEMCPY3D_v2` (200 bytes on 64-bit targets).
+#[repr(C)]
+pub(crate) struct Memcpy3DParams {
+    src_x_in_bytes: usize,
+    src_y: usize,
+    src_z: usize,
+    src_lod: usize,
+    src_memory_type: c_uint,
+    src_host: *const c_void,
+    src_device: u64,
+    src_array: Handle,
+    reserved0: *mut c_void,
+    src_pitch: usize,
+    src_height: usize,
+    dst_x_in_bytes: usize,
+    dst_y: usize,
+    dst_z: usize,
+    dst_lod: usize,
+    dst_memory_type: c_uint,
+    dst_host: *mut c_void,
+    dst_device: u64,
+    dst_array: Handle,
+    reserved1: *mut c_void,
+    dst_pitch: usize,
+    dst_height: usize,
+    width_in_bytes: usize,
+    height: usize,
+    depth: usize,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Memcpy3DParams>() == 200);
+
+impl Memcpy3DParams {
+    /// 1D host-to-device copy of `bytes` bytes (`CU_MEMORYTYPE_HOST = 1` ->
+    /// `CU_MEMORYTYPE_DEVICE = 2`).
+    pub(crate) fn host_to_device(dst_device: u64, src_host: *const u8, bytes: usize) -> Self {
+        Self {
+            src_x_in_bytes: 0,
+            src_y: 0,
+            src_z: 0,
+            src_lod: 0,
+            src_memory_type: 1,
+            src_host: src_host.cast(),
+            src_device: 0,
+            src_array: std::ptr::null_mut(),
+            reserved0: std::ptr::null_mut(),
+            src_pitch: 0,
+            src_height: 0,
+            dst_x_in_bytes: 0,
+            dst_y: 0,
+            dst_z: 0,
+            dst_lod: 0,
+            dst_memory_type: 2,
+            dst_host: std::ptr::null_mut(),
+            dst_device,
+            dst_array: std::ptr::null_mut(),
+            reserved1: std::ptr::null_mut(),
+            dst_pitch: 0,
+            dst_height: 0,
+            width_in_bytes: bytes,
+            height: 1,
+            depth: 1,
+        }
+    }
 }
 
 /// `CUDA_KERNEL_NODE_PARAMS_v2`.
@@ -1851,6 +2189,8 @@ impl GraphFrontier {
 /// them, each after every current sink of the DAG.
 pub(crate) struct Graph {
     raw: Handle,
+    /// Leading host-to-device upload-mirror memcpy node, where present.
+    upload: Option<Handle>,
     /// Every kernel node, in order of addition.
     nodes: Vec<Handle>,
     /// Every event-record node of a mark ([`Self::push_mark`]), in order of
@@ -1874,12 +2214,34 @@ impl Graph {
         }
         Ok(Self {
             raw,
+            upload: None,
             nodes: Vec::new(),
             marks: Vec::new(),
             operations: Vec::new(),
             dag: GraphFrontier::new(),
             context: context.clone(),
         })
+    }
+
+    /// Add the leading host-to-device memcpy node mirroring pinned host upload
+    /// storage into device VRAM, ordered before every subsequent node in the
+    /// graph's DAG.
+    pub fn push_upload(&mut self, dst_device: u64, src_host: *const u8, bytes: usize) -> Result<(), DriverError> {
+        assert!(self.upload.is_none(), "a graph holds at most one upload mirror node");
+        let add = graph_symbol(self.context.driver.graph_add_memcpy_node)?;
+        let _current = self.context.enter()?;
+        let mut raw = std::ptr::null_mut();
+        let dependencies = self.dag.barrier_dependencies();
+        let params = Memcpy3DParams::host_to_device(dst_device, src_host, bytes);
+        unsafe {
+            self.context.driver.check(
+                add(&mut raw, self.raw, dependencies.as_ptr(), dependencies.len(), &params, self.context.raw),
+                "kernel graph memcpy node",
+            )?;
+        }
+        self.upload = Some(raw);
+        self.dag.commit_barrier(raw, false);
+        Ok(())
     }
 
     /// Add an event-record node of a mark, recording `event` once every
@@ -1991,6 +2353,11 @@ impl Graph {
         Ok(())
     }
 
+    /// Leading upload-mirror memcpy node, where present.
+    pub fn upload_node(&self) -> Option<Handle> {
+        self.upload
+    }
+
     /// Kernel node `index`, by order of addition.
     pub fn node(&self, index: usize) -> Handle {
         self.nodes[index]
@@ -2081,6 +2448,20 @@ impl GraphExec {
             self.context
                 .driver
                 .check(set(self.raw, node, params), "kernel graph node parameter update")
+        }
+    }
+
+    /// Set the parameters of `node`, a host-to-device memcpy node of the graph
+    /// this executable was instantiated from, for every launch after this call.
+    pub fn set_upload(&self, node: Handle, dst_device: u64, src_host: *const u8, bytes: usize) -> Result<(), DriverError> {
+        let set = graph_symbol(self.context.driver.graph_exec_memcpy_node_set_params)?;
+        let _current = self.context.enter()?;
+        let params = Memcpy3DParams::host_to_device(dst_device, src_host, bytes);
+        unsafe {
+            self.context.driver.check(
+                set(self.raw, node, &params, self.context.raw),
+                "kernel graph memcpy node parameter update",
+            )
         }
     }
 
@@ -2654,9 +3035,9 @@ pub(crate) fn load_module(
             .map(|(entry, change)| Charge::took(change, entry, taken, Wiring::Pageable)),
     }));
     drop(change);
-    for &function in &functions {
+    for (&name, &function) in entries.iter().zip(&functions) {
         context
-            .reserve_function_stack(function)
+            .reserve_function_stack(name, function)
             .map_err(JitError::Driver)?;
     }
     Ok((module, functions))
@@ -3068,5 +3449,139 @@ mod tests {
         // CUDA_ERROR_LAUNCH_FAILED = 719) must propagate as errors.
         assert_eq!(classify_query_status(700), Err(700));
         assert_eq!(classify_query_status(719), Err(719));
+    }
+
+    /// Regression for lost wakeup in `HostGatedFlightGuard::release_when`:
+    /// when a background thread enters `changing_memory()` while a host-gated
+    /// flight is still un-deferred (`deferred_flights` empty), it parks in
+    /// indefinite `Condvar::wait`. Calling `release_when()` with a still-running
+    /// predicate must wake that waiter into the bounded polling loop so a
+    /// subsequent `begin_host_gated_flight()` on the submitting thread never
+    /// deadlocks once the first flight finishes.
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test starts threads of its own"
+    )]
+    fn memory_gate_release_when_wakes_waiting_changing_memory_and_subsequent_flight() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+
+        let stack = Arc::new(StackGrowth::default());
+        let flight0_done = Arc::new(AtomicBool::new(false));
+        let guard0 = StackGrowth::begin_host_gated_flight(&stack);
+
+        // Background thread enters `changing_memory()` while `deferred_flights`
+        // is empty and blocks with `changing_memory_waiting == 1`.
+        let (mem_entered_tx, mem_entered_rx) = mpsc::channel();
+        let (mem_done_tx, mem_done_rx) = mpsc::channel();
+        let mem_stack = Arc::clone(&stack);
+        let mem_thread = std::thread::spawn(move || {
+            let _ = mem_entered_tx.send(());
+            let _changing = mem_stack.changing_memory();
+            let _ = mem_done_tx.send(());
+        });
+        mem_entered_rx.recv().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while stack.memory_gate.state.lock().unwrap().changing_memory_waiting == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "changing_memory waiter never entered MemoryGate"
+            );
+            std::thread::sleep(Duration::from_micros(50));
+        }
+
+        // Defer flight 0 while it is still running (`flight0_done == false`),
+        // then simulate flight 0 completing shortly after the submitting thread
+        // calls `begin_host_gated_flight()` for flight 1.
+        let pred_flag = Arc::clone(&flight0_done);
+        guard0.release_when(move || pred_flag.load(AtomicOrdering::Acquire));
+
+        let completer_flag = Arc::clone(&flight0_done);
+        let completer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            completer_flag.store(true, AtomicOrdering::Release);
+        });
+
+        let (flight1_tx, flight1_rx) = mpsc::channel();
+        let f1_stack = Arc::clone(&stack);
+        let f1_thread = std::thread::spawn(move || {
+            let guard1 = StackGrowth::begin_host_gated_flight(&f1_stack);
+            drop(guard1);
+            let _ = flight1_tx.send(());
+        });
+
+        mem_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("changing_memory() deadlocked waiting on deferred flight");
+        flight1_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("subsequent begin_host_gated_flight() deadlocked behind changing_memory()");
+
+        completer.join().unwrap();
+        mem_thread.join().unwrap();
+        f1_thread.join().unwrap();
+        assert_eq!(
+            stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
+            0
+        );
+    }
+
+    /// Regression for re-entrant `begin_host_gated_flight()` AB-BA deadlock:
+    /// if a thread already holds an un-deferred `HostGatedFlightGuard` (such as
+    /// `DirectBatch::mark_host_gated`) while a background thread queues in
+    /// `changing_memory()` (`changing_memory_waiting == 1`), a nested
+    /// `begin_host_gated_flight()` on that same thread must proceed rather than
+    /// blocking behind the waiting `changing_memory()`.
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test starts threads of its own"
+    )]
+    fn memory_gate_reentrant_begin_host_gated_flight_never_deadlocks_against_waiting_changing_memory() {
+        use std::sync::mpsc;
+
+        let stack = Arc::new(StackGrowth::default());
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker_stack = Arc::clone(&stack);
+        let worker = std::thread::spawn(move || {
+            let guard1 = StackGrowth::begin_host_gated_flight(&worker_stack);
+
+            let (mem_done_tx, mem_done_rx) = mpsc::channel();
+            let mem_stack = Arc::clone(&worker_stack);
+            let mem_thread = std::thread::spawn(move || {
+                let _changing = mem_stack.changing_memory();
+                let _ = mem_done_tx.send(());
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while worker_stack.memory_gate.state.lock().unwrap().changing_memory_waiting == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "changing_memory waiter never entered MemoryGate"
+                );
+                std::thread::sleep(Duration::from_micros(50));
+            }
+
+            // Re-entrant acquisition on the same thread must not block behind
+            // the waiting `changing_memory()` call.
+            let guard2 = StackGrowth::begin_host_gated_flight(&worker_stack);
+            drop(guard2);
+            drop(guard1);
+
+            mem_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("changing_memory() did not wake after both guards dropped");
+            mem_thread.join().unwrap();
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("re-entrant begin_host_gated_flight() deadlocked against waiting changing_memory()");
+        worker.join().unwrap();
+        assert_eq!(
+            stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
+            0
+        );
     }
 }

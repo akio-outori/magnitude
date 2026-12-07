@@ -526,6 +526,9 @@ fn indexer_scores_cuda_wide_shapes_equal_the_reference_scores() {
     };
     check_cuda_wide_shape(&device, 64, 128, 256, 3, 290, true, true, 101, "H=64 W=512 pool");
     check_cuda_wide_shape(&device, 32, 128, 256, 2, 70, false, false, 102, "H=32 W=512 qwen");
+    check_cuda_wide_shape(&device, 32, P, S, 3, 513, true, false, 103, "H=32 W=128 odd scattered");
+    check_cuda_wide_shape(&device, 32, P, S, 3, 521, true, true, 104, "H=32 W=128 odd pooled");
+    check_cuda_wide_shape(&device, 64, P, S, 3, 513, true, false, 105, "H=64 W=128 odd paired");
 }
 
 /// The time of `indexer_score` on Metal at DeepSeek V4.1 Flash's prefill
@@ -614,7 +617,11 @@ fn indexer_score_at_deepseek_v41_prefill_shape_times() {
             indexer_score::Elements { A: Element::bf16() },
             &statics,
             vec![point],
-            seismic::NumericalRequirement::RoundingSteps { alpha: 8., activation: Some(seismic::DType::BF16) },
+            seismic::NumericalRequirement::FidelityMargin {
+                margin_bits: seismic::MARGIN_BITS,
+                activation: Some(seismic::DType::BF16),
+                weight_noise: None,
+            },
             seismic::Strategy::Survey(seismic::SurveyPlan {
                 samples: 15,
                 min_sample_seconds: 0.001,

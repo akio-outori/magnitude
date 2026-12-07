@@ -127,9 +127,10 @@ pub fn describe_projector(
         .map_err(Error::ProjectorIdentity)?;
     let meta = ProjectorMetadata::open(directory);
     let epsilon = meta.positive_number("clip.vision.attention.layer_norm_epsilon")?;
+    let tensors = meta.tensors()?;
     let mut r = Reader {
         meta,
-        tensors: Tensors::new(directory),
+        tensors,
         epsilon,
     };
     // The released tower's feed-forward is the erf GELU.
@@ -184,6 +185,7 @@ pub fn describe_projector(
         positions: Some(positions),
         norm: None,
         registers: Some(r.tensors.bind("v.class_embd", &[registers, hidden])?),
+        register_positions: None,
     };
 
     let mut blocks = Vec::with_capacity(depth as usize);
@@ -215,6 +217,8 @@ pub fn describe_projector(
                 down: r.linear(&format!("{p}.ffn_down"), hidden, intermediate)?,
             },
             feedforward_post_norm: None,
+            ls1: None,
+            ls2: None,
         });
     }
 

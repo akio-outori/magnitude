@@ -14,7 +14,7 @@ use magnitude_family_contracts::{
     HistoryReads, HistoryRows, HistorySource, HyperConnectionMixing, HyperConnectionWeights,
     InputNorm, ProjectedRows, RowProducer, RowRounding, TokenDomain,
     ImportTransform, ModelDefinition, ModelFamily, NGramGate, NGramHash, NGramInput, NGramMedia,
-    Operator, OutputForm, RowRange, ScaleCodes, OutputProjection, OutputRotary,
+    Operator, OutputForm, RowRange, ScaleCodes, ScaledActivations, OutputProjection, OutputRotary,
     QueryProjection, ResidualForm, Rotary, RouteNormalization, RoutedFfn, ScoreFunction,
     SharedExpertGate, ValueNorm, ValueSource,
 };
@@ -202,6 +202,8 @@ fn check_attention(
             HistoryRows::Own(RowProducer::Projected(ProjectedRows {
                 key,
                 value,
+                key_conv: None,
+                value_conv: None,
                 key_norm,
                 value_norm,
                 domain,
@@ -259,7 +261,10 @@ fn check_attention(
         assert_eq!(rotation.amplitude, 1.0);
     }
     assert_eq!(attention.scale, (width as f64).powf(-0.5));
-    assert_eq!(attention.sinks.as_ref().unwrap().shape, [heads]);
+    assert!(matches!(
+        &attention.sinks,
+        magnitude_family_contracts::AttentionSinks::Static(sinks) if sinks.shape == [heads]
+    ));
     let OutputProjection::GroupedLowRank {
         groups: g,
         rank: r,
@@ -546,6 +551,7 @@ fn slice_b_binds_its_engram_layer_from_its_header() {
             tensor: "per_layer_token_embd.scale".into(),
             tile: [1, 32],
             codes: ScaleCodes::Ue8m0,
+            activations: ScaledActivations::Rounded,
         }]
     );
     let wide = streams * hidden;
@@ -562,6 +568,7 @@ fn slice_b_binds_its_engram_layer_from_its_header() {
                     tensor: "blk.1.engram_kv.scale".into(),
                     tile: [32, 32],
                     codes: ScaleCodes::Ue8m0,
+                    activations: ScaledActivations::Rounded,
                 },
                 ImportTransform::Rows(RowRange { start, rows: count }),
             ]

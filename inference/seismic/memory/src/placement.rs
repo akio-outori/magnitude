@@ -104,6 +104,10 @@ struct Ends {
     parent: Vec<usize>,
     parity: Vec<u8>,
     size: Vec<u32>,
+    /// At a block's root, the end the root lies on: the block's latest
+    /// joiner lies on the bottom, whichever member union-by-size made its
+    /// root.
+    anchor: Vec<u8>,
     /// Previously coloured buffer IDs whose `end` is still `>=` the current
     /// span's `start`. Because `colour` is called in birth order (`start`
     /// non-decreasing), any span with `end < span.start` can never overlap or
@@ -118,6 +122,7 @@ impl Ends {
             parent: Vec::with_capacity(cap),
             parity: Vec::with_capacity(cap),
             size: Vec::with_capacity(cap),
+            anchor: Vec::with_capacity(cap),
             active: Vec::new(),
         }
     }
@@ -128,6 +133,7 @@ impl Ends {
         self.parent.push(id);
         self.parity.push(0);
         self.size.push(1);
+        self.anchor.push(0);
         id
     }
 
@@ -158,6 +164,8 @@ impl Ends {
         for (root, want) in required {
             self.union(id, root, want);
         }
+        let (root, relative) = self.find(id);
+        self.anchor[root] = relative;
         Some(id)
     }
 
@@ -194,12 +202,18 @@ impl Ends {
         }
         (id, relative)
     }
+
+    /// The end `id` lies on.
+    fn side(&mut self, id: usize) -> Side {
+        let (root, relative) = self.find(id);
+        Side::BOTH[(self.anchor[root] ^ relative) as usize]
+    }
 }
 
 /// Colour the buffers of `spans` in birth order: one that would close an odd
 /// cycle of crossings is lifted onto the top side, and each other lies on
-/// the end of its parity relative to its block's root, the root on the
-/// bottom. `scratch` buffers are not coloured: they are lifted onto the
+/// the end of its parity relative to its block's latest joiner, that
+/// joiner on the bottom. `scratch` buffers are not coloured: they are lifted onto the
 /// bottom side.
 pub fn colour_ends(spans: &[Span], scratch: &[bool]) -> Vec<Colour> {
     assert_eq!(spans.len(), scratch.len(), "a scratch flag for each buffer");
@@ -217,7 +231,7 @@ pub fn colour_ends(spans: &[Span], scratch: &[bool]) -> Vec<Colour> {
         }
     }
     for (index, id) in coloured {
-        colours[index] = Colour::End(Side::BOTH[ends.find(id).1 as usize]);
+        colours[index] = Colour::End(ends.side(id));
     }
     colours
 }

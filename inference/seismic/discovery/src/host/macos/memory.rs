@@ -211,6 +211,14 @@ pub(super) struct Served {
 /// The process's samples' snapshots, in order.
 static SERVED: std::sync::Mutex<Option<Served>> = std::sync::Mutex::new(None);
 
+/// Clear this process's cached snapshot history (including any latched `file_floor`),
+/// so the next host sample starts fresh — matching a newly spawned worker process.
+pub(crate) fn reset_sample_history() {
+    *SERVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
 /// The VM's counts and this process's own paging as one snapshot, read in a
 /// sample that began at `began`, with the task's figures read beside it,
 /// live.
@@ -536,6 +544,7 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
             machine: cold,
             own: None,
         },
+        swapped_out: None,
         own_reclaimed: Some(OwnReclaimed {
             bytes: task.compressed,
             stored: compressed_stored(task.compressed, stored, logical),

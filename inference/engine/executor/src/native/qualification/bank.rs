@@ -1199,6 +1199,7 @@ mod tests {
             ("GS", 0),
             ("US", 0),
             ("LB", 0),
+            ("CD", 1),
             ("SN", 1),
             ("IN", 0),
         ];
@@ -1268,7 +1269,11 @@ mod tests {
         let _placement = crate::test_support::process_placement();
         let standard = ResolvedNumericalProfile::standard().requirement_of(Some(DType::BF16));
         assert!(general_up_only_bank(&metal(), Some(&standard)));
-        let exact = seismic::NumericalRequirement::RoundingSteps { alpha: 0.01, activation: Some(DType::BF16) };
+        let exact = seismic::NumericalRequirement::FidelityMargin {
+            margin_bits: 12.0,
+            activation: Some(DType::BF16),
+            weight_noise: None,
+        };
         assert!(!general_up_only_bank(&metal(), Some(&exact)));
     }
 
@@ -1320,6 +1325,7 @@ mod tests {
             ("F", FEATURES),
             ("T", TILE_ROWS),
             ("US", 0),
+            ("CD", 1),
         ];
         let resident = GeneralRoutedKernels {
             select: prepare(&device, routed_select::native_entry_with(routed_select::Elements { NW: bf16, RNW: bf16, RW: bf16, A: bf16 }), &statics),

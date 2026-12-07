@@ -122,7 +122,7 @@ pub fn configuration(
         },
         context_tokens: Some(load.context_tokens),
         service: ServiceLimits {
-            prefill_tokens: PREFILL_ROWS,
+            prefill: magnitude_scheduler::PrefillAllowance::Auto,
             decode_tokens: load.decode_rows,
             decode_share: 0.5,
             locality_seconds: 1.0,
@@ -469,7 +469,7 @@ impl Engine {
         load: &Load,
     ) -> Result<Self, String> {
         let resolved = configuration(artifacts, options, load)?;
-        let vocabulary = usize::try_from(resolved.manifest.definition.decoder.vocabulary)
+        let vocabulary = usize::try_from(resolved.manifest.definition.decoder.active_vocabulary())
             .map_err(|_| "vocabulary exceeds the host domain")?;
         let method = resolved.manifest.model.method;
         let package = std::sync::Arc::new(
@@ -514,6 +514,12 @@ impl Engine {
 
     pub fn device(&self) -> &seismic::Device {
         &self.device
+    }
+
+    /// Rows of one prefill forward for this loaded domain (may be promoted
+    /// above [`PREFILL_ROWS`] when VRAM headroom permits).
+    pub fn prefill_rows(&self) -> usize {
+        self.domain.execution_limits().max_prefill_rows
     }
 
     /// [`between_steps`] after a step, on the clock from the load's open.
@@ -730,9 +736,10 @@ impl Engine {
         if self.domain.chain_holder().is_some() {
             return Ok(());
         }
+        let prefill_rows = self.prefill_rows();
         self.domain.plan_prompt(None, true, true, |chunks| {
             let grouped = InputLayout::new(rest.len(), Vec::new())?
-                .group_chunks(PREFILL_ROWS.min(rest.len()), PREFILL_ROWS, None, chunks)?;
+                .group_chunks(prefill_rows.min(rest.len()), prefill_rows, None, chunks)?;
             Ok(grouped
                 .into_iter()
                 .map(|chunk| {
@@ -1001,10 +1008,11 @@ impl Engine {
 
     /// [`Self::prefill`], of any sequence.
     fn run_prompt(&mut self, sequence: &mut Sequence, tokens: &[TokenId], select: bool) -> Result<(), String> {
-        let chunks = tokens.chunks(PREFILL_ROWS).collect::<Vec<_>>();
+        let prefill_rows = self.prefill_rows();
+        let chunks = tokens.chunks(prefill_rows).collect::<Vec<_>>();
         for (index, chunk) in chunks.iter().enumerate() {
             let closing = select && index + 1 == chunks.len();
-            self.plan_prompt(sequence, &tokens[index * PREFILL_ROWS..], select)?;
+            self.plan_prompt(sequence, &tokens[index * prefill_rows..], select)?;
             let operation = Self::prompt_chunk(sequence, sequence.position, chunk.to_vec(), closing);
             self.step(vec![operation], &mut [&mut *sequence], None)?;
         }

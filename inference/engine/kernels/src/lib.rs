@@ -8,6 +8,31 @@
 
 include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
 
+/// Pack `(gate_cap, up_cap)` into the `LB` static extent of `glu_limit` for
+/// SITU activation (`activation = 3`): top 16 bits are `gate_cap` rounded to
+/// nearest-even BF16, bottom 16 bits are `up_cap` rounded to nearest-even BF16.
+/// Both caps must be positive and finite (and remain positive and finite after
+/// BF16 rounding).
+pub fn situ_limit_word(gate_cap: f32, up_cap: f32) -> u64 {
+    fn f32_to_bf16_rne(value: f32, name: &str) -> u64 {
+        assert!(
+            value.is_finite() && value > 0.0,
+            "{name} must be positive and finite, got {value}"
+        );
+        let bits = value.to_bits();
+        let lsb = (bits >> 16) & 1;
+        let rounded = bits.wrapping_add(0x7FFF + lsb) >> 16;
+        assert!(
+            rounded > 0 && rounded < 0x7F80,
+            "{name} {value} rounds out of positive finite BF16 range"
+        );
+        u64::from(rounded)
+    }
+    let g = f32_to_bf16_rne(gate_cap, "gate_cap");
+    let u = f32_to_bf16_rne(up_cap, "up_cap");
+    (g << 16) | u
+}
+
 /// The threadgroups of a decode landing launch (`routed_land`) as the grid
 /// word its route writes while it lands (`resolve`'s `land_groups`):
 /// streaming_words.seismic's LAND_THREADGROUPS, which every backend's
@@ -24,13 +49,22 @@ pub fn land_groups(staged: bool) -> i32 {
 }
 
 /// A decode step's words (`routed_step`'s `step` and `sequence`): the u64
-/// `sequence` as its pair (STEP_LOW, STEP_HIGH), and the rows of the step
-/// that are front rows as STEP_FRONT's bits (bit r: row r).
+/// `sequence` as its pair (STEP_LOW, STEP_HIGH), the rows of the step
+/// that are front rows as STEP_FRONT's bits (bit r: row r), and STEP_ROWS = 0
+/// (all class rows active).
 pub fn step_words(sequence: u64, front: u32) -> [i32; constants::STEP_WORDS as usize] {
+    step_words_for(sequence, front, 0)
+}
+
+/// A step's words (`routed_step`'s `step` and `sequence`) with an explicit
+/// active-row count `active_rows` (STEP_ROWS: `1..=M` active rows, or `0` for
+/// all `M` class rows active).
+pub fn step_words_for(sequence: u64, front: u32, active_rows: u32) -> [i32; constants::STEP_WORDS as usize] {
     let mut words = [0; constants::STEP_WORDS as usize];
     words[constants::STEP_LOW as usize] = sequence as u32 as i32;
     words[constants::STEP_HIGH as usize] = (sequence >> 32) as u32 as i32;
     words[constants::STEP_FRONT as usize] = front as i32;
+    words[constants::STEP_ROWS as usize] = active_rows as i32;
     words
 }
 

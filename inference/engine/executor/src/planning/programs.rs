@@ -40,6 +40,13 @@ impl ImportProgramSlot {
         Self::between(weight.upload, weight.resident)
     }
 
+    /// The import slot required to make `weight` resident, or `None` when
+    /// `weight` is placed on the host or stored in slots and needs no import
+    /// entry. Single owner of import eligibility across planning and retention.
+    pub fn required_for(weight: &WeightPlan) -> Option<Self> {
+        (!weight.placed_on_host() && !weight.stored_in_slots()).then(|| Self::of(weight))
+    }
+
     /// The import that makes a weight resident as `resident` from its
     /// upload as `upload`.
     pub fn between(upload: Element, resident: Element) -> Self {
@@ -199,6 +206,9 @@ pub struct TapProgramPlan {
     /// The extent of the fusion projection's accumulator-scale port.
     pub fusion_scale: u64,
     pub activation: Element,
+    /// True for `DraftFusion::Linear` (target-side `project_rows` matmul);
+    /// false for `DraftFusion::SoftmaxMix` (fused inside the RNN draft).
+    pub linear_fusion: bool,
     /// Stream count when tapping a multi-stream hyper-connection target
     /// (`stream_collapse` with `P = 0` computes the per-row stream mean).
     pub streams: Option<u64>,
@@ -214,6 +224,8 @@ pub struct TargetProgramPlan {
     selection: DType,
     /// The per-layer entry the blocks' per-layer inputs come from.
     per_layer: Option<PerLayerEntryBinding>,
+    /// Weighted entry RMSNorm element (`EntryNorm::Rms`), when present.
+    entry_norm: Option<Element>,
 }
 
 impl TargetProgramPlan {
@@ -233,6 +245,7 @@ impl TargetProgramPlan {
             taps,
             selection,
             per_layer: None,
+            entry_norm: None,
         }
     }
 
@@ -240,9 +253,18 @@ impl TargetProgramPlan {
         Self { per_layer, ..self }
     }
 
+    pub fn with_entry_norm(self, entry_norm: Option<Element>) -> Self {
+        Self { entry_norm, ..self }
+    }
+
     /// The per-layer entry, when the model has per-layer inputs.
     pub fn per_layer(&self) -> Option<PerLayerEntryBinding> {
         self.per_layer
+    }
+
+    /// Weighted entry RMSNorm element (`EntryNorm::Rms`), when present.
+    pub fn entry_norm(&self) -> Option<Element> {
+        self.entry_norm
     }
 
     /// The draft taps whose fusion replaces the readout's features.
@@ -295,6 +317,7 @@ impl DraftBlockBinding {
 pub struct MarkovBinding {
     pub embedding: Element,
     pub projection: Element,
+    pub projection_kind: WeightKind,
     /// The table's width.
     pub rank: u64,
 }
@@ -385,10 +408,16 @@ pub struct DraftProgramPlan {
     blocks: Vec<DraftBlockBinding>,
     /// The block's token table: the draft's own or the target's.
     embedding: EmbeddingBinding,
+    /// Target weighted entry RMSNorm element (`EntryNorm::Rms`) when the draft
+    /// shares the target's embedding table.
+    entry_norm: Option<Element>,
     output_norm: Element,
     /// The owned or target-shared vocabulary projection.
     projection: ReadoutHead,
     projection_scope: WeightScope,
+    /// Narrow coarse vocabulary projection (`Draft, DraftOutput`) when
+    /// shortlist drafting is planned for this separate draft.
+    shortlist: Option<Element>,
     markov: Option<MarkovBinding>,
     convolutions: Option<ConvolutionBinding>,
     selector: Option<SelectorBinding>,
@@ -440,6 +469,10 @@ impl DraftProgramPlan {
         self.embedding
     }
 
+    pub fn entry_norm(&self) -> Option<Element> {
+        self.entry_norm
+    }
+
     pub fn output_norm(&self) -> Element {
         self.output_norm
     }
@@ -450,6 +483,10 @@ impl DraftProgramPlan {
 
     pub fn projection_scope(&self) -> WeightScope {
         self.projection_scope
+    }
+
+    pub fn shortlist(&self) -> Option<Element> {
+        self.shortlist
     }
 
     pub fn markov(&self) -> Option<MarkovBinding> {
@@ -770,9 +807,7 @@ pub(super) fn derive_program_plan(
         .iter()
         .chain(head.unwrap_or_default())
         .chain(vision.unwrap_or_default())
-        // A host-placed weight needs no import entry.
-        .filter(|weight| !weight.placed_on_host() && !weight.stored_in_slots())
-        .map(ImportProgramSlot::of)
+        .filter_map(ImportProgramSlot::required_for)
     {
         if seen_imports.insert(slot) {
             imports.push(slot);
@@ -964,8 +999,13 @@ pub(super) fn derive_program_plan(
     let taps = separate
         .map(|draft| {
             let fusion = planned_scalable(target, WeightScope::Draft, WeightKind::DraftFusion)?;
+            let linear_fusion = matches!(
+                draft.fusion,
+                magnitude_family_contracts::DraftFusion::Linear { .. }
+            );
             let streams = match &decoder.residual {
-                magnitude_family_contracts::ResidualForm::Single => None,
+                magnitude_family_contracts::ResidualForm::Single
+                | magnitude_family_contracts::ResidualForm::BlockAttention { .. } => None,
                 magnitude_family_contracts::ResidualForm::HyperConnections(hc) => Some(hc.streams),
             };
             Ok::<_, PlanError>(TapProgramPlan {
@@ -973,10 +1013,17 @@ pub(super) fn derive_program_plan(
                 fusion: fusion.element,
                 fusion_scale: fusion.scale,
                 activation: active_element,
+                linear_fusion,
                 streams,
             })
         })
         .transpose()?;
+    let entry_norm = match &decoder.entry.norm {
+        Some(magnitude_family_contracts::EntryNorm::Rms { .. }) => {
+            Some(lookup(target, WeightScope::Target, WeightKind::EntryNorm)?)
+        }
+        _ => None,
+    };
     let target_program = TargetProgramPlan::new(
         embedding,
         blocks,
@@ -988,13 +1035,15 @@ pub(super) fn derive_program_plan(
         taps,
         activation,
     )
-    .with_per_layer(per_layer_entry);
+    .with_per_layer(per_layer_entry)
+    .with_entry_norm(entry_norm);
     let drafter = match head {
         None => None,
         Some(weights) => match (definition.draft.as_ref(), definition.head.as_ref()) {
             (Some(draft), _) => Some(DrafterProgramPlan::Draft(draft_program_plan(
                 draft,
                 decoder.hidden,
+                entry_norm,
                 target,
                 weights,
                 active_element,
@@ -1239,6 +1288,7 @@ fn shared_head_program_plan(
 fn draft_program_plan(
     draft: &DraftDefinition,
     hidden: u64,
+    target_entry_norm: Option<Element>,
     target: &[WeightPlan],
     weights: &[WeightPlan],
     activation: Element,
@@ -1334,6 +1384,10 @@ fn draft_program_plan(
             },
             activation,
         },
+        entry_norm: match &draft.embedding {
+            DraftEmbedding::Target => target_entry_norm,
+            DraftEmbedding::Own(_) => None,
+        },
         output_norm: lookup(weights, WeightScope::Draft, WeightKind::OutputNorm)?,
         // The draft's head entry binds the projection's scale port as the
         // target readout does; the target's projection is read as it is
@@ -1348,15 +1402,41 @@ fn draft_program_plan(
         } else {
             WeightScope::Target
         },
+        shortlist: weights
+            .iter()
+            .find(|weight| {
+                weight.role
+                    == WeightRole {
+                        scope: WeightScope::Draft,
+                        kind: WeightKind::DraftOutput,
+                    }
+            })
+            .map(|weight| weight.resident),
         markov: match &draft.method {
-            DraftMethod::DSpark { markov, .. } => Some(MarkovBinding {
-                embedding: lookup(weights, WeightScope::Draft, WeightKind::MarkovEmbedding)?,
-                // `dense_output` binds the projection's second-level scale
-                // (its DS port), so an NVFP4 projection is admitted.
-                projection: planned_scalable(weights, WeightScope::Draft, WeightKind::MarkovProjection)?
-                    .element,
-                rank: markov.rank,
-            }),
+            DraftMethod::DSpark { markov, .. } => {
+                let (projection_kind, projection) = match markov {
+                    magnitude_family_contracts::MarkovHead::Bilinear { .. } => (
+                        WeightKind::MarkovProjection,
+                        planned_scalable(weights, WeightScope::Draft, WeightKind::MarkovProjection)?
+                            .element,
+                    ),
+                    magnitude_family_contracts::MarkovHead::RnnHidden(_) => (
+                        WeightKind::MarkovHiddenOutWeight,
+                        planned_scalable(
+                            weights,
+                            WeightScope::Draft,
+                            WeightKind::MarkovHiddenOutWeight,
+                        )?
+                        .element,
+                    ),
+                };
+                Some(MarkovBinding {
+                    embedding: lookup(weights, WeightScope::Draft, WeightKind::MarkovEmbedding)?,
+                    projection,
+                    projection_kind,
+                    rank: markov.rank(),
+                })
+            }
             _ => None,
         },
         convolutions: draft

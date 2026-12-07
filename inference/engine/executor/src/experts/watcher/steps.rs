@@ -226,6 +226,10 @@ enum GroupKind {
         /// Each streamed layer's merge set, the steps the group ends with
         /// whose backs run in one pass (`Telemetry::merge_sets`).
         merges: Vec<usize>,
+        /// Each streamed layer's first active chain place (`0` when every step
+        /// runs that layer; `> 0` when leading prompt chunks stop early before
+        /// `windowed_tail`).
+        first_places: Vec<usize>,
         /// Whether its steps are scratch-served (not resident).
         scratch: bool,
     },
@@ -851,6 +855,28 @@ impl Steps {
         })
     }
 
+    /// Group `group`'s first active chain place at streamed layer `layer` (`0`
+    /// when every step of the group runs `layer`; `> 0` when leading prompt
+    /// chunks stopped early at `windowed_tail`).
+    pub(super) fn first_place_of(&self, group: Step, layer: usize) -> usize {
+        let state = self.lock();
+        state.groups.get(&group).map_or(0, |begun| match &begun.kind {
+            GroupKind::Decode => 0,
+            GroupKind::Grouped { first_places, .. } => first_places.get(layer).copied().unwrap_or(0),
+        })
+    }
+
+    /// Record each streamed layer's first active chain place for prompt group
+    /// `group` before its blocks are submitted to the device.
+    pub(super) fn set_group_first_places(&self, group: Step, first_places: Vec<usize>) {
+        let mut state = self.lock();
+        if let Some(begun) = state.groups.get_mut(&group) {
+            if let GroupKind::Grouped { first_places: dst, .. } = &mut begun.kind {
+                *dst = first_places;
+            }
+        }
+    }
+
     /// Step `sequence`'s group and when it began.
     fn begun(&self, sequence: Step) -> (Step, Instant) {
         let mut state = self.lock();
@@ -1458,7 +1484,7 @@ impl Shared {
                 .collect::<Vec<_>>();
             let (index, kind) = match record {
                 None => (None, GroupKind::Decode),
-                Some(record) => (Some(record.0), GroupKind::Grouped { reads: Some(record), merges: merges.clone(), scratch }),
+                Some(record) => (Some(record.0), GroupKind::Grouped { reads: Some(record), merges: merges.clone(), first_places: Vec::new(), scratch }),
             };
             // Known to the watcher before any of its steps' requests can be.
             let pieces = state.open(first, count, before);
@@ -1585,6 +1611,7 @@ pub(crate) struct ExpertStep {
 /// to seed `TokenRoutes` before decode step 1.
 pub(crate) struct PromptRoutes {
     pub(crate) tokens: Box<[crate::operation::TokenId]>,
+    pub(crate) row_requests: Box<[Option<crate::operation::RequestId>]>,
     pub(crate) layer_routes: Vec<Vec<u16>>,
     pub(crate) selected: usize,
 }
@@ -1649,12 +1676,41 @@ pub(super) struct DecodeRouting {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Recording;
 
-/// A step completed: its launch's work, when its group began, and how its
-/// route feeds it.
+/// Timing of a completed target step as the domain observed it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StepTiming {
+    /// When the target submission itself finished (before any chained front
+    /// head launch completed), used for depth-0 passes so `T(0)` measures pure
+    /// plain target decode without front-head latency.
+    pub(crate) target_ended: Instant,
+    /// Whether the target submission alone was timed (not `Timed::Untimed`: no
+    /// cold prep, graph recording, resize, or cover transition).
+    pub(crate) target_timed: bool,
+    /// Whether the full step including any front head launch was timed.
+    pub(crate) timed: bool,
+}
+
+impl StepTiming {
+    pub(crate) fn measured(target_ended: Instant, target_timed: bool, timed: bool) -> Self {
+        Self { target_ended, target_timed, timed }
+    }
+
+    pub(crate) fn timed_now() -> Self {
+        Self { target_ended: Instant::now(), target_timed: true, timed: true }
+    }
+
+    pub(crate) fn untimed() -> Self {
+        Self { target_ended: Instant::now(), target_timed: false, timed: false }
+    }
+}
+
+/// A step completed: its launch's work, when its group began, its domain
+/// timing, and how its route feeds it.
 pub(super) struct CompletedStep {
     pub(super) work: LaunchWork,
     pub(super) begun: Instant,
     pub(super) resized: bool,
+    pub(super) timing: StepTiming,
     pub(super) route: CompletedRoute,
 }
 
@@ -1773,7 +1829,8 @@ impl ExpertStep {
     /// The step's decode launch: its `rows` ([`DecodeRow`]), each at its
     /// position, of its request's pass, and, an ahead row, its
     /// [`AheadOf`]; then the `padding` rows its class runs past them, which
-    /// the device routes as exact rows of the step: the interest ledger
+    /// the device masks out via STEP_ROWS so they never resolve, request, or
+    /// publish choices: the interest ledger
     /// learns them before the launch is
     /// queued (`interest::Told::Began`), by which the rings' rows name the
     /// step their names are for and the request whose pass ran them. Its
@@ -1890,7 +1947,14 @@ impl ExpertStep {
     /// not [`Self::recorded`] (a load's
     /// warm-up's) is fed to the stack but not counted. Once the watcher has
     /// stopped serving every step completes with why.
-    pub fn complete(mut self) -> Result<(), StepFailure> {
+    pub fn complete(self) -> Result<(), StepFailure> {
+        self.complete_with(StepTiming::timed_now())
+    }
+
+    /// Like [`Self::complete`], passing the domain's [`StepTiming`] so
+    /// untimed cold/graph-recording steps never enter `Passes` and depth-0
+    /// passes time to target completion rather than chained front-head finish.
+    pub(crate) fn complete_with(mut self, timing: StepTiming) -> Result<(), StepFailure> {
         let shared = &self.shared;
         let (group, begun) = shared.steps.begun(self.sequence);
         let mut prompt = None;
@@ -1908,7 +1972,7 @@ impl ExpertStep {
             }),
         };
         let resized = self.resize_generation != shared.telemetry.resize_generation();
-        let completion = CompletedStep { work: self.work, begun, resized, route };
+        let completion = CompletedStep { work: self.work, begun, resized, timing, route };
         let sequence = self.sequence;
         // Told as the step ends, once its group's reads are feedable.
         let decode = match shared.telemetry.complete_step(&shared.steps, sequence, completion, &|layer| shared.compute.sited(layer, sequence), shared.priced().as_deref()) {
@@ -2060,9 +2124,10 @@ impl Shared {
                     layer_misses,
                 });
             }
-            if let Some(PromptRoutes { tokens, layer_routes, selected }) = prompt {
+            if let Some(PromptRoutes { tokens, row_requests, layer_routes, selected }) = prompt {
                 self.tell(crate::experts::interest::Told::PromptRoutes {
                     tokens,
+                    row_requests,
                     layer_routes,
                     selected,
                 });
@@ -2486,7 +2551,7 @@ mod order_tests {
             let mut state = steps.lock();
             let group = state.groups.get_mut(&prompt).expect("the prompt group");
             group.work = LaunchWork::Prompt;
-            group.kind = GroupKind::Grouped { reads: None, merges: Vec::new(), scratch: true };
+            group.kind = GroupKind::Grouped { reads: None, merges: Vec::new(), first_places: Vec::new(), scratch: true };
         }
         let parked = steps.at(decode, 1, LAYERS).point;
         let park = steps.park(parked, LAYERS);

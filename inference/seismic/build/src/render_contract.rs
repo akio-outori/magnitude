@@ -102,7 +102,7 @@ pub(crate) fn render_contract(
     let schema_info = build_schema_info(module, entry, &natives)?;
 
     if !natives.is_empty() {
-        out.push_str("  #[allow(unused_variables, unused_parens, unreachable_code, clippy::all)]\n");
+        out.push_str("  #[allow(unused_variables, unused_parens, unreachable_code, clippy::all, clippy::large_stack_frames)]\n");
         out.push_str("  mod __contract {\n");
         render_all_helpers(out, entry, &natives, &schema_info, "pub(super)", false);
         out.push_str("  }\n");
@@ -125,7 +125,7 @@ pub(crate) fn render_contract_helpers_only(
         return Ok(());
     }
     let schema_info = build_schema_info(module, entry, &natives)?;
-    out.push_str("  #[allow(unused_variables, unused_parens, unreachable_code, clippy::all)]\n");
+    out.push_str("  #[allow(unused_variables, unused_parens, unreachable_code, clippy::all, clippy::large_stack_frames)]\n");
     out.push_str("  pub mod __contract {\n");
     render_all_helpers(out, entry, &natives, &schema_info, "pub", true);
     out.push_str("  }\n");
@@ -158,6 +158,7 @@ fn render_all_helpers(
     render_contract_admit_helpers(out, entry, natives, vis, cfg_gate);
     render_contract_default_params_helpers(out, entry, natives, vis, cfg_gate);
     render_contract_sizing_helpers(out, entry, natives, &schema_info.tensor_results, vis, cfg_gate);
+    render_contract_node_shape_helper(out, natives, schema_info, vis);
     render_contract_sizing_bound_helpers(out, entry, natives, &schema_info.tensor_results, vis, cfg_gate);
     render_contract_scratch_configs_helpers(out, entry, natives, vis, cfg_gate);
     render_contract_sizing_at_point_helpers(out, entry, natives, &schema_info.tensor_results, vis, cfg_gate);
@@ -174,13 +175,13 @@ fn render_contract_impl(
     prefix: &str,
     cfg_gate: bool,
 ) {
-    out.push_str("  #[allow(unused_variables, unused_parens, unreachable_code, clippy::all)]\n");
+    out.push_str("  #[allow(unused_variables, unused_parens, unreachable_code, clippy::all, clippy::large_stack_frames)]\n");
     out.push_str("  impl seismic::EntryContract for Entry {\n");
 
     render_contract_admit(out, natives, prefix, cfg_gate);
     render_contract_default_params(out, natives, prefix, cfg_gate);
     render_contract_sizing(out, natives, prefix, cfg_gate);
-    render_contract_node_shape(out, natives, schema_info);
+    render_contract_node_shape(out, natives, prefix);
     render_contract_scratch_meta(out, natives);
     render_contract_param_spec(out, entry, natives, &schema_info.tensor_params);
     render_contract_sizing_bound(out, natives, prefix, cfg_gate);
@@ -1089,10 +1090,10 @@ fn unit_column_reads(native: &NativeImplementation) -> Vec<String> {
         if let Some(w) = &s.when {
             visit_cond(w, &mut reads);
         }
-        if let Some(NativeOperand::Formed { pairs, formed, nvfp4, .. }) = &s.operand {
+        if let Some(NativeOperand::Formed { pairs, formed, recipe, .. }) = &s.operand {
             visit_cond(pairs, &mut reads);
             visit_cond(formed, &mut reads);
-            visit_cond(nvfp4, &mut reads);
+            visit_expr(recipe, &mut reads);
         }
     }
     for l in &native.launches {
@@ -1351,6 +1352,9 @@ impl<'a> ExprCtx<'a> {
                     }
                     ElementQuery::DenseBytes => {
                         format!("seismic::contract::rt::query_dense_bytes(__e_{idx})")
+                    }
+                    ElementQuery::DenseKind => {
+                        format!("seismic::contract::rt::query_dense_kind(__e_{idx})")
                     }
                     ElementQuery::Axis(axis) => format!(
                         "seismic::contract::rt::query_axis({:?}, __e_{idx})",
@@ -1865,14 +1869,14 @@ fn render_contract_sizing_helpers(
                             rows,
                             norm,
                             formed,
-                            nvfp4,
+                            recipe,
                         } => {
                             let pairs_expr = ctx.lower_cond(pairs);
                             let formed_expr = ctx.lower_cond(formed);
-                            let nvfp4_expr = ctx.lower_cond(nvfp4);
+                            let recipe_expr = ctx.lower_nat(recipe);
                             (
                                 format!(
-                                    "seismic::OperandRole::Formed {{ parameter: {parameter}u32, formation: {formation}u32, pairs: {pairs_expr}, formed: {formed_expr}, nvfp4: {nvfp4_expr} }}"
+                                    "seismic::OperandRole::Formed {{ parameter: {parameter}u32, formation: {formation}u32, pairs: {pairs_expr}, formed: {formed_expr}, recipe: seismic::OperandRecipe::from_code({recipe_expr}).expect(\"valid operand recipe code\") }}"
                                 ),
                                 *rows,
                                 *norm,
@@ -2082,10 +2086,32 @@ fn native_cond_is_non_decreasing_in(cond: &NativeCondition, dim: &str) -> bool {
 fn render_contract_node_shape(
     out: &mut String,
     natives: &[(BackendName, &NativeImplementation)],
-    schema_info: &ExtractedSchemaInfo,
+    prefix: &str,
 ) {
     out.push_str(
         "    fn contract_node_shape(backend: seismic::BackendName) -> Result<seismic::ContractNodeShape, seismic::ContractError> {\n",
+    );
+    if natives.is_empty() {
+        out.push_str("      Err(seismic::ContractError::NoImplementation(backend))\n");
+    } else {
+        let _ = writeln!(out, "      {prefix}::node_shape(backend)");
+    }
+    out.push_str("    }\n");
+}
+
+/// Emit `{vis} fn node_shape(backend)` in `__contract` so `EmitMode::Contracts`
+/// (which runs with `NativeAssets::All` and therefore has exact `parameter.code`
+/// classifications from GPU native sources) owns the `ContractNodeShape` word
+/// counts instead of `EmitMode::Facade` (`NativeAssets::CpuOnly`).
+fn render_contract_node_shape_helper(
+    out: &mut String,
+    natives: &[(BackendName, &NativeImplementation)],
+    schema_info: &ExtractedSchemaInfo,
+    vis: &str,
+) {
+    let _ = writeln!(
+        out,
+        "    {vis} fn node_shape(backend: seismic::BackendName) -> Result<seismic::ContractNodeShape, seismic::ContractError> {{"
     );
     if natives.is_empty() {
         out.push_str("      Err(seismic::ContractError::NoImplementation(backend))\n");
@@ -2971,11 +2997,11 @@ fn render_contract_sizing_bound_helpers(
         // independent/unreferenced components bind a defaults-first witness for them.
         let mut used_by_meta = vec![false; slots.len()];
         for scratch in &native.scratch {
-            if let Some(NativeOperand::Formed { pairs, formed, nvfp4, .. }) = &scratch.operand {
+            if let Some(NativeOperand::Formed { pairs, formed, recipe, .. }) = &scratch.operand {
                 let mut names = Vec::new();
                 pairs.parameters(&mut names);
                 formed.parameters(&mut names);
-                nvfp4.parameters(&mut names);
+                recipe.parameters(&mut names);
                 for n in &names {
                     used_by_meta[ctx.expect_param_index(n)] = true;
                 }
@@ -3169,14 +3195,14 @@ fn render_contract_sizing_bound_helpers(
                             rows,
                             norm,
                             formed,
-                            nvfp4,
+                            recipe,
                         } => {
                             let pairs_expr = ctx.lower_cond(pairs);
                             let formed_expr = ctx.lower_cond(formed);
-                            let nvfp4_expr = ctx.lower_cond(nvfp4);
+                            let recipe_expr = ctx.lower_nat(recipe);
                             (
                                 format!(
-                                    "seismic::OperandRole::Formed {{ parameter: {parameter}u32, formation: {formation}u32, pairs: {pairs_expr}, formed: {formed_expr}, nvfp4: {nvfp4_expr} }}"
+                                    "seismic::OperandRole::Formed {{ parameter: {parameter}u32, formation: {formation}u32, pairs: {pairs_expr}, formed: {formed_expr}, recipe: seismic::OperandRecipe::from_code({recipe_expr}).expect(\"valid operand recipe code\") }}"
                                 ),
                                 *rows,
                                 *norm,

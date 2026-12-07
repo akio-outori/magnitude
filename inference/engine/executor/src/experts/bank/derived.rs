@@ -107,6 +107,77 @@ pub fn target_slots(room: u64, shape: &BankShape, charge: &dyn Fn(u64) -> u64) -
         .unwrap_or_else(|never| match never {})
 }
 
+fn import_slots_in_estimate<E>(
+    estimate: &Estimate,
+    (floor, ceiling): (u64, u64),
+    prefill_idle_class_bytes: u64,
+    remaining_non_bank_load: u64,
+    charge: &dyn Fn(u64) -> Result<u64, E>,
+) -> Result<u64, E> {
+    assert!(floor <= ceiling, "invariant violated: slots from {floor} past {ceiling}");
+    let room = if estimate.is_unwired_unified_host() {
+        estimate.unwired_uma_import_room(prefill_idle_class_bytes, remaining_non_bank_load)
+    } else {
+        estimate.import_room().saturating_sub(remaining_non_bank_load)
+    };
+    if ceiling == floor {
+        return Ok(floor);
+    }
+    // Check the `whole` (`ceiling`) endpoint first: exact candidate demand can
+    // drop at `whole` when tail decode-stage scratch disappears.
+    if charge(ceiling)? <= room {
+        return Ok(ceiling);
+    }
+    // Search strictly partial candidates `(floor, ceiling)` directly against
+    // `room`, falling back to mandatory `floor` if no optional slot fits
+    // (never raising the optional limit to `charge(floor)` when `floor` itself
+    // exceeds `room`).
+    if floor + 1 >= ceiling || charge(floor + 1)? > room {
+        return Ok(floor);
+    }
+    let (mut fits, mut over) = (floor + 1, ceiling);
+    while over - fits > 1 {
+        let middle = fits + (over - fits) / 2;
+        match charge(middle)? <= room {
+            true => fits = middle,
+            false => over = middle,
+        }
+    }
+    Ok(fits)
+}
+
+/// Largest bank slot count in `[plan.floor(), plan.ceiling]` whose exact
+/// incremental `demand(slots)` mapped onto `BankTier::Bank` fits the bank
+/// store's import room, retaining mandatory `plan.floor()` handling when no
+/// optional slot above the floor fits.
+///
+/// On unwired unified host stores (`Estimate::is_unwired_unified_host`),
+/// prices the full `demand(slots)` (including deferred bank floor, elastic
+/// records, shared decode stage, layout, placed allocations, slab tables, and
+/// pooled tables) against
+/// `Estimate::unwired_uma_import_room(prefill, remaining_non_bank_load)` so
+/// optional bank slots never spend `cache_reserve`, `unit`, `guarantee`,
+/// competing unbacked claims, unclaimed non-bank load bytes (such as vision
+/// weights or unclaimed head upload peak), or `prefill_idle_class_bytes`.
+pub fn import_slots_with_demand<E>(
+    at_load: &crate::memory::ledger::LoadEstimate,
+    ledgers: &DeviceLedgers,
+    device: &seismic::Device,
+    plan: &crate::planning::ExpertBankPlan,
+    remaining_non_bank_load: u64,
+    demand: &dyn Fn(u64) -> Result<crate::memory::ClaimDemand, E>,
+) -> Result<u64, E> {
+    let estimate = at_load.of(BankTier::Bank);
+    let charge = |slots: u64| Ok(ledgers.placed_in(device, demand(slots)?, BankTier::Bank));
+    import_slots_in_estimate(
+        estimate,
+        (plan.floor(), plan.ceiling),
+        plan.prefill_idle_class_bytes,
+        remaining_non_bank_load,
+        &charge,
+    )
+}
+
 /// The experts' slots a load imports its bank `plan` at, `floor` the
 /// import's weights with the bank at its floor: [`import_target`] in the
 /// bank's store at the load's estimate `at_load`
@@ -124,8 +195,20 @@ pub fn import_slots(
 ) -> u64 {
     let shape = BankShape::new(plan.tier_block_bytes(BankTier::Bank), plan.floor(), plan.ceiling, plan.ceiling);
     let charge = |slots| plan.resident_charge(slots).expect("invariant violated: a bank plan charges every size within its ceiling");
+    let estimate = at_load.of(BankTier::Bank);
     let beside = ledgers.placed_in(device, floor, BankTier::Bank);
-    import_target(at_load.of(BankTier::Bank), beside, &shape, &charge)
+    // A bank whose records continue from the device's store into host
+    // RAM's (an APU's carve-out, then its GTT) imports into both stores'
+    // room, where its blocks land.
+    if crate::memory::ledger::continues_into_host(device, plan.host().contract(BankTier::Bank)) {
+        let room = at_load.device_storage(true, Estimate::import_room);
+        return target_slots(room.saturating_sub(beside), &shape, &charge);
+    }
+    if estimate.is_unwired_unified_host() {
+        let room = estimate.unwired_uma_import_room(plan.prefill_idle_class_bytes, beside);
+        return target_slots(room, &shape, &charge);
+    }
+    import_target(estimate, beside, &shape, &charge)
 }
 
 /// The host tier's slots a load imports its bank `plan` at, in `[0, plan.host_slots]`,
@@ -291,8 +374,15 @@ pub fn shared_targets(room: u64, holdings: &[(BankShape, u64, u64, &dyn Fn(u64) 
 pub struct HoldingTarget<'a> {
     pub holding: BankHolding,
     pub tier: BankTier,
+    /// The store its records continue into past its tier's, where its pool
+    /// spans two (an APU's records, from the carve-out into host RAM), and
+    /// the bytes above its floor it holds there: each store keeps of its
+    /// part what that store's room holds, so a store's excess cuts its own
+    /// part alone, and it grows into both stores' room.
+    pub continues: Option<(seismic::StoreIdentity, u64)>,
     pub at: u64,
     pub owed: u64,
+    pub prefill_reserve: u64,
     pub shape: BankShape,
     pub charge: Box<dyn Fn(u64) -> u64 + 'a>,
 }
@@ -300,36 +390,86 @@ pub struct HoldingTarget<'a> {
 /// Each of `targets` with its derived target, read from `ledgers` now: in
 /// each store, the room its estimate leaves the bank's cache
 /// (`Estimate::target`), shared by the store's holdings in `targets'`
-/// order ([`shared_targets`]). The one derivation that following the
-/// targets and reporting them read.
+/// order ([`shared_targets`]). A holding whose records continue into a
+/// second store ([`HoldingTarget::continues`]) holds both stores' room left
+/// to it, and each store's excess over its limit presses it: an APU's
+/// bank keeps its carve-out under host RAM's pressure, which presses only
+/// what it holds in host RAM, its carve-out having no boundary. The one
+/// derivation that following the targets and reporting them read.
 pub fn derive<'t>(ledgers: &DeviceLedgers, targets: &'t [HoldingTarget<'t>]) -> Vec<(&'t HoldingTarget<'t>, u64)> {
-    let mut stores: Vec<seismic::StoreIdentity> = Vec::new();
+    let stores_of = |target: &HoldingTarget<'_>| {
+        let mut stores = vec![ledgers.of(target.tier).store()];
+        stores.extend(target.continues.as_ref().map(|(store, _)| store.clone()).filter(|store| *store != stores[0]));
+        stores
+    };
+    // Each store's room left to its holdings, as each takes its part, and
+    // its excess over its limit.
+    struct Left {
+        store: seismic::StoreIdentity,
+        hold: u64,
+        grow: u64,
+        over: u64,
+    }
+    let mut left: Vec<Left> = Vec::new();
     for target in targets {
-        let store = ledgers.of(target.tier).store();
-        if !stores.contains(&store) {
-            stores.push(store);
+        for store in stores_of(target) {
+            if left.iter().any(|of| of.store == store) {
+                continue;
+            }
+            let ledger = ledgers.keeping(&store).unwrap_or_else(|| panic!("invariant violated: a bank holding in {store:?}, a store its device's ledgers do not keep"));
+            let estimate = ledger.estimate();
+            let pinned = targets.iter().filter(|target| stores_of(target).contains(&store)).all(|target| target.tier == BankTier::Host);
+            let (hold, grow) = match pinned {
+                true => (estimate.pinned_hold_room(), estimate.pinned_grow_room()),
+                // An unwired unified host store's growth leaves room for the
+                // largest prefill class its holdings plan.
+                false if estimate.is_unwired_unified_host() => {
+                    let planned = targets.iter().filter(|target| stores_of(target).contains(&store)).map(|target| target.prefill_reserve).max().unwrap_or(0);
+                    (estimate.hold_room(), estimate.unwired_uma_grow_room(planned, 0))
+                }
+                false => (estimate.hold_room(), estimate.grow_room()),
+            };
+            left.push(Left { store, hold, grow, over: estimate.excess(pinned) });
         }
     }
-    stores
-        .into_iter()
-        .flat_map(|store| {
-            let members: Vec<&'t HoldingTarget<'t>> = targets.iter().filter(|target| ledgers.of(target.tier).store() == store).collect();
-            let estimate = ledgers.of(members[0].tier).estimate();
-            let shapes: Vec<(BankShape, u64, u64, &dyn Fn(u64) -> u64)> =
-                members.iter().map(|target| (target.shape, target.at, target.owed, &*target.charge)).collect();
-            let pinned = members.iter().all(|target| target.tier == BankTier::Host);
-            let (hold_room, grow_room, limit) = if pinned {
-                let budget = estimate.pinned_budget();
-                let limit = estimate.cap().map_or(budget, |cap| budget.min(cap));
-                (estimate.pinned_hold_room(), estimate.pinned_grow_room(), limit)
-            } else {
-                let budget = estimate.budget();
-                let limit = estimate.cap().map_or(budget, |cap| budget.min(cap));
-                (estimate.hold_room(), estimate.grow_room(), limit)
-            };
-            let external_over = estimate.held().saturating_sub(limit);
-            let slots = shared_targets_with_pressure(hold_room, grow_room, external_over, &shapes);
-            members.into_iter().zip(slots).collect::<Vec<_>>()
+    targets
+        .iter()
+        .map(|target| {
+            let at_stores = stores_of(target)
+                .iter()
+                .map(|store| left.iter().position(|left| left.store == *store).expect("every store of a holding is read"))
+                .collect::<Vec<_>>();
+            // What it holds above its floor in each store: all of it in its
+            // tier's, but what it holds in the store it continues into.
+            let above = (target.charge)(target.at) - (target.charge)(target.shape.floor_slots);
+            let beyond = target.continues.as_ref().map_or(0, |(_, bytes)| (*bytes).min(above));
+            let parts = [above - beyond, beyond];
+            let (hold, grow, over) = at_stores.iter().enumerate().fold((0u64, 0u64, 0u64), |(hold, grow, over), (index, &at)| {
+                // A store spanned with another never holds the other's part
+                // for it, and only its own excess presses its own part: one
+                // over its limit keeps of its part what its room holds, one
+                // within it keeps its part whole, as a bank in one store
+                // within its limit never shrinks to its room. So host RAM's
+                // pressure cuts what an APU's bank holds in host RAM alone,
+                // never its carve-out part to the carve-out's room.
+                let kept = match at_stores.len() {
+                    1 => left[at].hold,
+                    _ if left[at].over == 0 => parts[index],
+                    _ => left[at].hold.min(parts[index]),
+                };
+                (hold.saturating_add(kept), grow.saturating_add(left[at].grow), over.saturating_add(left[at].over))
+            });
+            let slots = held_target_with_pressure(hold, grow, target.at, target.owed, over, &target.shape, &*target.charge);
+            // What it holds above its floor takes the room of its stores in
+            // placement order: its tier's first.
+            let mut used = (target.charge)(slots) - (target.charge)(target.shape.floor_slots);
+            for at in at_stores {
+                let (hold_taken, grow_taken) = (used.min(left[at].hold), used.min(left[at].grow));
+                left[at].hold -= hold_taken;
+                left[at].grow -= grow_taken;
+                used -= hold_taken.max(grow_taken).min(used);
+            }
+            (target, slots)
         })
         .collect()
 }

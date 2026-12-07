@@ -25,25 +25,6 @@ export const makeIcnApiClient = (options: GeneratedClientOptions) =>
           Operations.streamModelCandidateInspectionOperation,
         ),
       },
-      catalog: {
-        acknowledgeCatalogInstallationFailure: makeHttpOperation(
-          http,
-          options,
-          Operations.acknowledgeCatalogInstallationFailureOperation,
-        ),
-        cancelCatalogInstallation: makeHttpOperation(http, options, Operations.cancelCatalogInstallationOperation),
-        getCatalogInstallation: makeHttpOperation(http, options, Operations.getCatalogInstallationOperation),
-        getCatalogModel: makeHttpOperation(http, options, Operations.getCatalogModelOperation),
-        installCatalogComponent: makeHttpOperation(http, options, Operations.installCatalogComponentOperation),
-        installCatalogModel: makeHttpOperation(http, options, Operations.installCatalogModelOperation),
-        listCatalogInstallations: makeHttpOperation(http, options, Operations.listCatalogInstallationsOperation),
-        listCatalogModels: makeHttpOperation(http, options, Operations.listCatalogModelsOperation),
-        removeCatalogModelInstallation: makeHttpOperation(
-          http,
-          options,
-          Operations.removeCatalogModelInstallationOperation,
-        ),
-      },
       chat: {
         applyChatTemplate: makeHttpOperation(http, options, Operations.applyChatTemplateOperation),
         createChatCompletion: makeStreamOperation(http, options, Operations.createChatCompletionOperation),
@@ -59,6 +40,7 @@ export const makeIcnApiClient = (options: GeneratedClientOptions) =>
         listModelDownloads: makeHttpOperation(http, options, Operations.listModelDownloadsOperation),
         startModelDownload: makeHttpOperation(http, options, Operations.startModelDownloadOperation),
       },
+      explore: { getExplore: makeHttpOperation(http, options, Operations.getExploreOperation) },
       huggingFace: {
         checkHuggingFaceRepository: makeHttpOperation(http, options, Operations.checkHuggingFaceRepositoryOperation),
         configureHuggingFaceCredential: makeHttpOperation(
@@ -98,7 +80,9 @@ export const makeIcnApiClient = (options: GeneratedClientOptions) =>
       },
       system: {
         getHardware: makeHttpOperation(http, options, Operations.getHardwareOperation),
+        getModelStore: makeHttpOperation(http, options, Operations.getModelStoreOperation),
         health: makeHttpOperation(http, options, Operations.healthOperation),
+        setModelStore: makeHttpOperation(http, options, Operations.setModelStoreOperation),
         watchInferenceEvents: makeStreamOperation(http, options, Operations.watchInferenceEventsOperation),
       },
     }

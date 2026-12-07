@@ -41,7 +41,7 @@ pub use graph_cost::{graph_cost, UNMEASURED as UNMEASURED_GRAPH_COST};
 /// process's program store).
 pub type VulkanPrograms = std::sync::Arc<dyn seismic_native_target::Programs<toolchain::VulkanToolchain>>;
 pub use instance::LoaderError;
-pub use memory::{Buffer, MemoryStores};
+pub use memory::{Buffer, MemoryStores, OwnLeft};
 
 /// Enumerate the physical devices against the floor, from their reported
 /// properties alone: discovery opens no logical device. GPUs come first, so
@@ -64,7 +64,7 @@ pub fn unbounded_stores(info: &DeviceInfo) -> MemoryStores {
     let tally: std::sync::Arc<dyn seismic_memory::entry::Store> =
         std::sync::Arc::new(seismic_memory::entry::Tally::unbounded(seismic_topology::StoreIdentity::HostRam));
     let kinds = (0..info.memory.types.len() as u32).map(|kind| (kind, tally.clone())).collect();
-    MemoryStores { kinds, host: tally }
+    MemoryStores { kinds, host: tally, own_left: None }
 }
 
 /// The devices meeting the floor a test exercises; none without a loader,
@@ -181,6 +181,7 @@ mod tests {
             subgroup_uniform_control_flow: true,
             maximal_reconvergence: true,
             merge_maximal_reconvergence_returns: false,
+            inline_calls: false,
         };
         // Sealed as for a module that relies on its selections rejoining.
         let sealed = seal::seal(&compiled, declared, true, false).expect("seal");
@@ -275,6 +276,7 @@ mod tests {
             subgroup_uniform_control_flow: true,
             maximal_reconvergence: false,
             merge_maximal_reconvergence_returns: false,
+            inline_calls: false,
         };
         // Each invocation starts at its lane: they leave at different
         // iterations.

@@ -129,6 +129,8 @@ struct Placed {
 struct Kind {
     id: u32,
     path: AccessPathId,
+    /// Its store's index in [`DeviceStores::stores`].
+    index: usize,
     #[cfg(not(target_os = "macos"))]
     store: Arc<dyn Store>,
 }
@@ -194,9 +196,11 @@ impl DeviceStores {
             .filter(|kind| kind.executor() == executor.id())
             .map(|kind| {
                 let path = *kind.paths().first().expect("a kind lies on an access path");
+                let store = topology.access_path(path).expect("a kind's path belongs to its topology").store();
                 Kind {
                     id: kind.native().id,
                     path,
+                    index: index(store),
                     #[cfg(not(target_os = "macos"))]
                     store: of(topology.access_path(path).expect("a kind's path belongs to its topology").store()),
                 }
@@ -246,6 +250,20 @@ impl DeviceStores {
             .path
     }
 
+    /// The index in [`Self::stores`] of the store `kind`, one of the
+    /// executor's, lies in: what an allocation that lands in it is charged
+    /// in.
+    ///
+    /// # Panics
+    /// Where `kind` is none of the executor's.
+    pub(crate) fn store_of(&self, kind: u32) -> usize {
+        self.kinds
+            .iter()
+            .find(|of| of.id == kind)
+            .unwrap_or_else(|| panic!("invariant violated: kind {kind} is none of the executor's"))
+            .index
+    }
+
     /// Each of the executor's kinds and its store.
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn kind_stores(&self) -> Vec<(u32, Arc<dyn Store>)> {
@@ -281,9 +299,9 @@ pub struct Charges {
 enum Entries {
     /// One per store, in [`DeviceStores::stores`] order.
     Each(Arc<[Arc<dyn Entry>]>),
-    /// One of the store at `store` in [`DeviceStores::stores`], none in
-    /// every other ([`Charges::in_store`]).
-    In { store: usize, entry: Arc<dyn Entry> },
+    /// Some stores' entries, by their place in [`DeviceStores::stores`],
+    /// none in every other ([`Charges::in_store`], [`Charges::in_stores`]).
+    Some(Arc<[Option<Arc<dyn Entry>>]>),
     /// None in any store ([`Charges::none`]).
     None,
 }
@@ -293,7 +311,7 @@ impl Entries {
     fn of(&self, store: usize) -> Option<&Arc<dyn Entry>> {
         match self {
             Self::Each(entries) => Some(&entries[store]),
-            Self::In { store: of, entry } => (*of == store).then_some(entry),
+            Self::Some(entries) => entries[store].as_ref(),
             Self::None => None,
         }
     }
@@ -339,7 +357,30 @@ impl Charges {
         let store = device.memory.placed(contract).store;
         let identity = device.memory.stores[store].identity();
         assert_eq!(entry.store(), identity, "invariant violated: an entry of {:?} named for {identity:?}", entry.store());
-        Self { device: device.clone(), entries: Entries::In { store, entry }, confined: None }
+        Self::in_stores(device, vec![entry])
+    }
+
+    /// Charges of `device` in the stores of `entries` alone, each to its
+    /// entry: what a granule pool whose contract places in several stores
+    /// (an APU's carve-out and host RAM) is charged through, each block to
+    /// its own store's entry. An allocation of any byte through them in
+    /// another store panics, as through [`Self::none`].
+    ///
+    /// # Panics
+    /// Where an entry is of a store the device does not reach, or two are
+    /// of one store.
+    pub fn in_stores(device: &Arc<DeviceInner>, entries: Vec<Arc<dyn Entry>>) -> Self {
+        let stores = &device.memory.stores;
+        let mut of: Vec<Option<Arc<dyn Entry>>> = vec![None; stores.len()];
+        for entry in entries {
+            let index = stores
+                .iter()
+                .position(|store| store.identity() == entry.store())
+                .unwrap_or_else(|| panic!("invariant violated: an entry of {:?}, a store the device does not reach", entry.store()));
+            assert!(of[index].is_none(), "invariant violated: two entries of {:?}", entry.store());
+            of[index] = Some(entry);
+        }
+        Self { device: device.clone(), entries: Entries::Some(of.into()), confined: None }
     }
 
     /// Each of `device`'s stores' own entry ([`Store::own`]).
@@ -421,33 +462,19 @@ impl Charges {
         self.entries.of(self.device.memory.placed(contract).store)
     }
 
-    /// Their entry of `contract`'s store for a request of `bytes`: where
-    /// they allocate nothing in it ([`Self::none`], [`Self::in_store`]),
-    /// the store's own entry for a request of none.
+    /// How an allocation of `contract` through these is charged: in the
+    /// kinds of its placement or the one they are confined to (refused
+    /// where the placement does not name it), each to their entry of the
+    /// store it lies in; a request of none to the store's own entry where
+    /// they name none there. Where they allocate in some stores alone
+    /// ([`Self::in_store`], [`Self::in_stores`]), in those stores' kinds
+    /// alone.
     ///
     /// # Panics
-    /// For a request of any byte in a store they allocate nothing in: work
-    /// that runs through them was planned to need no storage there.
-    fn charged(&self, contract: Contract, bytes: u64) -> &Arc<dyn Entry> {
-        let store = self.device.memory.placed(contract).store;
-        match (self.entries.of(store), bytes) {
-            (Some(entry), _) => entry,
-            (None, 0) => &self.device.memory.own[store],
-            (None, bytes) => panic!(
-                "invariant violated: an allocation of {bytes} bytes of {contract:?} through charges that allocate nothing in its store"
-            ),
-        }
-    }
-
-    /// How an allocation of `contract` through these is charged: to their
-    /// entry of its store, in the kinds of its placement or the one they are
-    /// confined to (refused where the placement does not name it).
-    ///
-    /// # Panics
-    /// For any byte in a store they allocate nothing in ([`Self::none`],
-    /// [`Self::in_store`]).
+    /// For a request of any byte where they allocate in none of the
+    /// placement's stores ([`Self::none`]): work that runs through them was
+    /// planned to need no storage there.
     pub(crate) fn of(&self, contract: Contract, bytes: u64) -> Result<AllocationCharge<'_>, ExecutionError> {
-        let entry = self.charged(contract, bytes);
         let memory = &self.device.memory;
         let kinds = memory.kinds(contract);
         let kinds = match self.confined {
@@ -456,16 +483,41 @@ impl Charges {
                 ExecutionError::AllocationFailed(format!("an allocation confined to kind {confined} lies in kinds {kinds:?}"))
             })?,
         };
-        Ok(AllocationCharge { entry, kinds })
+        let mut stores: Vec<(Vec<u32>, &Arc<dyn Entry>)> = Vec::new();
+        for &kind in kinds {
+            let store = memory.store_of(kind);
+            let entry = match (self.entries.of(store), bytes) {
+                (Some(entry), _) => entry,
+                (None, 0) => &memory.own[store],
+                (None, _) => continue,
+            };
+            match stores.last_mut() {
+                Some((run, last)) if Arc::ptr_eq(last, entry) => run.push(kind),
+                _ => stores.push((vec![kind], entry)),
+            }
+        }
+        assert!(
+            !stores.is_empty(),
+            "invariant violated: an allocation of {bytes} bytes of {contract:?} through charges that allocate nothing in its stores"
+        );
+        Ok(AllocationCharge { stores })
     }
 }
 
-/// How one allocation is charged as its backend makes it: the entry its
-/// bytes are charged to and the kinds it may land in (it lands in the first
-/// with room).
+/// How one allocation is charged as its backend makes it: the kinds it may
+/// land in, in order, each run of them lying in one store beside the entry
+/// its bytes are charged to there (it lands in the first with room).
 pub(crate) struct AllocationCharge<'a> {
-    pub(crate) entry: &'a Arc<dyn Entry>,
-    pub(crate) kinds: &'a [u32],
+    pub(crate) stores: Vec<(Vec<u32>, &'a Arc<dyn Entry>)>,
+}
+
+impl AllocationCharge<'_> {
+    /// The first kind and its entry: where a backend that allocates in
+    /// exactly the kind asked allocates.
+    pub(crate) fn first(&self) -> (u32, &Arc<dyn Entry>) {
+        let (kinds, entry) = &self.stores[0];
+        (kinds[0], entry)
+    }
 }
 
 impl Charges {

@@ -13,6 +13,10 @@
 #include <optional>
 #include <algorithm>
 #include <unordered_set>
+#ifdef _MSC_VER
+#include <cstdint>
+#include <stdlib.h>
+#endif
 
 #define FILENAME "jinja-value"
 
@@ -566,6 +570,16 @@ const func_builtins & global_builtins() {
             char buf[100];
             std::tm utc_time{};
             if (!templates_utc_calendar(args.ctx.current_time, utc_time)) { throw raised_exception("Timestamp outside UTC calendar range"); }
+#ifdef _MSC_VER
+            // Prevent MSVC CRT from invoking `__fastfail` (0xC0000409) when a
+            // template uses a POSIX-only strftime specifier (e.g. `%-d`, `%s`).
+            struct msvc_invalid_param_guard {
+                _invalid_parameter_handler prev;
+                static void noop(const wchar_t *, const wchar_t *, const wchar_t *, unsigned int, uintptr_t) {}
+                msvc_invalid_param_guard() : prev(_set_thread_local_invalid_parameter_handler(noop)) {}
+                ~msvc_invalid_param_guard() { _set_thread_local_invalid_parameter_handler(prev); }
+            } invalid_param_guard;
+#endif
             if (std::strftime(buf, sizeof(buf), format.c_str(), &utc_time)) {
                 return mk_val<value_string>(std::string(buf));
             } else {
@@ -877,9 +891,16 @@ const func_builtins & global_builtins() {
             return mk_val<value_bool>(res);
         }},
         {"test_is_sameas", [](const func_args & args) -> value {
-            // Check if an object points to the same memory address as another object
-            (void)args;
-            throw not_implemented_exception("sameas test not implemented");
+            args.ensure_count(2);
+            const auto & a = args.get_pos(0);
+            const auto & b = args.get_pos(1);
+            if (is_val<value_none>(a) && is_val<value_none>(b)) {
+                return mk_val<value_bool>(true);
+            }
+            if (is_val<value_bool>(a) && is_val<value_bool>(b)) {
+                return mk_val<value_bool>(a->as_bool() == b->as_bool());
+            }
+            return mk_val<value_bool>(a.get() == b.get());
         }},
         {"test_is_escaped", [](const func_args & args) -> value {
             (void)args;

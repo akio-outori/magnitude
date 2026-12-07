@@ -49,6 +49,41 @@ pub fn drafted(
     (directory, definition, domain, bindings)
 }
 
+/// [`drafted`] with lookahead and prompt chaining enabled at `context` rows
+/// and `chain_capacity`, so real primed prompt chains (including closing
+/// front head launches) execute end-to-end with an enabled head component.
+#[cfg(test)]
+pub(crate) fn drafted_chaining(
+    test: &str,
+    context: u64,
+    chain_capacity: usize,
+) -> (
+    std::path::PathBuf,
+    Rc<ModelDefinition>,
+    Box<ExecutorDomain>,
+    crate::StateBindings,
+) {
+    let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+    let mut mtp = crate::planning::fixtures::with_mtp_head(crate::planning::fixtures::fixture_definition());
+    mtp.decoder.context_limit = context;
+    let (directory, definition, package) =
+        fixture_with(test, mtp, crate::planning::fixtures::fixture_manifest);
+    let method = PlannedMethod::Mtp { greedy_proposals: 2, sampled_proposals: 2, widths: crate::DraftWidths::Adaptive };
+    let (domain, bindings, _, _) = load_read(&LoadRequest {
+        catalog: &catalog,
+        definition: &definition,
+        package: &package,
+        backend: seismic::BackendName::Cpu,
+        limits: limits(4, true, chain_capacity, 0),
+        banked: Banked::Resident,
+        method,
+        codec: KvCodec::Dense,
+        machine: Machine::Still,
+        pass: None,
+    });
+    (directory, definition, domain, bindings)
+}
+
 /// A plain load of the planning fixture's decoder at `context` rows on the
 /// CPU, its memory read as the fixture's alone (`Machine::Still`): what an
 /// owner's tests of a request writing toward a long context decode on. The
@@ -410,6 +445,7 @@ pub(crate) fn fixture_stored(
 pub(crate) fn limits(rows: usize, lookahead: bool, chain_capacity: usize, logits: usize) -> ResourceLimits {
     ResourceLimits {
         max_launch_rows: rows,
+        max_prefill_rows: rows,
         max_launch_slots: 2,
         max_selected_rows: 2,
         max_drafting_slots: 2,
@@ -586,22 +622,55 @@ impl Banked {
                     .with_bank::<crate::AssessmentMemoryCharge>(definition, None, &prices)
                     .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
                     .into_draft();
-                let bank = whole
+                let half = whole
                     .load()
                     .expert_bank()
-                    .unwrap_or_else(|| panic!("{backend:?}: the uncapped load banks its experts"));
-                let whole_bytes = whole.load().weight_bytes().unwrap();
-                let widest = bank.widest().get();
-                let whole_charge = bank.resident_charge(widest).unwrap();
-                let target_bytes = whole_bytes - (whole_charge - bank.resident_charge(widest / 2).unwrap());
+                    .unwrap_or_else(|| panic!("{backend:?}: the uncapped load banks its experts"))
+                    .widest()
+                    .get()
+                    / 2;
+                // The slots the planner's bank holds under a bound of `cap`
+                // bytes, its paths priced as it prices them; none below its
+                // floor, or where the experts are held resident.
+                let slots_at = |cap: u64| {
+                    draft
+                        .clone()
+                        .with_bank::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(cap)), &prices)
+                        .ok()
+                        .and_then(|planned| planned.into_draft().load().expert_bank().map(|bank| bank.slots))
+                };
+                // The least bound holding half the widest layer's slots, below
+                // the resident experts so the bank is partial: else the most
+                // a bound below them holds. The slots a bound holds are
+                // monotone in it.
                 let resident = draft.load().weight_bytes().unwrap();
-                let cap = target_bytes.min(resident.saturating_sub(1));
+                let most = resident.saturating_sub(1);
+                let cap = match slots_at(most) >= Some(half) {
+                    true => {
+                        let (mut short, mut holds) = (0, most);
+                        while short + 1 < holds {
+                            let cap = short + (holds - short) / 2;
+                            match slots_at(cap) >= Some(half) {
+                                true => holds = cap,
+                                false => short = cap,
+                            }
+                        }
+                        holds
+                    }
+                    false => most,
+                };
                 match draft.clone().with_bank::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(cap)), &prices) {
                     Ok(planned) => planned.into_draft(),
-                    Err(crate::PlanError::WeightBound { needed, .. }) => draft
-                        .with_bank::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(needed)), &prices)
-                        .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
-                        .into_draft(),
+                    // Below its floor the bank is at its floor, which must
+                    // still weigh less than the resident experts: else the
+                    // plan holds them resident, and no bank is partial.
+                    Err(crate::PlanError::WeightBound { needed, .. }) => {
+                        assert!(needed < resident, "{backend:?}: the fixture's floor bank ({needed} bytes) weighs no less than its resident experts ({resident} bytes): no bank is partial");
+                        draft
+                            .with_bank::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(needed)), &prices)
+                            .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
+                            .into_draft()
+                    }
                     Err(error) => panic!("{backend:?}: {error}"),
                 }
             }
@@ -766,7 +835,7 @@ fn bind_domain(
     // As the engine's load records them: the arena it allocated, the
     // target's weights, each charged to its claim as it was made.
     let mut recorded = crate::memory::ledger::Recorded::default();
-    let scratch = crate::memory::ClaimDemand { device: execution.resources().bytes().scratch, ..Default::default() };
+    let scratch = execution.resources().scratch_demand().unwrap();
     let resources = crate::domain::fixtures::fixture_charged(
         &device,
         &ledgers,

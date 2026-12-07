@@ -261,6 +261,11 @@ pub(crate) fn carve_out(_sys: &impl Sys, _location: PciLocation) -> Option<u64> 
     None
 }
 
+/// No device's own memory is read here: Windows reports it through DXGI.
+pub(crate) fn own_memory_left(_sys: &impl Sys, _location: PciLocation) -> Option<u64> {
+    None
+}
+
 pub(crate) fn device_node(_sys: &impl Sys, _location: PciLocation) -> HostNode {
     HostNode::Any
 }

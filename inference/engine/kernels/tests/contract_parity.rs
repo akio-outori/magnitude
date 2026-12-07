@@ -282,7 +282,7 @@ fn assert_contract_parity<E: EntryContract>(
                         rows,
                         norm,
                         formed,
-                        nvfp4,
+                        recipe,
                     } => OperandFormSpec {
                         scratch_index,
                         role: OperandRole::Formed {
@@ -290,7 +290,10 @@ fn assert_contract_parity<E: EntryContract>(
                             formation: *formation,
                             pairs: pairs.holds(&dim_lookup, &param_lookup).unwrap(),
                             formed: formed.holds(&dim_lookup, &param_lookup).unwrap(),
-                            nvfp4: nvfp4.holds(&dim_lookup, &param_lookup).unwrap(),
+                            recipe: seismic_lang::registry::OperandRecipe::from_code(
+                                recipe.evaluate(&dim_lookup, &param_lookup).unwrap(),
+                            )
+                            .expect("valid operand recipe code"),
                         },
                         rows: *rows,
                         norm: *norm,
@@ -350,6 +353,8 @@ fn dense_expand_parity_all_backends() {
         ("M", 1),
         ("O", 1),
         ("H", 2048),
+        ("PT", 1),
+        ("NM", 2048),
         ("F", 5632),
         ("GS", 0),
         ("US", 0),
@@ -361,6 +366,34 @@ fn dense_expand_parity_all_backends() {
         ("M", 128),
         ("O", 128),
         ("H", 2048),
+        ("PT", 1),
+        ("NM", 2048),
+        ("F", 5632),
+        ("GS", 0),
+        ("US", 0),
+        ("GB", 0),
+        ("UB", 0),
+        ("LB", 0),
+    ];
+    let dims_streams_decode = [
+        ("M", 1),
+        ("O", 1),
+        ("H", 2048),
+        ("PT", 4),
+        ("NM", 0),
+        ("F", 5632),
+        ("GS", 0),
+        ("US", 0),
+        ("GB", 0),
+        ("UB", 0),
+        ("LB", 0),
+    ];
+    let dims_streams_prefill = [
+        ("M", 128),
+        ("O", 128),
+        ("H", 2048),
+        ("PT", 4),
+        ("NM", 0),
         ("F", 5632),
         ("GS", 0),
         ("US", 0),
@@ -369,7 +402,12 @@ fn dense_expand_parity_all_backends() {
         ("LB", 0),
     ];
 
-    for (tag, dims) in [("decode", &dims_decode[..]), ("prefill", &dims_prefill[..])] {
+    for (tag, dims) in [
+        ("decode", &dims_decode[..]),
+        ("prefill", &dims_prefill[..]),
+        ("streams-decode", &dims_streams_decode[..]),
+        ("streams-prefill", &dims_streams_prefill[..]),
+    ] {
         assert_contract_parity::<magnitude_kernels::dense_expand::Entry>(
             &format!("dense_expand/{tag}/bf16"),
             &[("A", bf16), ("NW", f32), ("GW", bf16), ("UW", bf16)],
@@ -388,24 +426,38 @@ fn dense_output_parity_all_backends() {
     let bf16 = Element::bf16();
     let q4k = Element::named("q4k").expect("q4k registered");
 
-    let dims = [
+    let dims_single = [
         ("M", 32),
         ("O", 32),
         ("H", 2048),
+        ("SN", 1),
+        ("IN", 0),
         ("F", 5632),
         ("DS", 0),
         ("DB", 0),
     ];
-    assert_contract_parity::<magnitude_kernels::dense_output::Entry>(
-        "dense_output/bf16",
-        &[("A", bf16), ("DW", bf16)],
-        &dims,
-    );
-    assert_contract_parity::<magnitude_kernels::dense_output::Entry>(
-        "dense_output/q4k",
-        &[("A", bf16), ("DW", q4k)],
-        &dims,
-    );
+    let dims_streams = [
+        ("M", 32),
+        ("O", 32),
+        ("H", 2048),
+        ("SN", 4),
+        ("IN", 4),
+        ("F", 5632),
+        ("DS", 0),
+        ("DB", 0),
+    ];
+    for (tag, dims) in [("single", &dims_single[..]), ("streams", &dims_streams[..])] {
+        assert_contract_parity::<magnitude_kernels::dense_output::Entry>(
+            &format!("dense_output/{tag}/bf16"),
+            &[("A", bf16), ("DW", bf16)],
+            dims,
+        );
+        assert_contract_parity::<magnitude_kernels::dense_output::Entry>(
+            &format!("dense_output/{tag}/q4k"),
+            &[("A", bf16), ("DW", q4k)],
+            dims,
+        );
+    }
 }
 
 #[test]
@@ -951,9 +1003,9 @@ fn param_value(params: &[(&str, u64)], name: &str) -> u64 {
 fn canonical_default_gaps_are_closed() {
     let bf16 = Element::bf16();
 
-    // 1. CUDA routed summed: GATHER_TPW defaults to 2 when 2-tile blocks still saturate
-    //    2 * device.units (halving activation row reloads in gathered down projections),
-    //    and falls back to 1 on wider-SM devices where 2-tile blocks would under-occupy.
+    // 1. CUDA routed summed/choice: GATHER_TPW defaults to 1 (matching TPW=1) so
+    //    quantized gathered decode kernels avoid 128-reg local-memory spills and
+    //    254-reg 1-block/SM cliffs across CUDA GPUs while keeping 2 in search space.
     let cuda_dev = OverrideDevice {
         backend: BackendName::Cuda,
         overrides: &[("units", 48)],
@@ -977,7 +1029,7 @@ fn canonical_default_gaps_are_closed() {
         ],
     )
     .expect("CUDA routed_output defaults resolve");
-    assert_eq!(param_value(&routed_params, "GATHER_TPW"), 2);
+    assert_eq!(param_value(&routed_params, "GATHER_TPW"), 1);
 
     let cuda_wide = OverrideDevice {
         backend: BackendName::Cuda,
@@ -1162,13 +1214,18 @@ fn canonical_default_gaps_are_closed() {
     .expect("CUDA routed_gate_up defaults resolve");
     assert_eq!(param_value(&cuda_gate_up, "GATHERED"), 1);
     assert_eq!(param_value(&cuda_gate_up, "GATHER_TPW"), 1);
-    assert_eq!(param_value(&cuda_gate_up, "KSPLIT"), 4);
+    assert_eq!(param_value(&cuda_gate_up, "KSPLIT"), 2);
 
-    // 5b. CUDA routed choice with wide K (WIDTH >= 4096) defaults to KSPLIT=4 across SM counts,
-    //     while short-K choice (WIDTH < 4096) and summed (routed_down) keep the occupancy rule.
+    // 5b. CUDA routed choice with wide K (WIDTH >= 4096, dual gate+up matrices)
+    //     uses at least KSPLIT=2 (deriving 2 vs 4 from `2 * device.units`),
+    //     while short-K choice and summed derive 1/2/4 from `2 * device.units`.
     let cuda_3090 = OverrideDevice {
         backend: BackendName::Cuda,
         overrides: &[("units", 82)],
+    };
+    let cuda_5090 = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[("units", 170)],
     };
     let cuda_3060 = OverrideDevice {
         backend: BackendName::Cuda,
@@ -1192,7 +1249,27 @@ fn canonical_default_gaps_are_closed() {
         ],
     )
     .expect("CUDA routed_gate_up H=5120 defaults resolve");
-    assert_eq!(param_value(&cuda_gate_up_5120, "KSPLIT"), 4);
+    assert_eq!(param_value(&cuda_gate_up_5120, "KSPLIT"), 2);
+
+    let cuda_gate_up_5120_wide = magnitude_kernels::routed_gate_up::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_5090),
+        &[("A", bf16), ("EGW", bf16), ("EUW", bf16)],
+        &[
+            ("M", 2),
+            ("H", 5120),
+            ("E", 384),
+            ("K", 6),
+            ("F", 2304),
+            ("GS", 0),
+            ("US", 0),
+            ("XS", 0),
+            ("TR", 0),
+            ("LB", 0),
+        ],
+    )
+    .expect("CUDA routed_gate_up H=5120 wide-SM defaults resolve");
+    assert_eq!(param_value(&cuda_gate_up_5120_wide, "KSPLIT"), 2);
 
     let cuda_gate_up_2560 = magnitude_kernels::routed_gate_up::Entry::contract_default_params(
         BackendName::Cuda,
@@ -1232,7 +1309,7 @@ fn canonical_default_gaps_are_closed() {
     assert_eq!(param_value(&cuda_down, "KSPLIT"), 1);
 
     // 5c. CUDA dense single: long-K under-tiled projections (K >= 8192, GEMM_TILES * G < units)
-    //     default to SPLIT=2, and GEMV KSPLIT targets 3 * units blocks.
+    //     default to SPLIT=2, and GEMV KSPLIT targets 2 * units blocks.
     let cuda_attn_out = magnitude_kernels::attention_output::Entry::contract_default_params(
         BackendName::Cuda,
         Some(&cuda_dev),
@@ -1249,7 +1326,7 @@ fn canonical_default_gaps_are_closed() {
         &[("M", 4), ("G", 8), ("K", 4096), ("N", 1024), ("WS", 0), ("WB", 0)],
     )
     .expect("CUDA project_rows G=8 defaults resolve");
-    assert_eq!(param_value(&cuda_proj_g8, "KSPLIT"), 4);
+    assert_eq!(param_value(&cuda_proj_g8, "KSPLIT"), 2);
     assert_eq!(param_value(&cuda_proj_g8, "SPLIT"), 1);
 
     let metal_down_k8 = magnitude_kernels::routed_down::Entry::contract_default_params(
@@ -1385,4 +1462,101 @@ fn canonical_default_gaps_are_closed() {
     assert_eq!(param_value(&metal_output_m2, "GATHERED"), 1);
     assert_eq!(param_value(&metal_output_m2, "LANES"), 8);
     assert_eq!(param_value(&metal_output_m2, "ROWS"), 2);
+}
+
+#[test]
+fn cuda_routed_gather_ksplit_defaults() {
+    let bf16 = Element::bf16();
+    let cuda_5090 = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[("units", 170)],
+    };
+    let cuda_spark = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[("units", 48)],
+    };
+
+    // Inkling 2 Mini (H=2304, F=1152, K=8, SHARED=0):
+    // - M=1 keeps KSPLIT=4 (gate_up) / KSPLIT=2 (down) to fill 170 SMs.
+    // - Gathered verify (6 * (K + SHARED) = 48 active experts) defaults to GATHER_KSPLIT=1
+    //   on both RTX 5090 (units=170) and Spark (units=48).
+    let gate_up_dims = [
+        ("M", 8),
+        ("H", 2304),
+        ("E", 128),
+        ("K", 8),
+        ("F", 1152),
+        ("GS", 0),
+        ("US", 0),
+        ("XS", 0),
+        ("TR", 0),
+        ("LB", 0),
+    ];
+    let gate_up_5090 = magnitude_kernels::routed_gate_up::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_5090),
+        &[("A", bf16), ("EGW", bf16), ("EUW", bf16)],
+        &gate_up_dims,
+    )
+    .expect("CUDA routed_gate_up Inkling 5090 defaults resolve");
+    assert_eq!(param_value(&gate_up_5090, "KSPLIT"), 4);
+    assert_eq!(param_value(&gate_up_5090, "GATHER_KSPLIT"), 1);
+
+    let gate_up_spark = magnitude_kernels::routed_gate_up::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_spark),
+        &[("A", bf16), ("EGW", bf16), ("EUW", bf16)],
+        &gate_up_dims,
+    )
+    .expect("CUDA routed_gate_up Inkling Spark defaults resolve");
+    assert_eq!(param_value(&gate_up_spark, "GATHER_KSPLIT"), 1);
+
+    let down_dims = [
+        ("M", 8),
+        ("H", 2304),
+        ("E", 128),
+        ("K", 8),
+        ("F", 1152),
+        ("XS", 0),
+        ("TR", 0),
+    ];
+    let down_5090 = magnitude_kernels::routed_down::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_5090),
+        &[("A", bf16), ("EDW", bf16), ("R", bf16)],
+        &down_dims,
+    )
+    .expect("CUDA routed_down Inkling 5090 defaults resolve");
+    assert_eq!(param_value(&down_5090, "KSPLIT"), 2);
+    assert_eq!(param_value(&down_5090, "GATHER_KSPLIT"), 1);
+
+    let down_spark = magnitude_kernels::routed_down::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_spark),
+        &[("A", bf16), ("EDW", bf16), ("R", bf16)],
+        &down_dims,
+    )
+    .expect("CUDA routed_down Inkling Spark defaults resolve");
+    assert_eq!(param_value(&down_spark, "GATHER_KSPLIT"), 1);
+
+    // Small N / tiny K still analytically splits to GATHER_KSPLIT=4 on wide SMs.
+    let small_5090 = magnitude_kernels::routed_gate_up::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&cuda_5090),
+        &[("A", bf16), ("EGW", bf16), ("EUW", bf16)],
+        &[
+            ("M", 8),
+            ("H", 2048),
+            ("E", 16),
+            ("K", 2),
+            ("F", 256),
+            ("GS", 0),
+            ("US", 0),
+            ("XS", 0),
+            ("TR", 0),
+            ("LB", 0),
+        ],
+    )
+    .expect("CUDA routed_gate_up small defaults resolve");
+    assert_eq!(param_value(&small_5090, "GATHER_KSPLIT"), 4);
 }

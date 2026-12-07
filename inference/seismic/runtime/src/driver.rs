@@ -201,8 +201,7 @@ where
         alignment: u64,
         access: Option<Arc<AccessGroup>>,
     ) -> Result<Arc<Allocation>, ExecutionError> {
-        let crate::memory::AllocationCharge { entry, kinds } = charge;
-        let kind = kinds[0];
+        let (kind, entry) = charge.first();
         allocate_in(self.allocation_limits(), &self.memory, bytes, alignment, access, || {
             Ok((kind, buffer_storage::<T, E>(&self.service, self.service.allocate(kind, bytes, alignment, entry)?)))
         })
@@ -395,6 +394,10 @@ impl<T: TargetFamily, E: NativeExecutor<T>> Storage for ReadOnlyStorage<T, E> {
 pub(crate) struct Allocation {
     identity: u64,
     bytes: u64,
+    /// Weak self-handle initialized via `Arc::new_cyclic` so any live
+    /// `&Allocation` can yield a non-owning weak dependency or upgrade to a
+    /// strong lease without extra heap allocations or ownership cycles.
+    self_weak: Weak<Self>,
     /// The record tables of the views record ports bind
     /// ([`Allocation::view_table`]), one for each record size and phase,
     /// formed once and held with the storage they address.
@@ -629,9 +632,10 @@ impl Allocation {
         storage: Box<dyn Storage>,
         access: Option<Arc<AccessGroup>>,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|self_weak| Self {
             identity,
             bytes,
+            self_weak: self_weak.clone(),
             view_tables: Mutex::new(Vec::new()),
             tables: Mutex::new(Vec::new()),
             path,
@@ -645,6 +649,18 @@ impl Allocation {
     }
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
+    }
+    /// Non-owning weak reference to this allocation, used by cached graph
+    /// bindings to detect retirement without pinning storage.
+    pub(crate) fn weak(&self) -> Weak<Self> {
+        self.self_weak.clone()
+    }
+    /// Strong `Arc<Allocation>` handle for a live `&Allocation`, used to
+    /// acquire completion-owned replay leases before matching or issuing work.
+    pub(crate) fn strong_arc(&self) -> Arc<Self> {
+        self.self_weak
+            .upgrade()
+            .expect("a live &Allocation always has a strong owner")
     }
     /// The bytes the allocation holds, its record tables included: part of
     /// its storage, held and released with it.

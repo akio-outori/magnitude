@@ -88,9 +88,14 @@ fn pool(granules_a_block: u64) -> (GranulePool<Counted, Holder>, Arc<AtomicU64>,
 /// Allocate one zeroed block outside the pool and install it (mirrors
 /// `PoolShared::grow_once`).
 fn grow(pool: &mut GranulePool<Counted, Holder>, tally: &Tally) -> Result<BlockId, Refused> {
+    grow_at(pool, tally, 0)
+}
+
+/// [`grow`] at `rank` of the pool's placement order.
+fn grow_at(pool: &mut GranulePool<Counted, Holder>, tally: &Tally, rank: u32) -> Result<BlockId, Refused> {
     let entry: Arc<dyn Entry> = Arc::new(tally.clone());
     let block = pool.backend().allocate(pool.block_bytes(), &entry, SlabFill::Zeroed)?;
-    Ok(pool.install(block, SlabFill::Zeroed))
+    Ok(pool.install(block, SlabFill::Zeroed, rank))
 }
 
 /// The bytes `pool` returns now, its returned blocks dropped.
@@ -168,10 +173,14 @@ fn a_granule_frees_only_after_its_flight() {
 fn block_sizing_rounds_the_least_allocation_to_granules() {
     let granule = 2u64 << 20;
     let at = |least, granularity| block_bytes(BlockSizing { granule, allocations: NativeAllocations { least, granularity } });
-    let exact = |granules: u64| BlockSize { bytes: granules * granule, held: granules * granule, absent: granule };
-    assert_eq!(at(21_474_837, 1).unwrap(), exact(11), "the fewest granules holding the least allocation");
-    assert_eq!(at(1, 1).unwrap(), exact(1));
-    assert_eq!(at(0, 1).unwrap(), exact(1));
+    let exact = |granules: u64, absent: u64| BlockSize { bytes: granules * granule, held: granules * granule, absent };
+    assert_eq!(
+        at(21_474_837, 1).unwrap(),
+        exact(11, 21_474_837),
+        "the fewest granules holding the least allocation, with absent floored at least"
+    );
+    assert_eq!(at(1, 1).unwrap(), exact(1, granule));
+    assert_eq!(at(0, 1).unwrap(), exact(1, granule));
     assert_eq!(block_bytes(BlockSizing { granule: 0, allocations: NativeAllocations::EXACT }), Err(SizingError::NoGranule));
     // A Qwen expert record under CUDA's 2 MiB granularity: 32 records fill
     // 27 granularity units exactly.
@@ -192,6 +201,17 @@ fn block_sizing_rounds_the_least_allocation_to_granules() {
     let qwen_state = 65_625_472u64;
     let block = block_bytes(BlockSizing { granule: qwen_state, allocations: cuda }).unwrap();
     assert_eq!(block, BlockSize { bytes: 2 * qwen_state, held: 63 * (2 << 20), absent: 32 * (2 << 20) });
+    // When least > granule and granularity > 1, absent is at least `least`
+    // and rounded up to `granularity`, matching what the backend allocates.
+    let rounded = block_bytes(BlockSizing {
+        granule: 1_413_120,
+        allocations: NativeAllocations { least: 12_695_313, granularity: 4096 },
+    })
+    .unwrap();
+    assert_eq!(rounded.absent, 12_695_313u64.next_multiple_of(4096));
+    assert!(rounded.bytes >= 12_695_313);
+    assert_eq!(rounded.bytes % 1_413_120, 0);
+    assert_eq!(rounded.held, rounded.bytes.next_multiple_of(4096));
 }
 
 /// Emptying a block for outside demand copies its live granules into free
@@ -454,7 +474,7 @@ fn single_flight_concurrent_growth_allocates_one_block() {
                     // Wait until t2 is deterministically parked inside GrowGate.
                     t2_parked.wait();
                     let block = blocks.allocate(2 * GRANULE, &entry, SlabFill::Unwritten).unwrap();
-                    pool.lock().unwrap().install(block, SlabFill::Unwritten);
+                    pool.lock().unwrap().install(block, SlabFill::Unwritten, 0);
                 }
             }
         })
@@ -736,7 +756,7 @@ fn block_bytes_small_granule_coprime_to_large_granularity() {
                 u128::from(waste) * u128::from(b.bytes / granule) < u128::from(b.held - b.bytes) * u128::from(g)
             });
             if better {
-                best = Some(BlockSize { bytes, held, absent: granule.next_multiple_of(granularity) });
+                best = Some(BlockSize { bytes, held, absent: granule.max(least).next_multiple_of(granularity) });
             }
             if waste == 0 {
                 break;
@@ -757,4 +777,150 @@ fn block_bytes_small_granule_coprime_to_large_granularity() {
         let sizing = BlockSizing { granule, allocations: NativeAllocations { least, granularity } };
         assert_eq!(block_bytes(sizing).unwrap(), brute(sizing), "mismatch for {sizing:?}");
     }
+}
+
+/// A claim takes a free granule of the best rank first, whatever block is
+/// oldest: a pool over an APU's own memory (rank 0) and host RAM (rank 1)
+/// fills, and regrows into, its own memory first.
+#[test]
+fn a_claim_takes_the_best_rank_before_an_older_block() {
+    let (mut pool, _, tally) = pool(2);
+    let host = grow_at(&mut pool, &tally, 1).unwrap();
+    let own = grow_at(&mut pool, &tally, 0).unwrap();
+    assert!(host < own, "the host RAM block is older");
+    let claims = (0..4).map(|slot| pool.take(Holder::Bank(slot)).unwrap().granule.block).collect::<Vec<_>>();
+    assert_eq!(claims, [own, own, host, host]);
+    // A granule released in each: the own memory's is claimed again first.
+    pool.release(GranuleId { block: host, index: 0 }, None);
+    pool.release(GranuleId { block: own, index: 1 }, None);
+    assert_eq!(pool.take(Holder::Kv(0)).unwrap().granule, GranuleId { block: own, index: 1 });
+    assert_eq!((pool.rank(own), pool.rank(host)), (0, 1));
+}
+
+/// A debt is owed by the least preferred rank first: its live granules move
+/// into free granules of the better rank, and only its blocks return. An
+/// empty block of the better rank, which owes nothing, stays as free room
+/// in process while the worse rank owes, and nothing is ever moved into a
+/// worse rank.
+#[test]
+fn a_debt_returns_the_least_preferred_rank_and_keeps_the_better_ones_room() {
+    let (mut pool, _, tally) = pool(2);
+    let own = grow_at(&mut pool, &tally, 0).unwrap();
+    let host = grow_at(&mut pool, &tally, 1).unwrap();
+    let claims = (0..4).map(|slot| pool.take(Holder::Bank(slot)).unwrap()).collect::<Vec<_>>();
+    // The bank evicts by reuse: both of the own memory's granules.
+    pool.release(claims[0].granule, None);
+    pool.release(claims[1].granule, None);
+    pool.owe(2 * GRANULE);
+    assert_eq!((pool.owed_in(0), pool.owed_in(1)), (0, 2 * GRANULE), "host RAM owes it all");
+    assert_eq!(returned(&mut pool), 0, "the empty own-memory block stays while host RAM owes");
+    assert_eq!(pool.emptiest(), Some(host), "only a host RAM block is emptied");
+    let vacating = pool.vacate(host).expect("two own-memory granules are free");
+    assert!(vacating.moves().iter().all(|moved| moved.to.block == own), "moves go to the better rank");
+    let moves = vacating.moves().to_vec();
+    for moved in &moves {
+        pool.release(moved.from, None);
+    }
+    assert_eq!(pool.vacated(vacating), 2 * GRANULE);
+    assert_eq!(pool.owed(), 0);
+    assert_eq!(returned(&mut pool), 0, "the vacated block paid as it was vacated");
+    assert_eq!(pool.blocks().collect::<Vec<_>>(), [own], "host RAM was returned, the own memory kept");
+    assert_eq!(pool.held_in(0), 2 * GRANULE);
+    assert_eq!(pool.held_in(1), 0);
+}
+
+/// A rank never empties into a worse one: a host RAM block's granules have
+/// nowhere better to go when the own memory is full, so a debt host RAM
+/// cannot pay is owed by none of its blocks and no block is emptied.
+#[test]
+fn a_rank_never_empties_into_a_worse_one() {
+    let (mut pool, _, tally) = pool(2);
+    let own = grow_at(&mut pool, &tally, 0).unwrap();
+    let host = grow_at(&mut pool, &tally, 1).unwrap();
+    let claims = (0..4).map(|slot| pool.take(Holder::Bank(slot)).unwrap()).collect::<Vec<_>>();
+    // One granule of each freed: host RAM can return only by moving its
+    // other granule into the own memory's free one.
+    pool.release(claims[0].granule, None);
+    pool.release(claims[2].granule, None);
+    pool.owe(2 * GRANULE);
+    assert_eq!((pool.owed_in(0), pool.owed_in(1)), (0, 2 * GRANULE));
+    assert_eq!(pool.emptiest(), Some(host));
+    let vacating = pool.vacate(host).unwrap();
+    assert_eq!(vacating.moves().len(), 1);
+    assert_eq!(vacating.moves()[0].to.block, own);
+    pool.unvacate(vacating);
+    // The own memory's block: its live granule could only go to host RAM.
+    pool.owe(0);
+    let skip = [host].into_iter().collect();
+    assert_eq!(pool.emptiest_excluding(&skip), None, "an own-memory block never empties into host RAM");
+}
+
+/// A debt the least preferred rank cannot pay is owed by the next: the own
+/// memory's blocks return for it, an empty one at once.
+#[test]
+fn a_debt_past_the_worse_rank_is_owed_by_the_better() {
+    let (mut pool, _, tally) = pool(2);
+    let first = grow_at(&mut pool, &tally, 0).unwrap();
+    let second = grow_at(&mut pool, &tally, 0).unwrap();
+    let host = grow_at(&mut pool, &tally, 1).unwrap();
+    let claims = (0..6).map(|slot| pool.take(Holder::Bank(slot)).unwrap()).collect::<Vec<_>>();
+    assert_eq!(claims[5].granule.block, host);
+    for claim in [&claims[0], &claims[1], &claims[2], &claims[4]] {
+        pool.release(claim.granule, None);
+    }
+    pool.owe(4 * GRANULE);
+    assert_eq!((pool.owed_in(0), pool.owed_in(1)), (2 * GRANULE, 2 * GRANULE));
+    assert_eq!(returned(&mut pool), 2 * GRANULE, "the empty own-memory block pays the own memory's debt");
+    assert!(!pool.blocks().any(|block| block == first));
+    assert_eq!(pool.owed_in(0), 0);
+    assert_eq!(pool.emptiest(), Some(host));
+    let vacating = pool.vacate(host).unwrap();
+    assert_eq!(vacating.moves()[0].to.block, second);
+    let from = vacating.moves()[0].from;
+    pool.release(from, None);
+    assert_eq!(pool.vacated(vacating), 2 * GRANULE);
+    assert_eq!(pool.owed(), 0);
+}
+
+/// Each rank owes no more than it can return: its blocks' bytes, and with
+/// every better rank, the granules no holder holds there. A claim that
+/// takes the free room a worse rank's debt would move into pays that debt.
+#[test]
+fn each_ranks_debt_is_capped_by_what_it_can_return() {
+    let (mut pool, _, tally) = pool(2);
+    grow_at(&mut pool, &tally, 0).unwrap();
+    let host = grow_at(&mut pool, &tally, 1).unwrap();
+    let claims = (0..4).map(|slot| pool.take(Holder::Bank(slot)).unwrap()).collect::<Vec<_>>();
+    pool.release(claims[0].granule, None);
+    pool.release(claims[1].granule, None);
+    pool.owe(10 * GRANULE);
+    assert_eq!((pool.owed_in(0), pool.owed_in(1)), (0, 2 * GRANULE), "host RAM's one block; the own memory's room is its");
+    assert_eq!(pool.take(Holder::Kv(0)).unwrap().granule.block, claims[0].granule.block);
+    assert_eq!(pool.owed_in(1), GRANULE, "a claim of the room it moves into pays it");
+    assert_eq!(pool.rank(host), 1);
+}
+
+/// A debt owed by one store's ranks alone (`GranulePool::owe_in`): host
+/// RAM's pressure returns host RAM's blocks and never the carve-out's,
+/// even an empty one, and owes nothing past what host RAM's can return.
+#[test]
+fn a_stores_debt_never_returns_another_stores_blocks() {
+    let (mut pool, _, tally) = pool(2);
+    let own = grow_at(&mut pool, &tally, 0).unwrap();
+    let host = grow_at(&mut pool, &tally, 1).unwrap();
+    let spare = grow_at(&mut pool, &tally, 0).unwrap();
+    let claims = (0..4).map(|slot| pool.take(Holder::Bank(slot)).unwrap()).collect::<Vec<_>>();
+    assert_eq!(claims.iter().filter(|claim| claim.granule.block == host).count(), 0, "the carve-out's granules first");
+    // Host RAM holds nothing live: its debt of 8 granules is its one block's.
+    pool.owe_in(|rank| rank == 1, 8 * GRANULE);
+    assert_eq!((pool.owed_in(0), pool.owed_in(1)), (0, 2 * GRANULE));
+    let returned = pool.return_empty();
+    assert_eq!(returned.len(), 1, "host RAM's empty block alone returns");
+    drop(returned);
+    assert!(pool.blocks().any(|block| block == own) && pool.blocks().any(|block| block == spare));
+    assert_eq!(pool.owed(), 0);
+    // With no host RAM block left, a host debt is owed by none.
+    pool.owe_in(|rank| rank == 1, 2 * GRANULE);
+    assert_eq!(pool.owed(), 0);
+    assert_eq!(pool.held_in(1), 0);
 }

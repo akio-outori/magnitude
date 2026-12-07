@@ -26,6 +26,11 @@ pub(crate) struct VolumeReads {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shape {
     pub due: u64,
+    /// Bulk-prefill (`Standing::Streamed`) in-flight byte depth derived from
+    /// the volume's measured curve (`Shape::of`): widens past decode's `due`
+    /// only when the volume's widest-read line benefits from deeper bulk
+    /// concurrency, without touching decode's `due` or `knee`.
+    pub stream_due: u64,
     pub knee: u64,
     pub ahead_read: u64,
     pub due_read: u64,
@@ -36,8 +41,9 @@ impl std::fmt::Display for Shape {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "due {} KiB in {} KiB reads, knee {} KiB in {} KiB reads, {:.2} cores",
+            "due {} KiB (stream {} KiB) in {} KiB reads, knee {} KiB in {} KiB reads, {:.2} cores",
             self.due >> 10,
+            self.stream_due >> 10,
             self.due_read >> 10,
             self.knee >> 10,
             self.ahead_read >> 10,
@@ -51,9 +57,11 @@ impl Shape {
     /// 128 KiB fragmentation on NVMe/SSD drives), a [`WIDEST_WINDOW`] (64 MiB)
     /// knee so speculative read-ahead sustains `QD >= 4` for 8 MiB MoE experts
     /// (GLM-5.3, DeepSeek) on Apple Silicon and NVMe SSDs instead of capping at
-    /// `QD = 1`, and a [`WIDEST_WINDOW`] due depth.
+    /// `QD = 1`, a [`WIDEST_WINDOW`] due depth, and a `2 * WIDEST_WINDOW`
+    /// bulk-prefill `stream_due` depth.
     pub(crate) const PENDING: Self = Self {
         due: WIDEST_WINDOW,
+        stream_due: WIDEST_WINDOW * 2,
         knee: WIDEST_WINDOW,
         ahead_read: 1024 * 1024,
         due_read: 1024 * 1024,
@@ -77,6 +85,7 @@ impl Shape {
             if qd4 > shape.knee {
                 shape.knee = qd4;
                 shape.due = shape.due.max(shape.knee);
+                shape.stream_due = shape.stream_due.max(shape.due);
             }
         }
         shape
@@ -98,6 +107,12 @@ impl Shape {
         }
     }
 
+    /// Maximum gap between aligned ranges coalesced into a single read:
+    /// derived from `due_read` (never larger than one due piece).
+    pub fn coalesce_gap(&self) -> u64 {
+        (self.due_read / 8).max(super::ALIGNMENT)
+    }
+
     /// Its queue depth, in pieces: each depth in the pieces its reads are
     /// cut in (capped at 1 MiB per piece so large `due_read`/`ahead_read`
     /// sizes never starve the worker pool on NVMe volumes), and one piece
@@ -106,7 +121,11 @@ impl Shape {
     /// it, however many, start no worker.
     pub fn queue_depth(&self) -> u64 {
         const MAX_PIECE_FOR_QD: u64 = 1 << 20;
-        self.due.div_ceil(self.due_read.min(MAX_PIECE_FOR_QD))
+        let due_pieces = self
+            .due
+            .div_ceil(self.due_read.min(MAX_PIECE_FOR_QD))
+            .max(self.stream_due.div_ceil(self.stream_read()));
+        due_pieces
             + self.knee.div_ceil(self.ahead_read.min(MAX_PIECE_FOR_QD))
             + 1
     }
@@ -133,22 +152,24 @@ impl EarlierChoice {
     /// Its figures as a link's shape: a demand piece is due, any other read
     /// ahead, which joined every byte in flight up to `window`.
     pub(crate) fn shape(&self) -> Shape {
-        Shape { due: self.demand, knee: self.window, ahead_read: self.read, due_read: self.demand_read, cores: self.cores }
+        Shape { due: self.demand, stream_due: self.demand, knee: self.window, ahead_read: self.read, due_read: self.demand_read, cores: self.cores }
     }
 }
 
 impl Curve {
     /// The rule a curve is kept by, a term of a stored curve's key, so a
-    /// curve probed by another is probed again: 9, minimum probe depth/window
-    /// for range lines, 95% peak-rate floor on `range_knee` with cross-check
-    /// against `points`, and non-collapsing `due_read` tie-break (8 allowed
-    /// premature plateau / noisy `range_knee` collapse to depth 1 and
+    /// curve probed by another is probed again: 10, Windows concurrent
+    /// overlapped reads (`FILE_FLAG_OVERLAPPED`) replacing synchronous
+    /// `FO_SYNCHRONOUS_IO` serialization to QD = 1 (9 added minimum probe
+    /// depth/window for range lines, 95% peak-rate floor on `range_knee` with
+    /// cross-check against `points`, and non-collapsing `due_read` tie-break;
+    /// 8 allowed premature plateau / noisy `range_knee` collapse to depth 1 and
     /// `due_read` `.max()` collapse to `whole_range()`; 7 stopped on the first
     /// flat step and approximated the knee as `⌈D/R₁⌉`; 6 held the line by a
     /// thread a range and counted a range by its bytes; 5 had none and took
     /// the knee of the power-of-two read sizes; 4 timed one record of a
     /// request; [`EarlierChoice`] the rule before).
-    pub const SCHEMA: u64 = 9;
+    pub const SCHEMA: u64 = 10;
 }
 
 /// Each volume's lines, by volume.
@@ -158,8 +179,11 @@ fn volume_lines(file: &File) -> Result<(Volume, Arc<Mutex<VolumeLines>>), Error>
     Ok((key, VOLUMES.get_or_init(Default::default).lock().expect("volumes").entry(key).or_default().clone()))
 }
 
-/// Read `source`'s volume by `curve`, probed for `urgent`, from now on:
-/// for `urgent`, and for every request that adopted nothing.
+/// Read `source`'s volume for `urgent` by `curve` from now on.
+/// Unprobed requests on the same volume are unaffected and continue to read
+/// at the unprobed pending [`Shape`] until their own curve is adopted.
+/// Each volume owns its own `VolumeLines` curve and shape without mutating
+/// process-wide `LINK_STORAGE_NVME` defaults for other volumes.
 pub fn adopt_volume(source: &impl AsRef<OpenFile>, urgent: Option<&Urgent>, curve: &Curve) -> Result<(), Error> {
     let source = source.as_ref();
     let (_, lines) = volume_lines(source.file())?;

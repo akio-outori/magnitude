@@ -107,6 +107,14 @@ pub(super) struct State {
     /// Reclamation strategy for every cache and pool entry, keyed by `EntryId`,
     /// set at entry creation and removed on [`Self::release`].
     pub(super) reclaim: HashMap<EntryId, super::admission::Reclaim>,
+    /// Marginal value per byte of growing `CacheKind::Bank` into the bytes
+    /// actually freed by evicting `CacheKind::GraphSlots`, priced at
+    /// `free_room -> free_room + graph_slots_bytes`.
+    pub(super) bank_marginal_graph_slots: Option<Value>,
+    /// Marginal value per byte of growing `CacheKind::Bank` into the bytes
+    /// actually freed by evicting `CacheKind::Prefix`, priced at
+    /// `free_room -> free_room + prefix_bytes`.
+    pub(super) bank_marginal_prefix: Option<Value>,
 }
 
 /// The store's latest folded reading and the per-reading state that only
@@ -411,6 +419,17 @@ impl State {
         self.taken -= bytes.min(self.taken);
     }
 
+    /// Highest live per-byte [`Value`] across held `CacheKind::Bank` entries
+    /// (seconds saved per byte held), or [`Value::NONE`] when unvalued.
+    pub(super) fn bank_value(&self) -> Value {
+        self.held
+            .values()
+            .filter(|entry| entry.bytes > 0 && entry.holding == Holding::Cache(CacheKind::Bank))
+            .map(|entry| entry.value)
+            .max()
+            .unwrap_or(Value::NONE)
+    }
+
     /// Whether idle `CacheKind::GraphSlots` should yield to `CacheKind::Bank`
     /// growth: true when the bank's value per byte meets or exceeds idle graph
     /// slots' rebuild value per byte (or when graph slots are unvalued).
@@ -445,6 +464,15 @@ impl State {
                 _ => {}
             }
         }
+        // Prefer the victim-specific marginal value of the bank's growth into
+        // `other`'s actual releasable bytes over the average value of its
+        // already-held hot slots.
+        let marginal = match other {
+            CacheKind::GraphSlots => self.bank_marginal_graph_slots,
+            CacheKind::Prefix => self.bank_marginal_prefix,
+            _ => None,
+        };
+        let bank = marginal.or(bank);
         match (bank, target) {
             (Some(bank), Some(target)) => target <= bank,
             (None, Some(target)) => target == Value::NONE,
@@ -503,7 +531,19 @@ impl State {
     pub(super) fn insert(&mut self, holding: Holding, bytes: u64) -> EntryId {
         let id = self.next;
         self.next += 1;
-        self.held.insert(id, Entry { holding, bytes, allocated: 0, wired: 0, releasing: 0, claimed: 0, value: Value::NONE });
+        self.held.insert(
+            id,
+            Entry {
+                holding,
+                bytes,
+                allocated: 0,
+                wired: 0,
+                releasing: 0,
+                claimed: 0,
+                reserved_floor: 0,
+                value: Value::NONE,
+            },
+        );
         self.count(holding, bytes, true);
         id
     }
@@ -592,7 +632,9 @@ impl State {
         }
         self.count(entry.holding, entry.bytes, false);
         self.count(entry.holding, bytes, true);
-        self.entry(id).bytes = bytes;
+        let entry = self.entry(id);
+        entry.bytes = bytes;
+        entry.reserved_floor = entry.reserved_floor.min(bytes);
     }
 
     /// Entry `from`'s bytes, and what of them is allocated, join committed
@@ -616,7 +658,11 @@ impl State {
         );
         self.count(entry.holding, entry.bytes, false);
         self.count(holding, entry.bytes, true);
-        self.entry(id).holding = holding;
+        let entry = self.entry(id);
+        entry.holding = holding;
+        if !matches!(holding, Holding::Committed(_)) {
+            entry.reserved_floor = 0;
+        }
     }
 
     /// Entry `id` was let go: its bytes are free.

@@ -9,6 +9,15 @@
 //!   matters: the pool allows holes, and freeing a granule moves nothing.
 //! - A claim takes a free granule in process first ([`GranulePool::take`]);
 //!   only [`GranulePool::grow`] allocates.
+//! - Each block has a rank, fixed as it is installed: where its kind stands
+//!   in the pool's placement order (0 the most preferred: an APU's own
+//!   memory before host RAM). A claim takes a free granule of the best rank
+//!   first, so the pool fills its preferred memory first and regrows into
+//!   it first. What is owed to the OS is owed by rank, the least preferred
+//!   first ([`GranulePool::owe`]): its blocks are emptied into free granules
+//!   of their rank or a better one, never a worse, and only they return for
+//!   it, so a shrink gives back the memory the pool prefers least and keeps
+//!   the rest as free room in process.
 //! - A granule leaves its holder through the completion of the last flight
 //!   that read it ([`GranulePool::release`]), claimable again once that
 //!   completes: a claim waits at most one flight ([`GranulePool::pending`]).
@@ -244,8 +253,8 @@ pub struct BlockSize {
     /// OS, so this is what each block costs and each return frees.
     pub held: u64,
     /// What the backend allocates, and so charges, for the pool's one
-    /// absent granule when the pool opens: one granule rounded up to its
-    /// granularity.
+    /// absent granule when the pool opens: one granule, at least the
+    /// backend's least allocation, rounded up to its granularity.
     pub absent: u64,
 }
 
@@ -296,7 +305,10 @@ pub fn block_bytes(sizing: BlockSizing) -> Result<BlockSize, SizingError> {
     if granule == 0 || granularity == 0 {
         return Err(SizingError::NoGranule);
     }
-    let absent = granule.checked_next_multiple_of(granularity).ok_or(SizingError::Overflow)?;
+    let absent = granule
+        .max(least)
+        .checked_next_multiple_of(granularity)
+        .ok_or(SizingError::Overflow)?;
     let held = |granules: u64| {
         granules
             .checked_mul(granule)
@@ -372,6 +384,9 @@ enum BlockState {
 
 struct Block<K, H> {
     block: K,
+    /// Its rank: its kind's place in the pool's placement order, fixed as
+    /// it is installed ([`GranulePool::install`]).
+    rank: u32,
     /// The bytes it holds in its store, charged to the pool's entry while
     /// it lives.
     held: u64,
@@ -387,26 +402,35 @@ pub struct GranulePool<B: Blocks, H> {
     granule: u64,
     block_bytes: u64,
     held: BTreeMap<BlockId, Block<B::Block, H>>,
-    /// Claimable granules, oldest block first: claims fill the oldest
-    /// blocks, leaving the newest to empty.
-    free: BTreeSet<GranuleId>,
+    /// Claimable granules, best rank first and within it oldest block
+    /// first: claims fill the preferred memory and the oldest blocks,
+    /// leaving the newest to empty.
+    free: BTreeSet<(u32, GranuleId)>,
     /// Released granules and the completion each waits for.
     fenced: Vec<(GranuleId, Arc<B::Fence>)>,
-    /// Granules a holder holds, in every block: the rest are free or
-    /// fenced.
-    holding: u64,
-    /// Held granules currently in `BlockState::Vacating` blocks whose copies
-    /// hold a second destination granule in `holding`: subtracted from
-    /// `holding` in [`Self::unheld_bytes`] so concurrent `take`/`owe` never
-    /// double-count moving granules.
-    in_flight_moves: u64,
-    /// Bytes its holders freed for outside demand that have not yet
-    /// returned to the OS ([`Self::owe`]): each block returned or returning
-    /// pays them, and so does each claim that takes a granule back into
-    /// use. Never more than the bytes of the granules free or fenced outside
-    /// returning blocks.
-    owed: u64,
+    /// Each rank's counts, by rank ([`Rank`]).
+    ranks: Vec<Rank>,
     next: u64,
+}
+
+/// One rank's counts ([`GranulePool`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct Rank {
+    /// Its blocks outside returning ones: those a debt can still return.
+    serving: u64,
+    /// Granules a holder holds in its blocks: the rest are free or fenced.
+    holding: u64,
+    /// Held granules of its `BlockState::Vacating` blocks whose copies hold
+    /// a second, destination granule in `holding` (of the destination's
+    /// rank): subtracted from `holding` in [`GranulePool::unheld`] so
+    /// concurrent `take`/`owe` never double-count moving granules.
+    in_flight_moves: u64,
+    /// Bytes its holders freed for outside demand owed to the OS by this
+    /// rank's blocks and not yet returned ([`GranulePool::owe`]): each of
+    /// its blocks returned or returning pays them, and so does each claim
+    /// that takes a granule back into use. Never more than its blocks can
+    /// return ([`GranulePool::payable`]).
+    owed: u64,
 }
 
 impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
@@ -429,9 +453,7 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
             held: BTreeMap::new(),
             free: BTreeSet::new(),
             fenced: Vec::new(),
-            holding: 0,
-            in_flight_moves: 0,
-            owed: 0,
+            ranks: Vec::new(),
             next: 0,
         }
     }
@@ -457,6 +479,19 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
     /// The blocks the pool holds, oldest first.
     pub fn blocks(&self) -> impl Iterator<Item = BlockId> + '_ {
         self.held.keys().copied()
+    }
+
+    /// The rank `block` was installed at.
+    ///
+    /// # Panics
+    /// Where it is not held.
+    pub fn rank(&self, block: BlockId) -> u32 {
+        self.held_block(block).rank
+    }
+
+    /// The bytes the pool's blocks of `rank` hold in its store.
+    pub fn held_in(&self, rank: u32) -> u64 {
+        self.held.values().filter(|block| block.rank == rank).map(|block| block.held).sum()
     }
 
     /// Granules claimable now, in process.
@@ -502,21 +537,22 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
     /// again, and no block need return for them.
     pub fn take(&mut self, holder: H) -> Option<Claimed> {
         self.settle();
-        let granule = self.free.pop_first()?;
+        let (rank, granule) = self.free.pop_first()?;
         let zero = match std::mem::replace(self.slot(granule), Granule::Held(holder)) {
             Granule::Free { zero } => zero,
             state => panic!("invariant violated: free granule {granule:?} was {state:?}"),
         };
-        self.holding += 1;
+        self.ranks[rank as usize].holding += 1;
         self.cap_owed();
         Some(Claimed { granule, address: self.address(granule), zero })
     }
 
     /// Install an already-allocated `block` (allocated outside any lock via
-    /// [`Blocks::allocate`]) into the pool, with its granules' zero state set
-    /// from `fill` (`true` for [`SlabFill::Zeroed`], `false` for
-    /// [`SlabFill::Unwritten`]).
-    pub fn install(&mut self, block: B::Block, fill: SlabFill) -> BlockId {
+    /// [`Blocks::allocate`]) into the pool at `rank`, its kind's place in the
+    /// pool's placement order (0 the most preferred), for its life, with its
+    /// granules' zero state set from `fill` (`true` for
+    /// [`SlabFill::Zeroed`], `false` for [`SlabFill::Unwritten`]).
+    pub fn install(&mut self, block: B::Block, fill: SlabFill, rank: u32) -> BlockId {
         let held = self.blocks.held(&block);
         assert!(held >= self.block_bytes, "invariant violated: a block of {} bytes holds {held}", self.block_bytes);
         let id = BlockId(self.next);
@@ -526,9 +562,13 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
         let zero = fill == SlabFill::Zeroed;
         self.held.insert(
             id,
-            Block { block, held, address, granules: vec![Granule::Free { zero }; count as usize], state: BlockState::Serving },
+            Block { block, held, address, rank, granules: vec![Granule::Free { zero }; count as usize], state: BlockState::Serving },
         );
-        self.free.extend((0..count).map(|index| GranuleId { block: id, index }));
+        if self.ranks.len() <= rank as usize {
+            self.ranks.resize(rank as usize + 1, Rank::default());
+        }
+        self.ranks[rank as usize].serving += 1;
+        self.free.extend((0..count).map(|index| (rank, GranuleId { block: id, index })));
         id
     }
 
@@ -540,11 +580,13 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
     /// Where it is not held.
     pub fn release(&mut self, granule: GranuleId, last_read: Option<Arc<B::Fence>>) {
         assert!(self.holder(granule).is_some(), "invariant violated: releasing unheld granule {granule:?}");
-        self.holding -= 1;
-        if let BlockState::Vacating { moves } = &mut self.held.get_mut(&granule.block).expect("a held block").state {
+        let of = self.held.get_mut(&granule.block).expect("a held block");
+        let rank = &mut self.ranks[of.rank as usize];
+        rank.holding -= 1;
+        if let BlockState::Vacating { moves } = &mut of.state {
             assert!(*moves > 0, "invariant violated: releasing held granule {granule:?} in vacating block with 0 moves");
             *moves -= 1;
-            self.in_flight_moves -= 1;
+            rank.in_flight_moves -= 1;
         }
         match last_read {
             Some(fence) if !fence.completed() => {
@@ -555,9 +597,13 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
         }
     }
 
-    /// The held block with the fewest held granules, where it has no more
-    /// held granules than the free granules elsewhere: the cheapest to empty
-    /// for outside demand ([`Self::vacate`]). None where no block can be
+    /// The block to empty for outside demand next ([`Self::vacate`]): of
+    /// the least preferred rank that owes the OS bytes (of any rank, the
+    /// least preferred first, where none owes), the serving block with the
+    /// fewest held granules, where it has no more held granules than the
+    /// free granules elsewhere of its rank or a better one, which they move
+    /// into: the cheapest to empty. A block of a rank that owes nothing is
+    /// never emptied while another rank owes. None where no block can be
     /// emptied.
     pub fn emptiest(&mut self) -> Option<BlockId> {
         self.emptiest_excluding(&BTreeSet::new())
@@ -567,23 +613,37 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
     /// live granules are currently pinned by an active view).
     pub fn emptiest_excluding(&mut self, skip: &BTreeSet<BlockId>) -> Option<BlockId> {
         self.settle();
-        let free = self.free.len();
-        self.held
-            .iter()
-            .filter(|(id, block)| matches!(block.state, BlockState::Serving) && !skip.contains(id))
-            .map(|(&id, block)| {
-                let held = block.granules.iter().filter(|state| matches!(state, Granule::Held(_))).count();
-                let own_free = block.granules.iter().filter(|state| matches!(state, Granule::Free { .. })).count();
-                (held, id, free - own_free)
-            })
-            .filter(|&(held, _, elsewhere)| held <= elsewhere)
-            .min_by_key(|&(held, id, _)| (held, std::cmp::Reverse(id)))
-            .map(|(_, id, _)| id)
+        let owing = (0..self.ranks.len() as u32).filter(|&rank| self.ranks[rank as usize].owed > 0).collect::<Vec<_>>();
+        let ranks = match owing.is_empty() {
+            true => (0..self.ranks.len() as u32).collect(),
+            false => owing,
+        };
+        ranks.into_iter().rev().find_map(|rank| {
+            let free = self.free_up_to(rank);
+            self.held
+                .iter()
+                .filter(|(id, block)| block.rank == rank && matches!(block.state, BlockState::Serving) && !skip.contains(id))
+                .map(|(&id, block)| {
+                    let held = block.granules.iter().filter(|state| matches!(state, Granule::Held(_))).count();
+                    let own_free = block.granules.iter().filter(|state| matches!(state, Granule::Free { .. })).count();
+                    (held, id, free - own_free)
+                })
+                .filter(|&(held, _, elsewhere)| held <= elsewhere)
+                .min_by_key(|&(held, id, _)| (held, std::cmp::Reverse(id)))
+                .map(|(_, id, _)| id)
+        })
+    }
+
+    /// The free granules of `rank` or a better one: where a block of `rank`
+    /// empties into.
+    fn free_up_to(&self, rank: u32) -> usize {
+        self.free.iter().take_while(|(of, _)| *of <= rank).count()
     }
 
     /// Begin emptying `block` for outside demand: each live granule gets a
-    /// free granule in another block to be copied into, held by its holder
-    /// from now, and the block's granules take no claims. Granules already
+    /// free granule in another block, of the block's rank or a better one
+    /// (the best first), never a worse, to be copied into, held by its
+    /// holder from now, and the block's granules take no claims. Granules already
     /// awaiting a flight (`Granule::Fenced`) stay fenced and need no copy:
     /// once the moved granules are released and [`Self::vacated`] marks the
     /// block returning, it returns as every fenced granule's flight
@@ -605,23 +665,32 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
                 Granule::Free { .. } | Granule::Fenced => None,
             })
             .collect::<Vec<_>>();
-        let elsewhere = self.free.iter().filter(|granule| granule.block != block).take(live.len()).copied().collect::<Vec<_>>();
+        let rank = of.rank;
+        let elsewhere = self
+            .free
+            .iter()
+            .take_while(|(of, _)| *of <= rank)
+            .filter(|(_, granule)| granule.block != block)
+            .take(live.len())
+            .copied()
+            .collect::<Vec<_>>();
         if elsewhere.len() < live.len() {
             return None;
         }
         let move_count = live.len() as u32;
         self.held.get_mut(&block).expect("a held block").state = BlockState::Vacating { moves: move_count };
-        self.in_flight_moves += u64::from(move_count);
-        self.free.retain(|granule| granule.block != block);
+        self.ranks[rank as usize].in_flight_moves += u64::from(move_count);
+        self.free.retain(|(_, granule)| granule.block != block);
         let moves = live
             .into_iter()
             .zip(elsewhere)
-            .map(|((from, holder), to)| {
-                self.free.remove(&to);
+            .map(|((from, holder), (to_rank, to))| {
+                assert!(to_rank <= rank, "invariant violated: a granule of rank {rank} moves to rank {to_rank}, a less preferred one");
+                self.free.remove(&(to_rank, to));
                 *self.slot(to) = Granule::Held(holder);
                 // A move, not a claim: its source is released as the copy
                 // completes, so what is owed stays.
-                self.holding += 1;
+                self.ranks[to_rank as usize].holding += 1;
                 Move { holder, from, from_address: self.address(from), to, to_address: self.address(to) }
             })
             .collect();
@@ -641,14 +710,15 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
         let BlockState::Vacating { moves } = of.state else {
             panic!("invariant violated: block {block:?} is {:?}, not Vacating", of.state);
         };
-        self.in_flight_moves -= u64::from(moves);
+        let rank = of.rank;
+        self.ranks[rank as usize].in_flight_moves -= u64::from(moves);
         of.state = BlockState::Serving;
         let free = of
             .granules
             .iter()
             .enumerate()
             .filter(|(_, state)| matches!(state, Granule::Free { .. }))
-            .map(|(index, _)| GranuleId { block, index: index as u32 })
+            .map(|(index, _)| (rank, GranuleId { block, index: index as u32 }))
             .collect::<Vec<_>>();
         self.free.extend(free);
     }
@@ -671,8 +741,9 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
         }
         assert_eq!(moves, 0, "invariant violated: vacated block {block:?} still has {moves} in-flight moves");
         of.state = BlockState::Returning;
-        let held = of.held;
-        self.owed -= self.owed.min(held);
+        let (held, rank) = (of.held, &mut self.ranks[of.rank as usize]);
+        rank.serving -= 1;
+        rank.owed -= rank.owed.min(held);
         Ok(held)
     }
 
@@ -695,32 +766,99 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
     /// `bytes` its holders freed for outside demand are owed to the OS
     /// until blocks returned pay them ([`Self::return_empty`]), or claims
     /// take them back into use ([`Self::take`]): what a claim since the
-    /// shrink already reused is owed no more.
+    /// shrink already reused is owed no more. They are owed by the least
+    /// preferred rank first, each rank as much as its blocks can return
+    /// beside what every rank owes already ([`Self::payable`]), so a shrink
+    /// gives back the memory the pool prefers least; what no rank can
+    /// return is owed by none.
     pub fn owe(&mut self, bytes: u64) {
-        self.owed = self.owed.checked_add(bytes).expect("a pool's owed bytes fit u64");
+        self.owe_in(|_| true, bytes);
+    }
+
+    /// [`Self::owe`] by the ranks `of` admits alone, the least preferred
+    /// first: what one store owes, where the pool's ranks lie in several
+    /// (an APU's carve-out and host RAM). Another rank's blocks never
+    /// return for it.
+    pub fn owe_in(&mut self, of: impl Fn(u32) -> bool, bytes: u64) {
+        let mut left = bytes;
+        for rank in (0..self.ranks.len() as u32).rev().filter(|&rank| of(rank)) {
+            let owed = left.min(self.payable(rank));
+            self.ranks[rank as usize].owed += owed;
+            left -= owed;
+        }
         self.cap_owed();
     }
 
-    /// Bytes of the granules no holder holds, free or awaiting a flight,
-    /// outside returning blocks: those have paid already. A returning block
-    /// holds no held granule ([`Self::vacated`]). In-flight move pairs hold
-    /// both source and destination in `holding`, so `in_flight_moves` is
-    /// subtracted to avoid double-counting them.
-    fn unheld_bytes(&self) -> u64 {
-        let non_returning = self.held.values().filter(|block| !matches!(block.state, BlockState::Returning)).count() as u64;
-        let effective_holding = self.holding.saturating_sub(self.in_flight_moves);
-        (non_returning * (self.block_bytes / self.granule)).saturating_sub(effective_holding) * self.granule
+    /// Bytes of `rank`'s granules no holder holds, free or awaiting a
+    /// flight, outside returning blocks: those have paid already. A
+    /// returning block holds no held granule ([`Self::vacated`]). In-flight
+    /// move pairs hold both source and destination in `holding`, so
+    /// `in_flight_moves` is subtracted to avoid double-counting them.
+    fn unheld(&self, rank: u32) -> u64 {
+        let Rank { serving, holding, in_flight_moves, .. } = self.ranks[rank as usize];
+        (serving * (self.block_bytes / self.granule)).saturating_sub(holding.saturating_sub(in_flight_moves)) * self.granule
     }
 
-    /// What is owed is at most what could return: the granules still free
-    /// or fenced outside returning blocks.
+    /// What `rank`'s blocks can return beyond what it owes now: no more
+    /// than they hold outside returning blocks, and, as a block's live
+    /// granules move only into its rank or a better one, for each rank `t`
+    /// from it on, no more than the granules no holder holds in `t` and
+    /// every better rank leave beside what those ranks owe. With one rank,
+    /// the granules free or fenced outside returning blocks less what is
+    /// owed.
+    fn payable(&self, rank: u32) -> u64 {
+        let of = self.ranks[rank as usize];
+        let mut room = (of.serving * self.block_bytes).saturating_sub(of.owed);
+        let (mut unheld, mut owed) = (0u64, 0u64);
+        for t in 0..self.ranks.len() as u32 {
+            unheld += self.unheld(t);
+            owed += self.ranks[t as usize].owed;
+            if t >= rank {
+                room = room.min(unheld.saturating_sub(owed));
+            }
+        }
+        room
+    }
+
+    /// What is owed is at most what could return: each rank no more than its
+    /// blocks hold, and for each rank `t`, the debts of `t` and every better
+    /// rank no more than the granules no holder holds there, which their
+    /// live granules move into. A debt past them is dropped from the most
+    /// preferred rank first, so the least preferred keeps owing.
     fn cap_owed(&mut self) {
-        self.owed = self.owed.min(self.unheld_bytes());
+        let block_bytes = self.block_bytes;
+        for rank in &mut self.ranks {
+            rank.owed = rank.owed.min(rank.serving * block_bytes);
+        }
+        let (mut unheld, mut owed) = (0u64, 0u64);
+        for t in 0..self.ranks.len() {
+            unheld += self.unheld(t as u32);
+            owed += self.ranks[t].owed;
+            let mut excess = owed.saturating_sub(unheld);
+            owed -= excess;
+            for better in &mut self.ranks[..=t] {
+                let dropped = excess.min(better.owed);
+                better.owed -= dropped;
+                excess -= dropped;
+            }
+            assert_eq!(excess, 0, "invariant violated: a pool's debts exceed what its ranks owe");
+        }
     }
 
-    /// Bytes owed to the OS not yet returned.
+    /// Bytes owed to the OS not yet returned, every rank's.
     pub fn owed(&self) -> u64 {
-        self.owed
+        self.ranks.iter().map(|rank| rank.owed).sum()
+    }
+
+    /// Bytes of the granules a holder holds in `rank`'s blocks, a moving
+    /// granule's once.
+    pub fn holding_in(&self, rank: u32) -> u64 {
+        self.ranks.get(rank as usize).map_or(0, |of| of.holding.saturating_sub(of.in_flight_moves) * self.granule)
+    }
+
+    /// Bytes `rank`'s blocks owe the OS not yet returned.
+    pub fn owed_in(&self, rank: u32) -> u64 {
+        self.ranks.get(rank as usize).map_or(0, |of| of.owed)
     }
 
     /// Bytes of released granules still awaiting the flight that read
@@ -738,7 +876,7 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
     /// every released granule. None where none awaits a flight.
     pub fn awaited(&mut self) -> Option<Vec<Arc<B::Fence>>> {
         self.settle();
-        let (held, owed) = (&self.held, self.owed > 0);
+        let (held, owed) = (&self.held, self.owed() > 0);
         let fences = self
             .fenced
             .iter()
@@ -755,29 +893,38 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
     /// to the OS and frees its charge from the pool's entry, which its caller
     /// does outside whatever guards the pool, since a backend may wait for the
     /// device to finish with a block's storage before releasing it. What they
-    /// hold pays what is owed first, but a returning block's, which paid as it
-    /// was vacated; a block returned beyond it owes nothing.
+    /// hold pays what their own rank owes first, but a returning block's,
+    /// which paid as it was vacated; a block returned beyond it owes nothing.
+    /// A serving block of a rank that owes nothing stays, while a less
+    /// preferred rank owes: its free granules are what that rank's live
+    /// granules move into, room the pool prefers kept in process.
     #[must_use = "a returned block is released as it drops"]
     pub fn return_empty(&mut self) -> Vec<(B::Block, u64)> {
         self.settle();
+        let ranks = &self.ranks;
+        let kept = |rank: u32| ranks[rank as usize].owed == 0 && ranks[rank as usize + 1..].iter().any(|worse| worse.owed > 0);
         let empty = self
             .held
             .iter()
-            .filter(|(_, block)| {
-                !matches!(block.state, BlockState::Vacating { .. })
-                    && block.granules.iter().all(|state| matches!(state, Granule::Free { .. }))
+            .filter(|(_, block)| match block.state {
+                BlockState::Vacating { .. } => false,
+                BlockState::Returning => true,
+                BlockState::Serving => !kept(block.rank),
             })
+            .filter(|(_, block)| block.granules.iter().all(|state| matches!(state, Granule::Free { .. })))
             .map(|(&id, _)| id)
             .collect::<Vec<_>>();
         empty
             .into_iter()
             .map(|id| {
                 let block = self.held.remove(&id).expect("an empty block is held");
-                self.free.retain(|granule| granule.block != id);
+                self.free.retain(|(_, granule)| granule.block != id);
                 if matches!(block.state, BlockState::Returning) {
                     return (block.block, 0);
                 }
-                self.owed -= self.owed.min(block.held);
+                let rank = &mut self.ranks[block.rank as usize];
+                rank.serving -= 1;
+                rank.owed -= rank.owed.min(block.held);
                 (block.block, block.held)
             })
             .collect()
@@ -797,8 +944,10 @@ impl<B: Blocks, H: Copy + std::fmt::Debug> GranulePool<B, H> {
 
     fn free(&mut self, granule: GranuleId) {
         *self.slot(granule) = Granule::Free { zero: false };
-        if matches!(self.held_block(granule.block).state, BlockState::Serving) {
-            self.free.insert(granule);
+        let of = self.held_block(granule.block);
+        if matches!(of.state, BlockState::Serving) {
+            let rank = of.rank;
+            self.free.insert((rank, granule));
         }
     }
 

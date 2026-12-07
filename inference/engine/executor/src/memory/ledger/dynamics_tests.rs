@@ -8,7 +8,6 @@
 //! granule at a time.
 
 use super::*;
-use crate::memory::supply::Ceiling;
 use seismic::memory::Wiring;
 use std::sync::Mutex as Lock;
 use std::time::{Duration, Instant};
@@ -236,6 +235,7 @@ impl Os {
                     None => Some(0),
                 },
             },
+            swapped_out: None,
             own_reclaimed: self.reports_reclaimed.then_some(seismic::OwnReclaimed {
                 bytes: self.swapped - self.unreported,
                 stored: if self.reports_stored { self.own_stored } else { 0 },
@@ -654,7 +654,8 @@ fn wired_stays_under_the_ceiling() {
     os.wired = Some((40 * GB, 6 * GB));
     os.hot = 4 * GB;
     let mut machine = filled(os, 0);
-    let reserve = Ceiling::execution_reserve_for(40 * GB);
+    // `Os::new`'s 64 MiB reclaim band: the ceiling's execution reserve.
+    let reserve = 64 * MB;
     let cushion = GRANULE;
     for _ in 0..10 {
         machine.step(300);
@@ -862,7 +863,8 @@ fn wired(machine: &Machine) -> (Option<u64>, Option<u64>) {
 /// (with `wired_rise` applied to growth targets rather than baked into `grant`).
 #[test]
 fn only_wired_memory_is_the_processs_in_the_wire_count() {
-    let reserve = Ceiling::execution_reserve_for(40 * GB);
+    // `Os::new`'s 64 MiB reclaim band: the ceiling's execution reserve.
+    let reserve = 64 * MB;
     let mut os = Os::new();
     os.wired = Some((40 * GB, 6 * GB));
     os.hot = 4 * GB;
@@ -975,7 +977,8 @@ fn an_exact_count_leaves_no_bytes_unobserved_but_an_accounting_error() {
 /// snapshot.
 #[test]
 fn a_wire_count_short_of_the_processs_is_a_shortfall() {
-    let reserve = Ceiling::execution_reserve_for(40 * GB);
+    // `Os::new`'s 64 MiB reclaim band: the ceiling's execution reserve.
+    let reserve = 64 * MB;
     let mut os = Os::new();
     os.wired = Some((40 * GB, 0));
     let mut machine = Machine::load(os, 20 * GB, 0);
@@ -1003,7 +1006,8 @@ fn a_wire_count_short_of_the_processs_is_a_shortfall() {
 /// idle for 3 s.
 #[test]
 fn an_idle_span_past_the_residency_lapse_moves_nothing() {
-    let reserve = Ceiling::execution_reserve_for(40 * GB);
+    // `Os::new`'s 64 MiB reclaim band: the ceiling's execution reserve.
+    let reserve = 64 * MB;
     let mut os = Os::new();
     os.wired = Some((40 * GB, 6 * GB));
     os.hot = 4 * GB;
@@ -1198,15 +1202,17 @@ fn macos_desktop_load_and_background_app_dynamics() {
     let at = machine.at();
     machine.os.grow(at, 13 * GB, Wiring::Wired);
 
-    // Fill bank smoothly into remaining headroom including cold.
+    // Wired Metal elastic bank is unreclaimable host RAM: it must NOT wire into
+    // `cold_reclaimable` when immediate supply (12 GB) is already consumed by
+    // the 13 GB committed load.
     for _ in 0..5 {
-        if machine.bank_bytes() >= 6 * GB {
-            break;
-        }
         machine.step(SNAPSHOT_MS);
     }
-    let bank_before = machine.bank_bytes();
-    assert!(bank_before >= 6 * GB, "bank grows cleanly into cold headroom ({bank_before})");
+    assert_eq!(
+        machine.bank_bytes(),
+        0,
+        "wired Metal bank must not grow into cold_reclaimable when immediate supply is exhausted"
+    );
 
     // Background Electron/Safari lazy decompressions (20 MB/s) + single 160 MB spike + 4 GB exit wakeup!
     for _ in 0..5 {
@@ -1221,13 +1227,17 @@ fn macos_desktop_load_and_background_app_dynamics() {
     assert_eq!(machine.ledger.estimate().cap(), None, "one-shot wakeup never sets B");
 
     // App frees 4 GB while triggering 4 GB of OS decompressions (PID 1441 10:25:04 scenario).
+    // Now real immediate supply exceeds committed + pinned_reserve, so the bank grows cleanly.
     machine.os.harm += (4 * GB) / PAGE;
     machine.os.hot -= 4 * GB;
     machine.step(1000);
     assert_eq!(machine.ledger.estimate().cap(), None, "exogenous release with decompressions never panics");
 
-    // Re-fill bank to new room and confirm ±80 MB GC jitter produces zero resize ping-pong.
-    machine.step(SNAPSHOT_MS);
+    // Re-fill bank into real freed headroom and confirm ±80 MB GC jitter produces zero resize ping-pong.
+    for _ in 0..5 {
+        machine.step(SNAPSHOT_MS);
+    }
+    assert!(machine.bank_bytes() > 0, "bank grows cleanly once real immediate supply is freed");
     let settled_resizes = machine.resizes;
     let settled_bank = machine.bank_bytes();
     for tick in 0..10 {
@@ -1401,6 +1411,57 @@ fn non_pooled_cache_without_open_pool_reads_and_relieves_under_pressure() {
     );
 
     drop((graph_slots, drafter, load));
+}
+
+/// A records pool's block no claim holds (a bank's growth spilling from an
+/// APU's carve-out into host RAM) is cache, and the boundary B bounds it as
+/// it bounds every cache: refused past B, so a growth never takes the store
+/// past what its next reading releases at once; admitted again once B lifts.
+#[test]
+fn unclaimed_records_blocks_stay_within_the_boundary() {
+    let mut os = Os::new();
+    os.hot = 53 * GB;
+    os.cache = 0;
+    let now = Arc::new(Lock::new(Instant::now()));
+    let clock = now.clone();
+    let scope = Ledgers::scripted(move || *clock.lock().expect("the clock"));
+    let ledger = scope.ledger(seismic::StoreIdentity::HostRam, super::tests::shape());
+    let tick = |os: &mut Os, ms: u64| {
+        *now.lock().expect("the clock") += Duration::from_millis(ms);
+        read(&ledger, os, *now.lock().expect("the clock"));
+    };
+    tick(&mut os, 0);
+    let weights = 2 * GB;
+    let load = ledger.change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, weights)).expect("load fits");
+    ledger.change(|_| { let entry = load.entry(); entry.take(&entry.change(), weights, Wiring::Pageable) }).expect("load allocated");
+    os.grow(*now.lock().expect("the clock"), weights, Wiring::Pageable);
+    let drafter_bytes = 64 * MB;
+    let drafter = ledger.cached(CacheKind::Drafter, drafter_bytes).expect("drafter fits");
+    os.grow(*now.lock().expect("the clock"), drafter_bytes, Wiring::Pageable);
+    tick(&mut os, 100);
+    os.pressure = seismic::PressureLevel::Warn;
+    ledger.pressure_event();
+    tick(&mut os, 100);
+    let cap = ledger.estimate().cap().expect("pressure sets B");
+    assert!(ledger.estimate().held_now() >= cap);
+
+    let block = 32 * MB;
+    let records = ledger.pool_block(PoolClass::Records, std::num::NonZeroU64::new(block).unwrap()).blocks;
+    let refused = ledger.change(|_| records.take(&records.change(), block, Wiring::Pageable));
+    assert!(refused.is_err(), "a records block past B is refused: {refused:?}");
+
+    // Pressure clears and others release 1 GiB: B lifts, and the block fits.
+    os.pressure = seismic::PressureLevel::Normal;
+    os.hot = os.hot.saturating_sub(GB);
+    for _ in 0..4 {
+        tick(&mut os, SNAPSHOT_MS);
+    }
+    let estimate = ledger.estimate();
+    assert!(estimate.cap().is_none_or(|cap| cap >= estimate.held_now() + block), "B lifted: {:?}", estimate.cap());
+    ledger.change(|_| records.take(&records.change(), block, Wiring::Pageable)).expect("a records block within B is admitted");
+    ledger.change(|_| records.freed(&records.change(), block, Wiring::Pageable));
+
+    drop((drafter, load));
 }
 
 /// Pooled cache (`CacheKind::Bank`, `Prefix`, `Spare`) held in a store whose

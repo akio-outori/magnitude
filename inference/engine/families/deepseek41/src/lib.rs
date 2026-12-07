@@ -700,6 +700,7 @@ impl Geometry {
                 epsilon: self.epsilon,
                 mixing: None,
             })),
+            post_conv: None,
             output: OutputForm::Residual,
         })
     }
@@ -765,7 +766,7 @@ pub fn inspect_components(
     let hidden = geometry.hidden;
     let streams = geometry.streams;
     let window_rotary = rotary(&m, 0, geometry.width)?;
-    let mut tensors = Tensors::new(directory);
+    let mut tensors = Tensors::new(&m)?;
     let vocabulary = m.vocab_size(tensors.rows("token_embd.weight")?)?;
     // An FP8 projection binds with its UE8M0 grid.
     let mut tensor = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, FamilyError> {
@@ -805,6 +806,7 @@ pub fn inspect_components(
                         Operator::RoutedFfn(Box::new(routed)),
                     )?,
                 ],
+                transition: None,
             })
         })
         .collect::<Result<Vec<_>, FamilyError>>()?;
@@ -860,6 +862,7 @@ pub fn inspect_components(
                 }),
                 output,
                 softcap: None,
+                unpadded_vocabulary: None,
             },
         },
         head: None,

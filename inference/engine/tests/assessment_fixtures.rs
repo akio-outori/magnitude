@@ -1040,7 +1040,7 @@ fn a_streamed_fit_is_priced_on_the_bank_it_was_held_in() {
     };
     let whole_weights = whole.draft().load().clone().unbanked().weight_bytes().unwrap();
     let mut setup = room(whole_weights - 4_000_000_000);
-    let figures = StreamedFigures { read: ReadLine::new(1e-4, 1. / 3e9).unwrap(), memory: None, site: None, convert: 1. / 100e9, transfer: None, routed_zerocopy: None };
+    let figures = StreamedFigures { read: ReadLine::new(1e-4, 1. / 3e9).unwrap(), memory: None, site: None, convert: 1. / 100e9, transfer: None, routed_zerocopy: None, sm_pull_bulk: None, transfer_stall_share: None };
     setup.measurements = Measurements::Measured { costs: Arc::new(synthetic::costs()), records: Arc::default(), pending: false, streamed: Priced::Measured(figures) };
     let assessed = finish_model_assessment(&prepared, &setup, &[], PROFILE_SEQUENCES).unwrap_or_else(|error| panic!("operational failure: {error}"));
     let ModelAssessment::Assessed { execution: ModelExecution::Fits { residency: ModelResidency::Streamed { performance, floor_performance, .. }, .. }, .. } = assessed else {
@@ -1603,4 +1603,82 @@ fn chat_template_inspection_pruning_matches_unpruned_across_manifest() {
         checked += 1;
     }
     assert!(checked > 0, "expected at least one fixture with a chat template");
+}
+
+#[test]
+fn infeasible_8x_512k_workload_on_24gb_reports_unavailable_instead_of_fallback_throughput() {
+    let scratch = Scratch::new("qwen36-infeasible-8x512k");
+    let base = qwen36_35b(&scratch);
+    let mut directory = inspect_header(base.target()).unwrap();
+    let context_entry = directory
+        .metadata
+        .iter_mut()
+        .find(|entry| entry.name.ends_with(".context_length"))
+        .expect("model declares context_length");
+    context_entry.value = Value::Scalar(Scalar::Unsigned(524_288));
+    let extended_target = scratch.0.join("qwen36-512k.gguf");
+    std::fs::write(&extended_target, gguf_header(&directory)).unwrap();
+    let package = ModelPackagePaths::single(extended_target, None, None, ModelMethod::Plain);
+
+    let mut setup = rtx3090_setup(
+        BackendName::Cuda,
+        ReleaseRate::of_machine(None),
+        ModelPolicy::default(),
+        standard_service_limits(),
+    );
+    setup.measurements = synthetic_measurements();
+
+    let prepared = prepare_model_assessment(&package, &setup.structure)
+        .unwrap_or_else(|error| panic!("operational failure: {error}"));
+    // At 1 sequence, 524288 context fits streamed on 24 GiB RTX 3090 and yields Estimated performance.
+    let single = finish_model_assessment(&prepared, &setup, &[524_288], 1)
+        .unwrap_or_else(|error| panic!("operational failure: {error}"));
+    let ModelAssessment::Assessed {
+        execution:
+            ModelExecution::Fits {
+                fit,
+                residency:
+                    ModelResidency::Streamed {
+                        performance: single_perf,
+                        floor_performance: single_floor,
+                        ..
+                    },
+            },
+        ..
+    } = single
+    else {
+        panic!("1x 524288 fits streamed on 24 GiB RTX 3090: {single:?}");
+    };
+    assert_eq!(fit.fit_context_tokens, 524_288);
+    assert!(matches!(single_perf, Performance::Estimated(_)), "{single_perf:?}");
+    assert!(matches!(single_floor, Performance::Estimated(_)), "{single_floor:?}");
+
+    // At 8 sequences x 524288 depth, 24 GiB cannot hold KV + floor bank: must report Unavailable,
+    // never substituting the 1-sequence bank size into Performance::Estimated.
+    let multi = finish_model_assessment(&prepared, &setup, &[524_288], 8)
+        .unwrap_or_else(|error| panic!("operational failure: {error}"));
+    let ModelAssessment::Assessed {
+        execution:
+            ModelExecution::Fits {
+                residency:
+                    ModelResidency::Streamed {
+                        performance,
+                        floor_performance,
+                        ..
+                    },
+                ..
+            },
+        ..
+    } = multi
+    else {
+        panic!("expected Streamed result for 8x 524288 infeasibility check: {multi:?}");
+    };
+    assert!(
+        matches!(performance, Performance::Unavailable { .. }),
+        "infeasible 8x 524288 workload must report Unavailable, got {performance:?}"
+    );
+    assert!(
+        matches!(floor_performance, Performance::Unavailable { .. }),
+        "infeasible 8x 524288 floor workload must report Unavailable, got {floor_performance:?}"
+    );
 }

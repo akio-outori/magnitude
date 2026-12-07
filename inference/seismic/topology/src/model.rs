@@ -429,10 +429,16 @@ pub struct Executor {
     driver: String,
     limits: Limits,
     tensor_operations: bool,
+    /// Whether large compute-heavy prefill runs should bypass CUDA graph
+    /// replay and execute as direct stream launches (`sm_121` / GB10).
+    prefers_direct_prefill: bool,
     /// Whether this executor exposes a distinct side queue for async transfers
     /// / fill DMA beside compute (CUDA: always true; Vulkan: true when
     /// `DeviceInfo::side_family.is_some()`; Metal / CPU: false).
     has_side_queue: bool,
+    /// Whether this executor runs under Windows WDDM (`CudaReport::luid.is_some()`
+    /// on CUDA; false on Linux, Windows TCC, and non-CUDA backends).
+    wddm: bool,
     /// Hardware properties queried from the backend API for contract evaluation
     /// (shared memory, threadgroup size, subgroup width, compute units).
     properties: Option<seismic_lang::device::DeviceProperties>,
@@ -486,6 +492,12 @@ impl Executor {
     pub fn forms_tensor_operations(&self) -> bool {
         self.tensor_operations
     }
+    /// Whether large compute-heavy prefill runs bypass CUDA graph replay and
+    /// execute as direct stream launches (`sm_121` / GB10). Always false on
+    /// other devices and backends.
+    pub fn prefers_direct_prefill(&self) -> bool {
+        self.prefers_direct_prefill
+    }
     /// Whether this executor exposes a distinct side queue for async transfers
     /// / fill DMA beside compute (CUDA: always true; Vulkan: true iff
     /// `DeviceInfo::side_family.is_some()`; Metal / CPU: false).
@@ -496,6 +508,12 @@ impl Executor {
     /// backend supports it AND the device actually exposes a side queue.
     pub fn fills_beside_compute(&self) -> bool {
         self.backend().fills_beside_compute() && self.has_side_queue
+    }
+    /// Whether this executor runs under Windows WDDM (`cuDeviceGetLuid`
+    /// returns `Some` on CUDA; always false on Linux, Windows TCC, and
+    /// non-CUDA backends).
+    pub fn is_wddm(&self) -> bool {
+        self.wddm
     }
     /// Hardware properties queried from the backend API, when reported.
     pub fn properties(&self) -> Option<seismic_lang::device::DeviceProperties> {
@@ -737,6 +755,11 @@ pub enum GrantSource {
     /// (`IDXGIAdapter3::QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`),
     /// matched by the adapter's LUID.
     DxgiLocalBudget { luid: [u8; 8] },
+    /// What the carve-out of the amdgpu device at `location` has left, as
+    /// its kernel driver counts it (`mem_info_vram_total` less
+    /// `mem_info_vram_used`): every process's use, wherever the Vulkan
+    /// heaps' budgets, which span the carve-out and GTT alike, put it.
+    DriverCarveOut { location: crate::processors::PciLocation },
 }
 
 impl DeviceTopology {
@@ -846,12 +869,21 @@ impl DeviceTopology {
             .map(AccessPath::store)
     }
     /// Whether memory the host and `executor` share lies where the device's
-    /// own does: the store of `Shared` is that of `DeviceOnly`, so a buffer
-    /// the host writes in place reads as device memory, with no copy across
-    /// a link.
+    /// own storage may: the store of `Shared` is one `DeviceOnly` is placed
+    /// along, so a buffer the host writes in place reads as device memory,
+    /// with no copy across a link. On unified memory both are one store; on
+    /// an APU whose carve-out is a store of its own, device storage lies in
+    /// the carve-out and then host RAM, where shared memory lies; a discrete
+    /// device places device storage in its own memory alone.
     pub fn shared_ranges_lie_in_device_memory(&self, executor: &Executor) -> bool {
-        let store = |contract| self.first_store(executor, contract);
-        store(Contract::Shared).is_some() && store(Contract::Shared) == store(Contract::DeviceOnly)
+        let Some(shared) = self.first_store(executor, Contract::Shared) else {
+            return false;
+        };
+        executor
+            .paths(Contract::DeviceOnly)
+            .iter()
+            .filter_map(|path| self.access_path(*path))
+            .any(|path| path.store() == shared)
     }
     /// Whether `executor` has a host-to-device transfer path (`HostRam -> DeviceMemory`)
     /// that shares the physical `HostRam` store with a host CPU executor's `AccessPath`
@@ -1038,7 +1070,9 @@ impl Builder {
             driver: executor.driver,
             limits: executor.limits,
             tensor_operations: executor.tensor_operations,
+            prefers_direct_prefill: executor.prefers_direct_prefill,
             has_side_queue: executor.has_side_queue,
+            wddm: executor.wddm,
             properties: executor.properties,
             placed: Default::default(),
         });
@@ -1084,8 +1118,12 @@ pub(crate) struct ExecutorReport {
     pub(crate) limits: Limits,
     /// Metal tensor operations; false for every other backend.
     pub(crate) tensor_operations: bool,
+    /// Bypass CUDA graph replay for large prefill runs (`sm_121` / GB10).
+    pub(crate) prefers_direct_prefill: bool,
     /// Distinct side queue for async transfers / fill DMA beside compute.
     pub(crate) has_side_queue: bool,
+    /// Windows WDDM display driver model (`CudaReport::luid.is_some()` on CUDA).
+    pub(crate) wddm: bool,
     /// Hardware properties queried from the backend API, when reported.
     pub(crate) properties: Option<seismic_lang::device::DeviceProperties>,
 }

@@ -19,9 +19,9 @@
 
 // The row both weights take (the normalized row, or NVFP4 operands), formed
 // while the GEMV stages it.
-constant constexpr bool NVFP4 =
-    projection::OperandRecipe<packets::W0_OPERANDS_NVFP4, packets::W1_OPERANDS_NVFP4>::NVFP4;
-typedef projection::operands<NVFP4> Operands;
+constant constexpr int OPERAND_RECIPE =
+    projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE>::RECIPE;
+typedef projection::operands<OPERAND_RECIPE> Operands;
 
 // The per-choice body (`routed::decode_source`, `routed::expert_matrix`).
 #define ROUTED_GATE_UP_BODY                                                                                            \
@@ -55,7 +55,7 @@ typedef projection::operands<NVFP4> Operands;
         projection::Glu<A>{choice, 0, ROUTED_GATE_UP_PRODUCT_STRIDE_2, int(SEISMIC_PARAM_ACTIVATION)},                 \
         projection::scale_factor(gate_scale, SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0, ulong(expert)),              \
         projection::scale_factor(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0, ulong(expert)));                 \
-    PROJECTION_OPERANDS_SHARED(globals, NVFP4);                                                                        \
+    PROJECTION_OPERANDS_SHARED(globals, OPERAND_RECIPE);                                                               \
     const auto x = Operands::rows(in, 1u, uint(SEISMIC_DIM_H), globals, simdgroups, sg, lane);                         \
     projection::gemv_paired_runtime<packets::W0, packets::W1, ROWS, 1, LANES>(x, out, gate, up, 1,                     \
         SEISMIC_DIM_F, SEISMIC_DIM_H, tile, shared, simdgroups, sg, lane);
@@ -104,14 +104,16 @@ typedef projection::operands<NVFP4> Operands;
         projection::Glu<A>{product_row, 0, ROUTED_GATE_UP_PRODUCT_STRIDE_2, int(SEISMIC_PARAM_ACTIVATION)},            \
         projection::scale_factor(gate_scale, SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0, ulong(entry.expert)),        \
         projection::scale_factor(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0, ulong(entry.expert)));           \
-    PROJECTION_OPERANDS_SHARED(globals, NVFP4);                                                                        \
+    PROJECTION_OPERANDS_SHARED(globals, OPERAND_RECIPE);                                                               \
     const auto x = Operands::rows(in, 1u, uint(SEISMIC_DIM_H), globals, simdgroups, sg, lane);                         \
     projection::gemv_paired_runtime<packets::W0, packets::W1, ROWS, 1, LANES>(x, out, gate, up, 1, SEISMIC_DIM_F,      \
         SEISMIC_DIM_H, tile, shared, simdgroups, sg, lane);
 
 // Multi-row gathered body (`r >= 2`): reads `worklist->entries[capacity - 1 - group.y]`
 // and projects all `r` rows in one weight pass using `simdgroup_matrix` (`SEISMIC_TUNE_MATRIX`),
-// or in chunks of <= 8 with `MAXM in {2, 4, 8}` and 16 KB staging when `SEISMIC_TUNE_MATRIX == 0`.
+// or in chunks of <= 4 with `MAXM in {2, 4}` and 16 KB staging when `SEISMIC_TUNE_MATRIX == 0`.
+// Chunking by 4 avoids the paired `MAXM = 8` instantiation, which suffers non-deterministic
+// NVFP4 corruption (`applegpu_g17s` / `msl-4.1`) and doubles accumulator register pressure.
 #define ROUTED_GATE_UP_GATHERED_BODY                                                                                   \
     typedef routed::Act A;                                                                                             \
     const element::Out<A> product(product_cells);                                                                      \
@@ -143,7 +145,7 @@ typedef projection::operands<NVFP4> Operands;
     const float up_sc = projection::scale_factor(up_scale, SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0,                  \
         ulong(chosen.expert));                                                                                         \
     const uint rows = chosen.count;                                                                                    \
-    PROJECTION_OPERANDS_SHARED(globals, NVFP4);                                                                        \
+    PROJECTION_OPERANDS_SHARED(globals, OPERAND_RECIPE);                                                               \
     if constexpr (MATRIX != 0) {                                                                                       \
         const projection::Plain<A, routed::Listed> in{normalized, SEISMIC_NORMALIZED_STRIDE_0,                         \
             SEISMIC_NORMALIZED_STRIDE_1, uint(SEISMIC_DIM_H), routed::Listed{chosen.rows}};                            \
@@ -156,8 +158,8 @@ typedef projection::operands<NVFP4> Operands;
         projection::gemv_batch_paired_runtime<packets::W0, packets::W1, 1u>(x, out, gate, up, rows, SEISMIC_DIM_F,     \
             SEISMIC_DIM_H, tile, shared, simdgroups, sg, lane);                                                        \
     } else {                                                                                                           \
-        for (uint base = 0u; base < rows; base += 8u) {                                                                \
-            const uint chunk = min(8u, rows - base);                                                                   \
+        for (uint base = 0u; base < rows; base += 4u) {                                                                \
+            const uint chunk = min(4u, rows - base);                                                                   \
             if (base > 0u)                                                                                             \
                 threadgroup_barrier(mem_flags::mem_threadgroup);                                                       \
             const projection::Plain<A, routed::Listed> in{normalized, SEISMIC_NORMALIZED_STRIDE_0,                     \
@@ -168,7 +170,7 @@ typedef projection::operands<NVFP4> Operands;
                     chosen.products + base},                                                                           \
                 gate_sc, up_sc);                                                                                       \
             const auto x = Operands::rows(in, chunk, uint(SEISMIC_DIM_H), globals, simdgroups, sg, lane);              \
-            PROJECTION_FOR_ROWS_248(chunk,                                                                             \
+            PROJECTION_FOR_ROWS_24(chunk,                                                                              \
                 (projection::gemv_paired_runtime<packets::W0, packets::W1, ROWS, MAXM, LANES, 256u>(x, out, gate, up,  \
                     chunk, SEISMIC_DIM_F, SEISMIC_DIM_H, tile, shared, simdgroups, sg, lane)));                        \
         }                                                                                                              \

@@ -25,7 +25,8 @@ use magnitude_artifacts::{
 };
 use magnitude_family_common::{rotary, HeaderError, Metadata, Tensors};
 use magnitude_family_contracts::{
-    checked_product, ActivationDType, ActivationFunction, Attention, AttentionGate, Block, Branch,
+    checked_product, ActivationDType, ActivationFunction, Attention, AttentionGate, AttentionSinks,
+    Block, Branch,
     BranchOutput, Decoder, DenseFfn, EmbeddingScale, EntryForm, ExitForm, ExitNorm,
     ExpertSelection, FamilyId, FeedForwardUp, HeadNorm, HistoryRows, HistorySource,
     ImportTransform, InputNorm, InputSemantics, MediaRowAttention, ModelDefinition,
@@ -253,7 +254,7 @@ pub fn inspect_components(
 
     let window = window_geometry(&m, window_media_rows(per_layer_width > 0))?;
 
-    let mut b = Tensors::new(directory);
+    let mut b = Tensors::new(&m)?;
     let vocabulary = m.vocab_size(b.rows("token_embd.weight")?)?;
     let embedding = b.bind("token_embd.weight", &[vocabulary, hidden])?;
     let output_norm = b.bind("output_norm.weight", &[hidden])?;
@@ -355,6 +356,7 @@ pub fn inspect_components(
             None => sublayers.push(Sublayer {
                 input,
                 op,
+                post_conv: None,
                 output: OutputForm::ScaledPostNorm {
                     norm: post_feed_forward,
                     layer_scale,
@@ -364,6 +366,7 @@ pub fn inspect_components(
                 sublayers.push(Sublayer {
                     input,
                     op,
+                    post_conv: None,
                     output: OutputForm::PostNorm(post_feed_forward),
                 });
                 sublayers.push(Sublayer {
@@ -375,6 +378,7 @@ pub fn inspect_components(
                         gate: b.bind(&format!("{p}inp_gate.weight"), &[entry.width, hidden])?,
                         projection: b.bind(&format!("{p}proj.weight"), &[hidden, entry.width])?,
                     })),
+                    post_conv: None,
                     output: OutputForm::ScaledPostNorm {
                         norm: shape.rms(b.bind(&format!("{p}post_norm.weight"), &[hidden])?),
                         layer_scale,
@@ -382,7 +386,10 @@ pub fn inspect_components(
                 });
             }
         }
-        blocks.push(Block { sublayers });
+        blocks.push(Block {
+            sublayers,
+            transition: None,
+        });
     }
     if experts.is_some() && routed_layers == 0 {
         return Err(invalid("Gemma expert metadata names no routed layer"));
@@ -415,6 +422,7 @@ pub fn inspect_components(
                 norm: ExitNorm::Rms(shape.rms(output_norm)),
                 output: embedding,
                 softcap: Some(softcap),
+                unpadded_vocabulary: None,
             },
         },
         head: None,
@@ -455,6 +463,8 @@ fn attention(
                 } else {
                     ValueSource::RawKey
                 },
+                key_conv: None,
+                value_conv: None,
                 key_norm: HeadNorm::Rms(
                     shape.rms(b.bind(&format!("{p}attn_k_norm.weight"), &[width])?),
                 ),
@@ -485,13 +495,16 @@ fn attention(
             query_norm,
             history: vec![HistorySource::visible(rows)],
             rotary: geometry.rotary.clone(),
+            relative_bias: None,
+            log_scale: None,
             scale: 1.0,
             media_rows: geometry.media_rows,
-            sinks: None,
+            sinks: AttentionSinks::None,
             output: OutputProjection::Full(
                 b.bind(&format!("{p}attn_output.weight"), &[hidden, head_rows])?,
             ),
         })),
+        post_conv: None,
         output: OutputForm::PostNorm(
             shape.rms(b.bind(&format!("{p}post_attention_norm.weight"), &[hidden])?),
         ),
@@ -531,6 +544,9 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
             .slice_rows(experts.intermediate, experts.intermediate)
             .map_err(|error| Error::invalid(error.to_string()))?,
     };
+    // Bind architectural `.scale` tensors before their `.weight` counterparts
+    // so `Tensors::companion_scale` treats them as model parameters rather than
+    // quantization companion scales.
     let router_input = b.bind_transformed(
         &format!("{p}ffn_gate_inp.scale"),
         &[hidden],
@@ -538,6 +554,7 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
             factor: 1.0 / (hidden as f64).sqrt(),
         }],
     )?;
+    let expert_scale = b.bind(&format!("{p}ffn_down_exps.scale"), &[experts.count])?;
     Ok(Operator::RoutedFfn(Box::new(RoutedFfn {
         experts: experts.count,
         selected: experts.selected,
@@ -558,7 +575,7 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
             &format!("{p}ffn_down_exps.weight"),
             &[experts.count, hidden, experts.intermediate],
         )?,
-        expert_scale: Some(b.bind(&format!("{p}ffn_down_exps.scale"), &[experts.count])?),
+        expert_scale: Some(expert_scale),
         latent: None,
         shared: None,
     })))

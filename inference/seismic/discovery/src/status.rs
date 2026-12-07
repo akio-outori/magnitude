@@ -204,6 +204,10 @@ fn grant_left(
             before,
         } => metal_left(*registry_id, *before, grant, natives),
         GrantSource::DxgiLocalBudget { luid } => dxgi_local_left(*luid),
+        // The driver's count of the carve-out, up to the grant.
+        GrantSource::DriverCarveOut { location } => crate::host::own_memory_left(&crate::host::LiveSys, *location)
+            .map(|left| Reported::new(left.min(grant), ReportedBy::DriverCarveOut))
+            .ok_or_else(|| ObservationError::Failed("the kernel driver no longer reports the carve-out's use".into())),
     }
 }
 

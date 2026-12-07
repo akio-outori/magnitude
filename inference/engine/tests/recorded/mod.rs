@@ -78,6 +78,7 @@ fn recorded_setup(
         reclaim_band: 0,
         counted: seismic::Counted { at, lag: at_once },
         cold: seismic::ColdPages::default(),
+        swapped_out: None,
         own_reclaimed: Some(seismic::OwnReclaimed::NONE),
         wired: None,
         harm: Some(seismic::Harm { machine: 0, own: 0 }),

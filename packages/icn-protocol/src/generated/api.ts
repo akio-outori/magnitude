@@ -6,23 +6,6 @@ import * as HttpApiSchema from "@effect/platform/HttpApiSchema"
 import * as S from "effect/Schema"
 import * as Schemas from "./schemas.js"
 
-export const acknowledgeCatalogInstallationFailure = HttpApiEndpoint.post(
-  "acknowledgeCatalogInstallationFailure",
-  "/api/v1/catalog/installations/:operation_id/acknowledge-failure",
-)
-  .setPath(S.Struct({ operation_id: S.String }))
-  .addSuccess(
-    S.suspend(
-      (): S.Schema<Schemas.CatalogInstallationOperation, Schemas.CatalogInstallationOperationEncoded> =>
-        Schemas.CatalogInstallationOperation,
-    ),
-    { status: 200 },
-  )
-  .addError(
-    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-    { status: 404 },
-  )
-
 export const acknowledgeModelDownloadFailure = HttpApiEndpoint.post(
   "acknowledgeModelDownloadFailure",
   "/api/v1/downloads/:download_id/acknowledge-failure",
@@ -104,23 +87,6 @@ export const assessModelCandidate = HttpApiEndpoint.post("assessModelCandidate",
   .addError(
     S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
     { status: 500 },
-  )
-
-export const cancelCatalogInstallation = HttpApiEndpoint.post(
-  "cancelCatalogInstallation",
-  "/api/v1/catalog/installations/:operation_id/cancel",
-)
-  .setPath(S.Struct({ operation_id: S.String }))
-  .addSuccess(
-    S.suspend(
-      (): S.Schema<Schemas.CatalogInstallationOperation, Schemas.CatalogInstallationOperationEncoded> =>
-        Schemas.CatalogInstallationOperation,
-    ),
-    { status: 200 },
-  )
-  .addError(
-    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-    { status: 404 },
   )
 
 export const cancelModelDownload = HttpApiEndpoint.post("cancelModelDownload", "/api/v1/downloads/:download_id/cancel")
@@ -316,32 +282,10 @@ export const ensureModelInstance = HttpApiEndpoint.post("ensureModelInstance", "
     { status: 500 },
   )
 
-export const getCatalogInstallation = HttpApiEndpoint.get(
-  "getCatalogInstallation",
-  "/api/v1/catalog/installations/:operation_id",
-)
-  .setPath(S.Struct({ operation_id: S.String }))
+export const getExplore = HttpApiEndpoint.get("getExplore", "/api/v1/explore")
   .addSuccess(
-    S.suspend(
-      (): S.Schema<Schemas.CatalogInstallationOperation, Schemas.CatalogInstallationOperationEncoded> =>
-        Schemas.CatalogInstallationOperation,
-    ),
+    S.suspend((): S.Schema<Schemas.ExploreResponse, Schemas.ExploreResponseEncoded> => Schemas.ExploreResponse),
     { status: 200 },
-  )
-  .addError(
-    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-    { status: 404 },
-  )
-
-export const getCatalogModel = HttpApiEndpoint.get("getCatalogModel", "/api/v1/catalog/models/:model_id")
-  .setPath(S.Struct({ model_id: S.String }))
-  .addSuccess(
-    S.suspend((): S.Schema<Schemas.CatalogModel, Schemas.CatalogModelEncoded> => Schemas.CatalogModel),
-    { status: 200 },
-  )
-  .addError(
-    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-    { status: 404 },
   )
   .addError(
     S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
@@ -437,6 +381,18 @@ export const getModelProperties = HttpApiEndpoint.post("getModelProperties", "/a
     { status: 500 },
   )
 
+export const getModelStore = HttpApiEndpoint.get("getModelStore", "/api/v1/model-store")
+  .addSuccess(
+    S.suspend(
+      (): S.Schema<Schemas.ModelStoreLocation, Schemas.ModelStoreLocationEncoded> => Schemas.ModelStoreLocation,
+    ),
+    { status: 200 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 500 },
+  )
+
 export const health = HttpApiEndpoint.get("health", "/health").addSuccess(
   S.suspend((): S.Schema<Schemas.HealthResponse, Schemas.HealthResponseEncoded> => Schemas.HealthResponse),
   { status: 200 },
@@ -470,80 +426,6 @@ export const inspectModelCandidate = HttpApiEndpoint.post("inspectModelCandidate
   .addError(
     S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
     { status: 422 },
-  )
-  .addError(
-    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-    { status: 500 },
-  )
-
-export const installCatalogComponent = HttpApiEndpoint.post(
-  "installCatalogComponent",
-  "/api/v1/catalog/models/:model_id/components/:component/install",
-)
-  .setPath(S.Struct({ model_id: S.String, component: S.Literal("Projector", "Drafter") }))
-  .addSuccess(
-    S.suspend(
-      (): S.Schema<Schemas.CatalogInstallationAdmission, Schemas.CatalogInstallationAdmissionEncoded> =>
-        Schemas.CatalogInstallationAdmission,
-    ),
-    { status: 200 },
-  )
-  .addError(
-    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-    { status: 404 },
-  )
-  .addError(
-    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-    { status: 409 },
-  )
-  .addError(
-    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-    { status: 500 },
-  )
-
-export const installCatalogModel = HttpApiEndpoint.post(
-  "installCatalogModel",
-  "/api/v1/catalog/models/:model_id/install",
-)
-  .setPath(S.Struct({ model_id: S.String }))
-  .addSuccess(
-    S.suspend(
-      (): S.Schema<Schemas.CatalogInstallationAdmission, Schemas.CatalogInstallationAdmissionEncoded> =>
-        Schemas.CatalogInstallationAdmission,
-    ),
-    { status: 200 },
-  )
-  .addError(
-    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-    { status: 404 },
-  )
-  .addError(
-    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-    { status: 409 },
-  )
-  .addError(
-    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-    { status: 500 },
-  )
-
-export const listCatalogInstallations = HttpApiEndpoint.get(
-  "listCatalogInstallations",
-  "/api/v1/catalog/installations",
-).addSuccess(
-  S.suspend(
-    (): S.Schema<Schemas.CatalogInstallationsResponse, Schemas.CatalogInstallationsResponseEncoded> =>
-      Schemas.CatalogInstallationsResponse,
-  ),
-  { status: 200 },
-)
-
-export const listCatalogModels = HttpApiEndpoint.get("listCatalogModels", "/api/v1/catalog/models")
-  .addSuccess(
-    S.suspend(
-      (): S.Schema<Schemas.CatalogModelsResponse, Schemas.CatalogModelsResponseEncoded> =>
-        Schemas.CatalogModelsResponse,
-    ),
-    { status: 200 },
   )
   .addError(
     S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
@@ -671,31 +553,6 @@ export const refreshLocalModels = HttpApiEndpoint.post("refreshLocalModels", "/a
     { status: 500 },
   )
 
-export const removeCatalogModelInstallation = HttpApiEndpoint.del(
-  "removeCatalogModelInstallation",
-  "/api/v1/catalog/models/:model_id/installation",
-)
-  .setPath(S.Struct({ model_id: S.String }))
-  .addSuccess(
-    S.suspend(
-      (): S.Schema<Schemas.CatalogInstallationRemoval, Schemas.CatalogInstallationRemovalEncoded> =>
-        Schemas.CatalogInstallationRemoval,
-    ),
-    { status: 200 },
-  )
-  .addError(
-    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-    { status: 404 },
-  )
-  .addError(
-    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-    { status: 409 },
-  )
-  .addError(
-    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
-    { status: 500 },
-  )
-
 export const removeLocalModelFiles = HttpApiEndpoint.del(
   "removeLocalModelFiles",
   "/api/v1/local-models/:model_id/files",
@@ -798,6 +655,31 @@ export const searchHuggingFaceModels = HttpApiEndpoint.post(
     { status: 500 },
   )
 
+export const setModelStore = HttpApiEndpoint.put("setModelStore", "/api/v1/model-store")
+  .setPayload(
+    S.suspend(
+      (): S.Schema<Schemas.SetModelStoreRequest, Schemas.SetModelStoreRequestEncoded> => Schemas.SetModelStoreRequest,
+    ),
+  )
+  .addSuccess(
+    S.suspend(
+      (): S.Schema<Schemas.ModelStoreLocation, Schemas.ModelStoreLocationEncoded> => Schemas.ModelStoreLocation,
+    ),
+    { status: 200 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 400 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 409 },
+  )
+  .addError(
+    S.suspend((): S.Schema<Schemas.ErrorResponse, Schemas.ErrorResponseEncoded> => Schemas.ErrorResponse),
+    { status: 500 },
+  )
+
 export const startModelDownload = HttpApiEndpoint.post("startModelDownload", "/api/v1/downloads")
   .setPayload(
     S.suspend(
@@ -851,17 +733,6 @@ export const AnthropicGroup = HttpApiGroup.make("anthropic")
 
 export const CandidatesGroup = HttpApiGroup.make("candidates").add(inspectModelCandidate).add(listDrafterCandidates)
 
-export const CatalogGroup = HttpApiGroup.make("catalog")
-  .add(acknowledgeCatalogInstallationFailure)
-  .add(cancelCatalogInstallation)
-  .add(getCatalogInstallation)
-  .add(getCatalogModel)
-  .add(installCatalogComponent)
-  .add(installCatalogModel)
-  .add(listCatalogInstallations)
-  .add(listCatalogModels)
-  .add(removeCatalogModelInstallation)
-
 export const ChatGroup = HttpApiGroup.make("chat").add(applyChatTemplate)
 
 export const DownloadsGroup = HttpApiGroup.make("downloads")
@@ -869,6 +740,8 @@ export const DownloadsGroup = HttpApiGroup.make("downloads")
   .add(cancelModelDownload)
   .add(listModelDownloads)
   .add(startModelDownload)
+
+export const ExploreGroup = HttpApiGroup.make("explore").add(getExplore)
 
 export const HuggingFaceGroup = HttpApiGroup.make("huggingFace")
   .add(checkHuggingFaceRepository)
@@ -896,14 +769,18 @@ export const ModelsGroup = HttpApiGroup.make("models")
   .add(previewModelLoad)
   .add(stopModelInstance)
 
-export const SystemGroup = HttpApiGroup.make("system").add(getHardware).add(health)
+export const SystemGroup = HttpApiGroup.make("system")
+  .add(getHardware)
+  .add(getModelStore)
+  .add(health)
+  .add(setModelStore)
 
 export const IcnApi = HttpApi.make("IcnApi")
   .add(AnthropicGroup)
   .add(CandidatesGroup)
-  .add(CatalogGroup)
   .add(ChatGroup)
   .add(DownloadsGroup)
+  .add(ExploreGroup)
   .add(HuggingFaceGroup)
   .add(InferenceGroup)
   .add(LocalModelsGroup)

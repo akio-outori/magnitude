@@ -15,7 +15,7 @@ use magnitude_executor::{
     platform::{self, PlatformError, SelectedDevice},
     BackendPlan, ComponentSelection,
     DraftWidths,
-    ChargedDraft, ExecutionPlanDraft, ExecutionPlanner, HeldCharge, MemoryBudget, PlanError, PlanForm, PlanPrices, Placed, PlannedMethod, ResourceLimits,
+    ChargedDraft, ExecutionPlanDraft, ExecutionPlanner, HeldCharge, MemoryBudget, PlanError, PlanForm, PlanPrices, Placed, PlannedMethod, PrefillAllowance, ResourceLimits,
     assessment::{launch_prices, ExecutorCosts, Priced},
 };
 use magnitude_scheduler::ServiceLimits;
@@ -75,11 +75,108 @@ pub fn plan_execution<C: HeldCharge>(
 }
 
 /// [`plan_execution`]'s plan before its expert bank: every expert resident.
+///
+/// The workspace its launches bind is held in single allocations that grow
+/// with the rows one launch carries (`ExecutionPlanDraft::launch_workspace_bytes`).
+/// A plan whose workspace exceeds the device's largest single allocation is
+/// planned again with fewer launch rows ([`launch_rows_within`]), so the
+/// assessment and the load that both plan through here hold the same plan:
+/// the load's domain then reports the limits it was planned for
+/// (`ExecutorDomain::execution_limits`), which its scheduler and readiness
+/// serve.
 pub fn plan_resident(
     manifest: &ExecutionManifest,
     selected: &SelectedDevice,
 ) -> Result<ExecutionPlanDraft, ExecutionPlanningError> {
+    let largest = selected.info.limits().max_allocation.bytes();
+    let mut stepped: Option<ExecutionManifest> = None;
+    loop {
+        let planning = stepped.as_ref().unwrap_or(manifest);
+        let resident = plan_resident_at(planning, selected)?;
+        let arena = resident
+            .launch_workspace_bytes(&planning.definition, planning.model.weight_bound)
+            .map_err(ExecutionPlanningError::Plan)?;
+        let rows = planning.service.launch_rows();
+        let Some(fewer) = launch_rows_within(rows, planning.service.decode_tokens, arena, largest) else {
+            return Ok(resident);
+        };
+        tracing::info!(
+            "launch workspace {arena} bytes at {rows} launch rows exceeds the device's largest \
+             allocation of {largest} bytes; planning again at {fewer} launch rows"
+        );
+        let mut next = planning.clone();
+        next.service.prefill = PrefillAllowance::Explicit(fewer);
+        stepped = Some(next);
+    }
+}
+
+/// The launch rows a plan whose workspace arena is `arena` bytes at `rows`
+/// launch rows steps down to, so the arena fits one allocation of `largest`
+/// bytes: the largest power of two its per-row workspace admits, at least
+/// `floor` (the decode allowance). `None` when the arena already fits, or no
+/// fewer rows remain to step down to.
+fn launch_rows_within(rows: usize, floor: usize, arena: u64, largest: u64) -> Option<usize> {
+    if arena <= largest || rows <= floor {
+        return None;
+    }
+    // The arena exceeds `largest`, so the admitted rows are fewer than `rows`.
+    let admitted = usize::try_from(u128::from(largest) * rows as u128 / u128::from(arena)).unwrap_or(0);
+    let fewer = admitted.checked_ilog2().map_or(1, |log| 1usize << log).max(floor);
+    (fewer < rows).then_some(fewer)
+}
+
+/// [`plan_resident`] at `manifest`'s own launch rows.
+fn plan_resident_at(
+    manifest: &ExecutionManifest,
+    selected: &SelectedDevice,
+) -> Result<ExecutionPlanDraft, ExecutionPlanningError> {
     let (selection, method, limits) = planner_inputs(manifest, selected.info.backend())?;
+    // Extending a separate draft past its native block (`extended_max_proposals`)
+    // to fill the next verify row class (`row_class = 8`) is free on unified
+    // memory (`HostTier::Unified`), where `shared_decode_stage` is zero bytes.
+    // On discrete tiered GPUs (`HostTier::Linked`), widening `decode_rows`
+    // expands `shared_decode_stage` (stealing resident VRAM slots) and exposes
+    // NVMe traffic on rejected lookahead tail positions, so keep the draft's
+    // native block width.
+    let is_linked = matches!(
+        platform::host_tier(&selected.reading.topology, &selected.info),
+        Some(magnitude_executor::HostTier::Linked)
+    );
+    let method = match method {
+        PlannedMethod::DFlash { proposals, widths } if is_linked => {
+            let native = manifest.definition.draft.as_ref().map_or(proposals, |draft| {
+                draft
+                    .max_proposals()
+                    .min(u64::from(magnitude_executor::MAX_DRAFT_PROPOSALS)) as u8
+            });
+            let capped = proposals.min(native);
+            let widths = match widths {
+                DraftWidths::Adaptive | DraftWidths::AdaptiveWidened { .. } => {
+                    DraftWidths::Adaptive
+                }
+                DraftWidths::Fixed(w) => DraftWidths::Fixed(w.min(capped)),
+            };
+            PlannedMethod::DFlash {
+                proposals: capped,
+                widths,
+            }
+        }
+        // On unified memory (`HostTier::Unified`) or fully-resident loads,
+        // widen linear target verify capacity up to `MAX_DRAFT_PROPOSALS` (15,
+        // `M = 16`) for zero-cost PLD leaf-grafting onto DSpark's `G = 5..7`
+        // neural spine without widening DSpark's neural block passes. Tight
+        // memory budgets automatically step down via `with_decode_rows_cap(8)`.
+        PlannedMethod::DFlash {
+            proposals,
+            widths: DraftWidths::Adaptive,
+        } if proposals < magnitude_executor::MAX_DRAFT_PROPOSALS => PlannedMethod::DFlash {
+            proposals,
+            widths: DraftWidths::AdaptiveWidened {
+                max_verify: magnitude_executor::MAX_DRAFT_PROPOSALS,
+            },
+        },
+        other => other,
+    };
     let resident = ExecutionPlanner::prepare(
         selected,
         &manifest.package,
@@ -95,6 +192,89 @@ pub fn plan_resident(
         true => resident.recording_routes(),
         false => resident,
     })
+}
+
+/// Extra device memory headroom above a whole-resident 512-row plan required
+/// to promote prefill launches to 2048 rows (+~570 MiB workspace).
+pub const PREFILL_2048_HEADROOM_BYTES: u64 = 2 << 30;
+/// Extra device memory headroom above a whole-resident 512-row plan required
+/// to promote prefill launches to 4096 rows (+~1.33 GiB workspace).
+pub const PREFILL_4096_HEADROOM_BYTES: u64 = 4 << 30;
+
+/// The VRAM-gated prefill launch row count for a whole-resident load on
+/// `backend` with `headroom_bytes` spare device memory beyond the 512-row
+/// whole-resident plan (weights, KV state, and 512-row scratch).
+///
+/// Only [`PrefillAllowance::Auto`] on CUDA and Metal promotes; tight budgets,
+/// streamed loads, explicit prefill budgets (including explicit 512), and
+/// other backends preserve the requested token allowance verbatim.
+pub const fn vram_gated_prefill_rows(
+    backend: seismic::BackendName,
+    prefill: PrefillAllowance,
+    headroom_bytes: u64,
+) -> usize {
+    let PrefillAllowance::Auto = prefill else {
+        return prefill.tokens();
+    };
+    let current_rows = prefill.tokens();
+    if !matches!(backend, seismic::BackendName::Cuda | seismic::BackendName::Metal) {
+        return current_rows;
+    }
+    if headroom_bytes >= PREFILL_4096_HEADROOM_BYTES {
+        4096
+    } else if headroom_bytes >= PREFILL_2048_HEADROOM_BYTES {
+        2048
+    } else {
+        current_rows
+    }
+}
+
+/// When a whole-resident load on CUDA or Metal has ample VRAM headroom beyond
+/// its auto 512-row plan, promote `max_launch_rows` and `max_prefill_rows`
+/// to `4096` (or `2048`), keeping the original 512-row whole plan if a larger
+/// launch class would not fit whole.
+fn promote_whole_prefill<C: HeldCharge>(
+    manifest: &ExecutionManifest,
+    selected: &SelectedDevice,
+    measurements: &Measurements,
+    whole: ChargedDraft<C>,
+    budget: &MemoryBudget,
+    check_recording: &impl Fn(&ChargedDraft<C>) -> Result<(), ExecutionPlanningError>,
+) -> Result<ChargedDraft<C>, ExecutionPlanningError> {
+    check_recording(&whole)?;
+    let current_rows = whole.draft().policy().limits().max_prefill_rows;
+    let headroom = budget
+        .room(whole.draft(), whole.charge())
+        .map_err(ExecutionPlanningError::Plan)?;
+    let target_rows =
+        vram_gated_prefill_rows(selected.info.backend(), manifest.service.prefill, headroom);
+    if target_rows <= current_rows {
+        return Ok(whole);
+    }
+    let candidates: &[usize] = if target_rows >= 4096 {
+        &[4096, 2048]
+    } else {
+        &[2048]
+    };
+    for &rows in candidates {
+        let mut promoted_manifest = manifest.clone();
+        promoted_manifest.service.prefill = PrefillAllowance::Explicit(rows);
+        let Ok(promoted_resident) = plan_resident(&promoted_manifest, selected) else {
+            continue;
+        };
+        let promoted_prices = plan_prices(measurements, &promoted_resident);
+        if let Ok(Placed::Whole(promoted_whole)) = promoted_resident.placed(
+            &promoted_manifest.definition,
+            promoted_manifest.model.weight_bound,
+            &promoted_prices,
+            budget,
+        ) {
+            if check_recording(&promoted_whole).is_ok() {
+                return Ok(promoted_whole);
+            }
+        }
+    }
+    Ok(whole)
 }
 
 /// Plan `resident` against `budget`, honoring `form` when decided:
@@ -141,7 +321,14 @@ pub fn plan_banked<C: HeldCharge>(
             .map_err(ExecutionPlanningError::Plan)?
         {
             Placed::Whole(whole) => {
-                check_recording(&whole)?;
+                let whole = promote_whole_prefill(
+                    manifest,
+                    selected,
+                    &measurements,
+                    whole,
+                    budget,
+                    &check_recording,
+                )?;
                 return Ok((whole, PlanForm::Whole));
             }
             Placed::Short(short) => short,
@@ -151,7 +338,14 @@ pub fn plan_banked<C: HeldCharge>(
             .map_err(ExecutionPlanningError::Plan)?
         {
             Placed::Whole(whole) => {
-                check_recording(&whole)?;
+                let whole = promote_whole_prefill(
+                    manifest,
+                    selected,
+                    &measurements,
+                    whole,
+                    budget,
+                    &check_recording,
+                )?;
                 return Ok((whole, PlanForm::Whole));
             }
             Placed::Short(short) => {
@@ -260,12 +454,11 @@ fn resource_limits(
     backend: seismic::BackendName,
 ) -> Result<ResourceLimits, ExecutionPlanningError> {
     let max_launch_rows = service.launch_rows();
-    // Larger prefill classes have a served gain and memory gate on CUDA.
-    // Other backends retain their measured 512-row admission bound.
-    let admitted = if backend == seismic::BackendName::Cuda {
-        MAX_CLASS_ROWS
-    } else {
-        512
+    // Larger prefill classes have a served gain and VRAM headroom gate on
+    // CUDA and Metal. Other backends retain their 512-row admission bound.
+    let admitted = match backend {
+        seismic::BackendName::Cuda | seismic::BackendName::Metal => MAX_CLASS_ROWS,
+        _ => 512,
     };
     if max_launch_rows > admitted {
         return Err(ExecutionPlanningError::LaunchRows {
@@ -285,6 +478,7 @@ fn resource_limits(
     let lookahead = model.lookahead && backend != seismic::BackendName::Cpu;
     Ok(ResourceLimits {
         max_launch_rows,
+        max_prefill_rows: service.prefill_tokens(),
         max_launch_slots: service.steps().launch_slots(),
         max_selected_rows: service.selection_bound(),
         max_drafting_slots: service.selection_bound(),
@@ -319,7 +513,7 @@ mod tests {
 
     fn service(prefill_tokens: usize, decode_tokens: usize) -> ServiceLimits {
         ServiceLimits {
-            prefill_tokens,
+            prefill: PrefillAllowance::Explicit(prefill_tokens),
             decode_tokens,
             decode_share: 0.5,
             locality_seconds: 1.0,
@@ -391,20 +585,97 @@ mod tests {
     }
 
     #[test]
-    fn large_prefill_classes_require_cuda() {
-        let service = service(1024, 32);
+    fn large_prefill_classes_admitted_on_cuda_and_metal() {
+        for rows in [1024usize, 2048, 4096] {
+            let service = service(rows, 32);
+            for backend in [seismic::BackendName::Cuda, seismic::BackendName::Metal] {
+                assert_eq!(
+                    resource_limits(&service, &model(0), 0, backend)
+                        .unwrap()
+                        .max_launch_rows,
+                    rows,
+                    "{backend:?} at {rows}"
+                );
+            }
+            for backend in [seismic::BackendName::Cpu, seismic::BackendName::Vulkan] {
+                assert_eq!(
+                    resource_limits(&service, &model(0), 0, backend),
+                    Err(ExecutionPlanningError::LaunchRows {
+                        required: rows,
+                        admitted: 512,
+                    }),
+                    "{backend:?} at {rows}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vram_gated_prefill_rows_promotes_by_headroom_and_backend() {
+        for backend in [seismic::BackendName::Cuda, seismic::BackendName::Metal] {
+            // Tight headroom stays at 512.
+            assert_eq!(vram_gated_prefill_rows(backend, PrefillAllowance::Auto, 0), 512);
+            assert_eq!(
+                vram_gated_prefill_rows(backend, PrefillAllowance::Auto, PREFILL_2048_HEADROOM_BYTES - 1),
+                512
+            );
+            // >= 2 GiB promotes to 2048.
+            assert_eq!(
+                vram_gated_prefill_rows(backend, PrefillAllowance::Auto, PREFILL_2048_HEADROOM_BYTES),
+                2048
+            );
+            assert_eq!(
+                vram_gated_prefill_rows(backend, PrefillAllowance::Auto, PREFILL_4096_HEADROOM_BYTES - 1),
+                2048
+            );
+            // >= 4 GiB promotes to 4096.
+            assert_eq!(
+                vram_gated_prefill_rows(backend, PrefillAllowance::Auto, PREFILL_4096_HEADROOM_BYTES),
+                4096
+            );
+            // Explicit budgets (including explicit 512 and sub-decode 8) are preserved verbatim.
+            assert_eq!(vram_gated_prefill_rows(backend, PrefillAllowance::Explicit(8), 64 << 30), 8);
+            assert_eq!(vram_gated_prefill_rows(backend, PrefillAllowance::Explicit(256), 64 << 30), 256);
+            assert_eq!(vram_gated_prefill_rows(backend, PrefillAllowance::Explicit(512), 64 << 30), 512);
+            assert_eq!(vram_gated_prefill_rows(backend, PrefillAllowance::Explicit(1024), 64 << 30), 1024);
+        }
+        // CPU and Vulkan stay at 512 regardless of headroom.
+        for backend in [seismic::BackendName::Cpu, seismic::BackendName::Vulkan] {
+            assert_eq!(vram_gated_prefill_rows(backend, PrefillAllowance::Auto, 128 << 30), 512);
+        }
+    }
+
+    #[test]
+    fn explicit_prefill_allowance_below_decode_and_explicit_512_are_preserved() {
+        let small_prefill = service(8, 32);
+        for backend in [
+            seismic::BackendName::Cpu,
+            seismic::BackendName::Metal,
+            seismic::BackendName::Cuda,
+            seismic::BackendName::Vulkan,
+        ] {
+            let limits = resource_limits(&small_prefill, &model(0), 0, backend).unwrap();
+            assert_eq!(limits.max_launch_rows, 32, "{backend:?}");
+            assert_eq!(limits.max_prefill_rows, 8, "{backend:?}");
+            assert_eq!(limits.max_selected_rows, 32, "{backend:?}");
+        }
+
+        // Explicit 512 must not be promoted even when Metal or CUDA has generous headroom.
+        let explicit_512 = service(512, 32);
         assert_eq!(
-            resource_limits(&service, &model(0), 0, seismic::BackendName::Cuda)
-                .unwrap()
-                .max_launch_rows,
-            1024
+            vram_gated_prefill_rows(seismic::BackendName::Metal, explicit_512.prefill, 64 << 30),
+            512
         );
         assert_eq!(
-            resource_limits(&service, &model(0), 0, seismic::BackendName::Metal),
-            Err(ExecutionPlanningError::LaunchRows {
-                required: 1024,
-                admitted: 512,
-            })
+            vram_gated_prefill_rows(seismic::BackendName::Cuda, explicit_512.prefill, 64 << 30),
+            512
+        );
+        // Standard auto 512 does promote on Metal/CUDA when headroom is available.
+        let auto_service = crate::options::standard_service_limits();
+        assert_eq!(auto_service.prefill_tokens(), 512);
+        assert_eq!(
+            vram_gated_prefill_rows(seismic::BackendName::Metal, auto_service.prefill, 64 << 30),
+            4096
         );
     }
 
@@ -468,3 +739,30 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod launch_rows_tests {
+    use super::launch_rows_within;
+
+    /// RADV's largest allocation (`maxMemoryAllocationSize`, 0xfffffffc) and
+    /// GLM-5.3 Flash IQ3's planned target workspace on a Radeon 8060S: 8,707,944,448
+    /// bytes at 512 launch rows, 2,172,924,416 at 128.
+    const RADV_LARGEST: u64 = 0xffff_fffc;
+
+    #[test]
+    fn an_arena_beyond_the_largest_allocation_steps_down_to_the_rows_it_fits() {
+        assert_eq!(launch_rows_within(512, 32, 8_707_944_448, RADV_LARGEST), Some(128));
+        // The measured arena at 128 rows fits: no further step.
+        assert_eq!(launch_rows_within(128, 32, 2_172_924_416, RADV_LARGEST), None);
+    }
+
+    #[test]
+    fn an_arena_within_the_largest_allocation_keeps_its_rows() {
+        assert_eq!(launch_rows_within(512, 32, RADV_LARGEST, RADV_LARGEST), None);
+    }
+
+    #[test]
+    fn the_step_down_never_goes_below_the_decode_allowance() {
+        assert_eq!(launch_rows_within(512, 32, u64::MAX, RADV_LARGEST), Some(32));
+        assert_eq!(launch_rows_within(32, 32, u64::MAX, RADV_LARGEST), None);
+    }
+}

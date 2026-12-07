@@ -315,6 +315,7 @@ pub fn vulkan(
         host_node: HostNode::Any,
         memory: VulkanMemory {
             carve_out: None,
+            location: None,
             luid,
             heaps: heaps
                 .iter()
@@ -396,6 +397,7 @@ fn rtx3090_cuda_of(uuid: [u8; 16], usable: u64) -> CudaReport {
             max_allocation: RTX3090_CUDA_TOTAL,
             allocation_granularity: CUDA_DEVICE_GRANULARITY,
             integrated: false,
+            prefers_direct_prefill: false,
             l2: Some(RTX3090_CUDA_L2),
             host_node: HostNode::Any,
             memory: CudaMemory::Own {
@@ -566,6 +568,7 @@ pub fn gb10() -> Reports {
             max_allocation: GB10_CUDA_TOTAL,
             allocation_granularity: CUDA_DEVICE_GRANULARITY,
             integrated: true,
+            prefers_direct_prefill: true,
             l2: Some(GB10_CUDA_L2),
             host_node: HostNode::Any,
             memory: CudaMemory::Host,
@@ -811,6 +814,7 @@ pub fn a10_8q() -> Reports {
             max_allocation: A10_8Q_CUDA_TOTAL,
             allocation_granularity: CUDA_DEVICE_GRANULARITY,
             integrated: false,
+            prefers_direct_prefill: false,
             l2: None,
             host_node: HostNode::Any,
             memory: CudaMemory::Own {

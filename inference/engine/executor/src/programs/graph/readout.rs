@@ -565,7 +565,7 @@ pub struct PreparedTargetReadoutGraphs {
     /// (`readout_sources`).
     classes: BTreeMap<(bool, ReadoutClass), PreparedTargetReadoutGraph>,
     /// Whether the load's own feature source fuses a separate draft's taps.
-    fuses: bool,
+    pub(crate) fuses: bool,
     /// Every class: any launch's readout runs in its slots.
     family: NativeGraphFamily,
     /// The classes a prompt chunk's readout runs ([`chunk_holds`]), whose
@@ -1731,7 +1731,7 @@ fn head_topology<'a, G: GraphDraft + 'a>(
 ) -> Result<Projected<G>, GraphError> {
     let (hidden, norm) = (&final_rows.hidden, &final_rows.norm);
     let epsilon = Argument::from(readout_epsilon(geometry)?);
-    let vocabulary = Dim::from(geometry.vocabulary);
+    let vocabulary = Dim::from(geometry.active_vocabulary());
     let width = Dim::from(geometry.hidden);
     let (rows_dim, projected, selected) = (
         Dim::from(class.rows),
@@ -1895,6 +1895,7 @@ fn head_topology<'a, G: GraphDraft + 'a>(
 pub(crate) fn readout_epsilon(geometry: &Decoder) -> Result<f32, String> {
     match &geometry.exit.norm {
         ExitNorm::Rms(norm) => Ok(norm.epsilon as f32),
+        ExitNorm::BlockAttention { norm, .. } => Ok(norm.epsilon as f32),
         // A low-rank exit site mixes the streams in the last block with its
         // norm, and the readout sums its partials and normalizes nothing; a
         // Sinkhorn exit's collapse the readout normalizes by the exit norm.
@@ -2112,7 +2113,7 @@ pub(crate) fn checked_readout_storage_with_census(
 ) -> Result<(NativeGraphStorageBytes, LaunchGraphs, super::sizing::ReadoutSizingCensus), GraphError> {
     let norm = target_readout_norm(load, geometry)?;
     let head = HeadPlans::for_recipe(load, WeightScope::Target, WeightScope::Target, false)?;
-    let (regimes, classes, _) = load_readout_sizing_regimes(backend, load, geometry, norm, head, limits)?;
+    let (regimes, classes) = load_readout_sizing_regimes(backend, load, geometry, norm, head, limits)?;
     summarize_readout_regimes(&regimes, &classes, limits)
 }
 
@@ -2139,7 +2140,7 @@ pub(crate) fn checked_readout_storage_with_undrafted(
         (BTreeMap::new(), Vec::new());
     for source in readout_sources(load) {
         let source_classes = source.classes(qualified.clone());
-        let (certified, _) = certify_readout_sizing_regimes(
+        let certified = certify_readout_sizing_regimes(
             backend,
             geometry,
             norm,
@@ -2171,7 +2172,7 @@ pub(crate) fn checked_readout_storage_with_undrafted(
             .filter(|class| class.kind == ReadoutKind::Features)
             .collect();
         if !features_classes.is_empty() {
-            let (certified, _) = certify_readout_sizing_regimes(
+            let certified = certify_readout_sizing_regimes(
                 backend,
                 geometry,
                 norm,
@@ -2192,7 +2193,7 @@ pub(crate) fn checked_readout_storage_with_undrafted(
             .collect();
         summarize_readout_regimes(&plain_regimes, &plain_classes, limits)?
     } else {
-        let (certified, _) = certify_readout_sizing_regimes(
+        let certified = certify_readout_sizing_regimes(
             backend,
             geometry,
             norm,
@@ -2323,10 +2324,9 @@ fn load_readout_regimes<'p, L: Certified>(
     Ok((regimes, classes))
 }
 
-/// Collapsed [`SizingOutline`] certification for [`checked_readout_storage_with_census`],
-/// drafting one [`SizingDraft`] per [`ReadoutSizingKey`] `(kind, chunk)` and
-/// certifying each distinct [`ReadoutRegime`] within it via `certify_each` so
-/// per-regime launch guards come directly from the compiled contract.
+/// [`SizingOutline`] certification for [`checked_readout_storage_with_census`]:
+/// each [`ReadoutRegime`] of each source certified over its concrete classes,
+/// so per-regime launch guards come directly from the compiled contract.
 fn load_readout_sizing_regimes<'p>(
     backend: BackendName,
     load: &'p ModelLoadPlan,
@@ -2334,12 +2334,12 @@ fn load_readout_sizing_regimes<'p>(
     norm: Option<&crate::WeightPlan>,
     head: HeadPlans<'_>,
     limits: ResourceLimits,
-) -> Result<(BTreeMap<SourcedRegime, SizingOutline>, Vec<(ReadoutSource<'p>, ReadoutClass)>, usize), GraphError> {
+) -> Result<(BTreeMap<SourcedRegime, SizingOutline>, Vec<(ReadoutSource<'p>, ReadoutClass)>), GraphError> {
     let qualified = qualified_readout_classes(limits, head)?;
-    let (mut regimes, mut classes, mut drafts) = (BTreeMap::new(), Vec::new(), 0usize);
+    let (mut regimes, mut classes) = (BTreeMap::new(), Vec::new());
     for source in readout_sources(load) {
         let source_classes = source.classes(qualified.clone());
-        let (certified, count) = certify_readout_sizing_regimes(
+        let certified = certify_readout_sizing_regimes(
             backend,
             geometry,
             norm,
@@ -2348,7 +2348,6 @@ fn load_readout_sizing_regimes<'p>(
             &source_classes,
             limits,
         )?;
-        drafts += count;
         regimes.extend(
             certified
                 .into_iter()
@@ -2356,7 +2355,7 @@ fn load_readout_sizing_regimes<'p>(
         );
         classes.extend(source_classes.into_iter().map(|class| (source, class)));
     }
-    Ok((regimes, classes, drafts))
+    Ok((regimes, classes))
 }
 
 /// The structure a readout class selects: its kind; for a selection, the
@@ -2448,8 +2447,8 @@ fn certify_readout_sizing_regimes(
     source: ReadoutSource<'_>,
     source_classes: &[ReadoutClass],
     limits: ResourceLimits,
-) -> Result<(BTreeMap<ReadoutRegime, SizingOutline>, usize), GraphError> {
-    let out = certify_readout_regimes_by::<ReadoutRegime, SizingOutline>(
+) -> Result<BTreeMap<ReadoutRegime, SizingOutline>, GraphError> {
+    certify_readout_regimes_by::<ReadoutRegime, SizingOutline>(
         backend,
         geometry,
         norm,
@@ -2458,9 +2457,7 @@ fn certify_readout_sizing_regimes(
         source_classes,
         limits,
         readout_regime,
-    )?;
-    let draft_count = out.len();
-    Ok((out, draft_count))
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2877,6 +2874,7 @@ mod resource_regime_tests {
         // over the planes' full pass.
         let limits = ResourceLimits {
             max_launch_rows: 8,
+            max_prefill_rows: 8,
             max_launch_slots: 8,
             max_selected_rows: 2,
             max_drafting_slots: 2,
@@ -3007,6 +3005,7 @@ mod resource_regime_tests {
         output.nbytes = output.shape.iter().product::<u64>() / 32 * 34;
         let served = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 512,
             max_selected_rows: 32,
             max_drafting_slots: 32,
@@ -3137,6 +3136,7 @@ mod resource_regime_tests {
         output.nbytes = output.shape.iter().product::<u64>() / 32 * 34;
         let limits = ResourceLimits {
             max_launch_rows: 8,
+            max_prefill_rows: 8,
             max_launch_slots: 8,
             max_selected_rows: 4,
             max_drafting_slots: 4,
@@ -3220,6 +3220,7 @@ mod resource_regime_tests {
     fn a_served_readout_selects_within_the_bound_and_exports_no_logits() {
         let limits = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 512,
             max_selected_rows: 32,
             max_drafting_slots: 32,
@@ -3328,7 +3329,7 @@ mod resource_regime_tests {
                 census.decode_calls = outline.launches().to_vec();
             }
             let graphs = readout_graphs(&regimes, &classes, limits, false).unwrap();
-            (family, graphs, census, regimes.len())
+            (family, graphs, census)
         };
 
         let check = |label: &str,
@@ -3338,18 +3339,8 @@ mod resource_regime_tests {
                      limits: ResourceLimits| {
             let (storage, graphs, census) =
                 checked_readout_storage_with_census(backend, load, geometry, limits).unwrap();
-            let (unrolled_storage, unrolled_graphs, unrolled_census, unrolled_count) =
+            let (unrolled_storage, unrolled_graphs, unrolled_census) =
                 unrolled(backend, load, geometry, limits);
-            let norm = target_readout_norm(load, geometry).unwrap();
-            let head =
-                HeadPlans::for_recipe(load, WeightScope::Target, WeightScope::Target, false)
-                    .unwrap();
-            let (_, _, draft_count) =
-                load_readout_sizing_regimes(backend, load, geometry, norm, head, limits).unwrap();
-            assert!(
-                draft_count < unrolled_count,
-                "{label} {backend:?}: expected collapsed drafts ({draft_count}) < unrolled ({unrolled_count})",
-            );
             assert_eq!(storage, unrolled_storage, "{label} {backend:?} storage");
             assert_eq!(graphs, unrolled_graphs, "{label} {backend:?} graphs");
             assert_eq!(census, unrolled_census, "{label} {backend:?} census");
@@ -3357,6 +3348,7 @@ mod resource_regime_tests {
 
         let served = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 512,
             max_selected_rows: 32,
             max_drafting_slots: 32,

@@ -1,5 +1,103 @@
 # @magnitudedev/cli
 
+## 0.3.16
+
+### Patch Changes
+
+- [`ee4ea8a`](https://github.com/magnitudedev/magnitude/commit/ee4ea8a2842048abecb9e3e0fab2a50b91ddf852) Thanks [@anerli](https://github.com/anerli)! - Add full Qwen4 support and register Qwen4 35B-A3B (`qwen4-35b-a3b`) in the release model catalog with calibrated NVFP4 weights, DFlash2 speculative decoding, BF16 vision projector, and Unsloth GGUF quants (Q2/Q3/Q6/Q8). Generalize dense FFN over hyper-connection streams across Metal, CUDA, Vulkan, and CPU; extend `qwen4exp` for dense variants, optional PLE n-gram tables, merged shared-input GGUF tensors, and QSA-selected MTP blocks; and add the `qwen4` tokenizer pre-type and compact `<think>` / tool role chat parsing.
+
+- [`c33f6e8`](https://github.com/magnitudedev/magnitude/commit/c33f6e8ed167e5c4361bed157136c55f00cf564e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix CPU kernel qualification for multi-stream hyper-connection models (including Qwen3.8 Flash Next with MTP drafter) by deriving readout partial counts and progressive code depth from the authoritative domain `InputForm` and `ProgressiveReadoutKernels` instead of backend specialization statics ([#359](https://github.com/magnitudedev/magnitude/issues/359)). Also fix Desktop Usage viewer compositor/DOM spikes and blank-window persistence: consolidate Usage loading skeletons to a single animated layer and replace 368 per-cell tooltip roots with a single shared tooltip on an LTR CSS grid, add React error boundaries at the app root and Settings modal, route Electron renderer console/preload/GPU/unresponsive events into `desktop.log`, and immediately recreate wedged or GPU-lost desktop windows on tray reopen ([#357](https://github.com/magnitudedev/magnitude/issues/357)).
+
+- [`a9cf3c2`](https://github.com/magnitudedev/magnitude/commit/a9cf3c29262ce8b10f6c633c2e1c5737b61c954f) Thanks [@anerli](https://github.com/anerli)! - Fix decode speed estimates across quantizations in Explore: stop applying the multi-row `DecodeLine` floor (measured at 4–8 rows) to single-row decode and `composition()`, restoring per-quant memory-bandwidth scaling, and compose a repository's preselected drafter consistently across all fitting quants instead of only the single recommended version.
+
+- [`0644a6c`](https://github.com/magnitudedev/magnitude/commit/0644a6c33df98bcca7d3171d4a621e9c36e24f20) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix four inference engine, Vulkan memory, and Windows NVMe I/O issues: prune dead split-K scratch partials on wide vocabulary projections across Vulkan, Metal, and CUDA while enforcing `max_allocation_bytes` across planning and DFlash drafting step-down ([#355](https://github.com/magnitudedev/magnitude/issues/355)); bound Vulkan allocator `least_object` when drivers report `u32::MAX` (`maxMemoryAllocationCount`), align `BlockSize::absent`, remove double-counted `driver_bound` from shared-heap reserves, skip full passable heaps on dual-heap UMA, and surface refusal reasons ([#347](https://github.com/magnitudedev/magnitude/issues/347)); open Windows `seismic-io` file handles with `FILE_FLAG_OVERLAPPED` and thread-local manual-reset events for true concurrent multi-QD NVMe reads ([#334](https://github.com/magnitudedev/magnitude/issues/334)); and isolate unprobed storage volume shapes from other requests' adopted curves while prioritizing `decode` probes ahead of `loads` ([#333](https://github.com/magnitudedev/magnitude/issues/333)).
+
+## 0.3.15
+
+### Patch Changes
+
+- [`4515105`](https://github.com/magnitudedev/magnitude/commit/45151053acbffab2fde6fc70480602dbdd449e49) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows WDDM CUDA hangs and fallback throughput on streamed MoE models (including Inkling 2 Mini + DFlash2) by extending host-gated flight guards and stream flushes to in-kernel spinning parks, pooling blocking sync events, eliminating per-step `host_guesses` allocations in `BlockAttnRes`, and preserving CPU-site offload when decode DMA is disabled on WDDM. Also harden Windows startup stability by fixing a concurrent `filter_statement` AST data race and MSVC `<cctype>`/`strftime` hazards in `libtemplates`, and using `notify::PollWatcher` on Windows to avoid `ReadDirectoryChangesW` teardown races.
+
+- [`4f8fc0c`](https://github.com/magnitudedev/magnitude/commit/4f8fc0cfe423939a2b0273ea03d5898a73f359e9) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Improve residency, GPU backend, and shutdown stability: preempt mid-load model switches with bounded shutdown and clean drop ordering, fix CUDA `MemoryGate` lost-wakeup and re-entrant host-gated flight deadlocks, and bound prefill submission chunks to prevent GPU watchdog timeouts. Also fix Vulkan workgroup-uniform loops, `slab_source_none` guards, and Mesa RADV NIR compile blowups; add a shared-memory barrier after `streaming_land`; eliminate execution-time `BarStepBuffers` allocations in `BlockAttnRes`; preserve ledger `reserved_floor` and architectural `.scale` tensors; park evicted idle drafter heads to host RAM on discrete GPUs; keep vision encoders evictable during text-only requests; and prevent Windows `PollWatcher` symlink junction loops.
+
+- [`4f8fc0c`](https://github.com/magnitudedev/magnitude/commit/4f8fc0cfe423939a2b0273ea03d5898a73f359e9) Thanks [@anerli](https://github.com/anerli)! - Major streamed MoE and GPU/CPU kernel performance overhaul: introduce a unified `BankPool` and horizon-valued serving heap, 1-PassSet `chunk_div` prefill, GPU cold-expert conversion with batched GPU `repack_weight` on discrete CUDA decode misses, overlap-priced copy-engine DMA staging and UMA conveyor, and PLD/PAV streamed draft-width pricing. Also accelerate CUDA routed/MXFP8/NVFP4/SM120/message-gate/attention/indexer prefill kernels, fuse `block_attn_res_mix_norm` and `rms_concat_project` across backends, add a vectorized x86-64 weight repacker, offload pool drops asynchronously, preserve hot decode/draft graphs across prefill handoffs, park drafter weights during wide prefill, and unify unwired-UMA memory accounting on the `HostRam` ledger.
+
+- [`4f8fc0c`](https://github.com/magnitudedev/magnitude/commit/4f8fc0cfe423939a2b0273ea03d5898a73f359e9) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Unify catalog and custom models into a single `LocalModel` model registry keyed by canonical `hf:` IDs with a read-only Explore overlay, enabling editing and swapping drafters on recommended models and automatically migrating legacy `<base>:<variant>` IDs across `config.json`, `serving-usage.sqlite`, and transcripts. Also unify Explore group slug resolution across `models show` and `models pull`, prevent `withheld` from coexisting with an active built-in drafter, deduplicate the `models show` Drafter row, resolve release bundle headers when assessing explicit drafters, and report active download outcomes on sync.
+
+## 0.3.14
+
+### Patch Changes
+
+- [`054cfb0`](https://github.com/magnitudedev/magnitude/commit/054cfb06e70afda203a108b9c0105eaee7839474) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows WDDM CUDA streamed-MoE decode deadlocks by detecting WDDM via `cuDeviceGetLuid` (`Executor::is_wddm`) and gating unified `decode_dma` (`BatchMemOp(WAIT_VALUE_32)` compute-stream parks) off on WDDM while keeping Linux, Windows TCC, and prefill `tier_copy_dma` intact.
+
+## 0.3.13
+
+### Patch Changes
+
+- [`da548ed`](https://github.com/magnitudedev/magnitude/commit/da548ed103dd19e71e35b53e082cff8d58f5333c) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Vulkan GLSL empty `struct packets_packet` syntax error (`packets.glsl:602`) that prevented vision-enabled (`vision_norm`) and banked MoE (`routed_output_sited`) models from compiling on Vulkan.
+
+- [`829c293`](https://github.com/magnitudedev/magnitude/commit/829c293c8236d7d93df38c521f4181758780623f) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows WDDM CUDA streamed-MoE decode deadlocks by synchronizing the transfer stream directly with `cuStreamSynchronize` without holding `TransferInner::issuing`, removing `cuLaunchHostFunc` from host-gated CUDA graph replays, and pre-warming `EventPool` for multi-step 40+ layer overlap.
+
+## 0.3.12
+
+### Patch Changes
+
+- [`3759598`](https://github.com/magnitudedev/magnitude/commit/3759598a77f1580b21f69aaf84fd65acaad2e3ac) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Stabilize chat kernel optimization status copy and anchor the right-aligned progress counter with `tabular-nums` so loading status no longer jumps during tuning.
+
+- [`3759598`](https://github.com/magnitudedev/magnitude/commit/3759598a77f1580b21f69aaf84fd65acaad2e3ac) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Separate Linux cgroup v2 `memory.high` from `memory.max` in host memory discovery, gate and back off discrete-GPU host-RAM bank passes during planning, and preserve Host RAM vs GPU VRAM store attribution in `memory_shortage` diagnostics ([#156](https://github.com/magnitudedev/magnitude/issues/156)).
+
+- [`3759598`](https://github.com/magnitudedev/magnitude/commit/3759598a77f1580b21f69aaf84fd65acaad2e3ac) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Pair repository-root vision projectors (`mmproj`) for subdirectory-sharded VLMs ([#301](https://github.com/magnitudedev/magnitude/issues/301)), partition target vs banked drafter streaming misses in `SpeculativePrice::streamed` ([#294](https://github.com/magnitudedev/magnitude/issues/294), [#326](https://github.com/magnitudedev/magnitude/issues/326)), and enforce matching operand recipes on `gated_delta_project_convolved` ([#328](https://github.com/magnitudedev/magnitude/issues/328)).
+
+- [`3759598`](https://github.com/magnitudedev/magnitude/commit/3759598a77f1580b21f69aaf84fd65acaad2e3ac) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Vulkan SPIR-V uniformity contract violations in DFlash2 kernels (`draft_select_chain` and `draft_top_k`) and stop misclassifying `owner/repo:file.gguf` drafter references as local paths in the CLI ([#327](https://github.com/magnitudedev/magnitude/issues/327)).
+
+- [`3759598`](https://github.com/magnitudedev/magnitude/commit/3759598a77f1580b21f69aaf84fd65acaad2e3ac) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Eliminate heavy GRF register spilling, local-array bloat, and cold-compile stalls across Vulkan decode kernels (`dense_expand`, `dense_output`, `gated_delta_project`, `routed_gate_up`, `routed_output`, `attention_decode`) and replace the `units = 1` fallback on Intel and other non-AMD/NVIDIA Vulkan GPUs ([#314](https://github.com/magnitudedev/magnitude/issues/314)).
+
+- [`3759598`](https://github.com/magnitudedev/magnitude/commit/3759598a77f1580b21f69aaf84fd65acaad2e3ac) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Prevent whole-bank MTP speculative decode from poisoning `T(0)` baseline timings or locking into slower passes by isolating cold/chained/re-anchor timings, accounting for flight-boundary observation overhead, and adding symmetric verify/plain backoff ([#322](https://github.com/magnitudedev/magnitude/issues/322)).
+
+## 0.3.11
+
+### Patch Changes
+
+- [`900887a`](https://github.com/magnitudedev/magnitude/commit/900887aa123d17abf6fa316b66dd9fae7f4ac41e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix BlockAttnRes multi-domain prefill history reads past 1024 tokens and restore prefill serving after elastic expert bank shrink from whole.
+
+- [`900887a`](https://github.com/magnitudedev/magnitude/commit/900887aa123d17abf6fa316b66dd9fae7f4ac41e) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Eliminate CUDA `libcuda` context rwlock deadlocks during host-gated streamed MoE decode by removing `cuLaunchHostFunc` from `TransferQueue` and pooling CUDA transfer events ([#330](https://github.com/magnitudedev/magnitude/issues/330)).
+
+- [`900887a`](https://github.com/magnitudedev/magnitude/commit/900887aa123d17abf6fa316b66dd9fae7f4ac41e) Thanks [@anerli](https://github.com/anerli)! - Bound macOS wired Metal elastic expert banks and streamable MoE whole-vs-streamed placement by immediate host supply minus XNU's active reclaim band (`reclaim_band`), preventing wired allocations from spending `cold_reclaimable`, crushing desktop apps, or driving free RAM to near zero ([#328](https://github.com/magnitudedev/magnitude/issues/328)).
+
+- [`900887a`](https://github.com/magnitudedev/magnitude/commit/900887aa123d17abf6fa316b66dd9fae7f4ac41e) Thanks [@anerli](https://github.com/anerli)! - Fix Metal 3 (`M1`-`M4`) routed-expert tuning shader compilation failures on `128x64` tiles (`projection.h` `threads == 64U * 2U` `static_assert`), restoring full NVFP4 MoE tuning on Metal 3 ([#328](https://github.com/magnitudedev/magnitude/issues/328)).
+
+- [`900887a`](https://github.com/magnitudedev/magnitude/commit/900887aa123d17abf6fa316b66dd9fae7f4ac41e) Thanks [@anerli](https://github.com/anerli)! - Flush the CUDA compute stream immediately after host-gated graph launches on Windows WDDM so queued decode flights reach the GPU before later layers wait for slot reuse ([#330](https://github.com/magnitudedev/magnitude/issues/330)).
+
+## 0.3.10
+
+### Patch Changes
+
+- [`db87c6d`](https://github.com/magnitudedev/magnitude/commit/db87c6dd53be3e82aa6bad0e990bfe852c711cc7) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Pre-stage target inference runtime bundles during background updates for faster post-update starts, report engine-measured TTFT and total inference time in Chat and Usage, display live optimization sub-operations with the engine budget timer, and clarify the SSD lookup table tooltip.
+
+- [`db87c6d`](https://github.com/magnitudedev/magnitude/commit/db87c6dd53be3e82aa6bad0e990bfe852c711cc7) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Enable the resident home fast path and bounded whole import when grown elastic MoE expert banks fit completely in memory.
+
+- [`db87c6d`](https://github.com/magnitudedev/magnitude/commit/db87c6dd53be3e82aa6bad0e990bfe852c711cc7) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Metal model load failure (`no type named 'located_row'`) on models using progressive `Q8_0` readout heads ([#328](https://github.com/magnitudedev/magnitude/issues/328)).
+
+## 0.3.9
+
+### Patch Changes
+
+- [#323](https://github.com/magnitudedev/magnitude/pull/323) [`e38fd24`](https://github.com/magnitudedev/magnitude/commit/e38fd2455d44a3db37a271ebc8770fadcd66b4de) Thanks [@rohan-patra](https://github.com/rohan-patra)! - Reduce CUDA sparse index scoring time by reusing each query load across two keys.
+
+- [`eae8827`](https://github.com/magnitudedev/magnitude/commit/eae8827cb396b042c104e0bd7e5c1147bc0982ab) Thanks [@anerli](https://github.com/anerli)! - Replace the fixed alpha rounding-step precision threshold with a single-parameter fidelity-margin admission rule tied to structural weight rounding noise, and unify native kernel tuning around physics-seeded workload ranking so quantized models unlock faster kernels without sacrificing output accuracy.
+
+- [`eae8827`](https://github.com/magnitudedev/magnitude/commit/eae8827cb396b042c104e0bd7e5c1147bc0982ab) Thanks [@anerli](https://github.com/anerli)! - Fix multi-group MoE residency repricing capping VRAM below full capacity, discrete CUDA `DecodeReactor` warm-up failures on grown streamed banks, discrete CUDA upload-mirroring and `GraphCensus` accounting, bank VRAM reclamation on state-pool growth, and cold banked DSpark drafting lockout.
+
+- [`eae8827`](https://github.com/magnitudedev/magnitude/commit/eae8827cb396b042c104e0bd7e5c1147bc0982ab) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Metal inference stability by periodically renewing `MTLResidencySet` while allocations are held ([#318](https://github.com/magnitudedev/magnitude/issues/318)) and simplifying the mixed segmented ordered GEMV control flow graph to prevent `MTLCompilerService` crashes during kernel compilation ([#288](https://github.com/magnitudedev/magnitude/issues/288), [#316](https://github.com/magnitudedev/magnitude/issues/316)).
+
+- [#317](https://github.com/magnitudedev/magnitude/pull/317) [`46cda07`](https://github.com/magnitudedev/magnitude/commit/46cda07d94a74df860f5696f5fb346fa566993f2) Thanks [@qoder3](https://github.com/qoder3)! - Fix quadratic slot-reclamation stalls and watchdog timeouts in `StoredTable` after banked table shrink via lock-free slab backing mirrors, O(1) unbacked-record clock skipping, cached timeline reads, and wait-free record/byte census queries.
+
+- [`eae8827`](https://github.com/magnitudedev/magnitude/commit/eae8827cb396b042c104e0bd7e5c1147bc0982ab) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Improve Vulkan MoE inference reliability and memory headroom: allocate secondary command buffers lazily per segment while skipping empty `vkCmdExecuteCommands` ([#320](https://github.com/magnitudedev/magnitude/issues/320)), fix `routed_route_shared` workgroup sizing for batched selection ([#300](https://github.com/magnitudedev/magnitude/issues/300)), place unified expert banks in the `Upload` contract with reserved shared-heap submit headroom ([#322](https://github.com/magnitudedev/magnitude/issues/322)), and probe `cooperative_matrix_f16` correctness while zeroing prefill query slack.
+
+- [`eae8827`](https://github.com/magnitudedev/magnitude/commit/eae8827cb396b042c104e0bd7e5c1147bc0982ab) Thanks [@anerli](https://github.com/anerli)! - Add Inkling 2 Mini and Inkling 2 Small support across CUDA, Metal, Vulkan, and CPU, including looped-core expert streaming, BlockAttnRes, vision, RNN DSpark and DFlash 2 speculative drafting, native Blackwell NVFP4 four-over-six MAE and MXFP8 kernels, Metal 4 Tensor Ops optimizations, and DGX Spark long-prefill direct submission.
+
+- [`eae8827`](https://github.com/magnitudedev/magnitude/commit/eae8827cb396b042c104e0bd7e5c1147bc0982ab) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Add live model-store hot-swap and an onboarding storage folder picker so users can choose or change where local models are stored without restarting the server, and close the onboarding storage menu on outside clicks or Escape.
+
 ## 0.3.8
 
 ### Patch Changes

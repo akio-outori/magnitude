@@ -525,6 +525,9 @@ mod topology;
 #[cfg(test)]
 mod tests;
 
+/// No cross-sample history is latched on Linux.
+pub(crate) fn reset_sample_history() {}
+
 pub(crate) use limits::diagnostics;
 pub(crate) use memory::sample;
-pub(crate) use topology::{carve_out, device_node, firmware, pin, place_process, pressure_files, processors};
+pub(crate) use topology::{carve_out, device_node, firmware, own_memory_left, pin, place_process, pressure_files, processors};

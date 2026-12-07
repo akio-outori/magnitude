@@ -94,7 +94,7 @@ pub enum OperandRole {
         formation: u32,
         pairs: bool,
         formed: bool,
-        nvfp4: bool,
+        recipe: crate::OperandRecipe,
     },
     /// Emitted for tensor result `result`.
     Emitted { result: u32 },
@@ -394,6 +394,13 @@ pub mod rt {
         seismic_lang::checked::ElementQuery::DenseBytes
             .of(element.id())
             .expect("dense_bytes query always has a value")
+    }
+
+    #[inline]
+    pub fn query_dense_kind(element: Element) -> u64 {
+        seismic_lang::checked::ElementQuery::DenseKind
+            .of(element.id())
+            .expect("dense_kind query always has a value")
     }
 
     #[inline]

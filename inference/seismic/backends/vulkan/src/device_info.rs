@@ -66,6 +66,13 @@ pub struct FormationTarget {
     /// (including `AMD_OPEN_SOURCE` and NVIDIA, where `MergeReturn` regressed
     /// `attention_decode_k8v4` by +17.67%).
     pub merge_maximal_reconvergence_returns: bool,
+    /// Inline helper function calls in shipped SPIR-V (`InlineExhaustive` +
+    /// `EliminateDeadFunctions` + `DeadBranchElim` + `AggressiveDCE`, without
+    /// `MergeReturn` or float rewrites): set on `vk::DriverId::MESA_RADV`,
+    /// where Mesa 23.x's `nir_inline_functions` / `nir_opt_copy_prop_vars`
+    /// exhibits exponential compile time and multi-gigabyte memory blowup on
+    /// deeply nested SPIR-V call graphs (such as segmented `projection_gemm`).
+    pub inline_calls: bool,
 }
 
 impl FormationTarget {
@@ -89,12 +96,18 @@ impl FormationTarget {
         subgroup_uniform_control_flow: true,
         maximal_reconvergence: false,
         merge_maximal_reconvergence_returns: false,
+        inline_calls: false,
     };
 
     /// The target a device with `properties` forms in. The cooperative-
     /// matrix path needs fp16 arithmetic and 32-lane hardware subgroups, and
     /// is formed only where `matrix_path` ([`DeviceInfo::matrix_path`]).
-    pub fn of(properties: &Properties, matrix_path: bool, merge_maximal_reconvergence_returns: bool) -> Self {
+    pub fn of(
+        properties: &Properties,
+        matrix_path: bool,
+        merge_maximal_reconvergence_returns: bool,
+        inline_calls: bool,
+    ) -> Self {
         let subgroup_lanes = u32::try_from(properties.subgroup_width.get()).expect("a subgroup's lanes fit u32");
         let float16 = properties.float16.holds();
         let matrix_hardware = properties.matrix.holds() && float16 && subgroup_lanes == SUBGROUP_WIDTH;
@@ -113,6 +126,7 @@ impl FormationTarget {
             subgroup_uniform_control_flow: properties.subgroup_uniform_control_flow.holds(),
             maximal_reconvergence,
             merge_maximal_reconvergence_returns: maximal_reconvergence && merge_maximal_reconvergence_returns,
+            inline_calls,
         }
     }
 
@@ -144,13 +158,14 @@ impl FormationTarget {
             subgroup_uniform_control_flow,
             maximal_reconvergence,
             merge_maximal_reconvergence_returns,
+            inline_calls,
         } = *self;
         format!(
             "subgroup_lanes={subgroup_lanes};float16={float16};matrix={matrix};matrix_hardware={matrix_hardware};wide_accumulators={wide_accumulators};\
              mixed_dot={mixed_dot};f32_atomic_add={f32_atomic_add};shared_int64_atomics={shared_int64_atomics};\
              rounding_rte_32={rounding_rte_32};denorm_preserve_32={denorm_preserve_32};\
              subgroup_uniform_control_flow={subgroup_uniform_control_flow};maximal_reconvergence={maximal_reconvergence};\
-             merge_maximal_reconvergence_returns={merge_maximal_reconvergence_returns}"
+             merge_maximal_reconvergence_returns={merge_maximal_reconvergence_returns};inline_calls={inline_calls}"
         )
     }
 
@@ -163,6 +178,7 @@ impl FormationTarget {
             subgroup_uniform_control_flow: self.subgroup_uniform_control_flow,
             maximal_reconvergence: self.maximal_reconvergence,
             merge_maximal_reconvergence_returns: self.merge_maximal_reconvergence_returns,
+            inline_calls: self.inline_calls,
         }
     }
 
@@ -183,6 +199,7 @@ impl FormationTarget {
             subgroup_uniform_control_flow,
             maximal_reconvergence,
             merge_maximal_reconvergence_returns,
+            inline_calls,
         } = *self;
         let other_lanes = if subgroup_lanes == SUBGROUP_WIDTH {
             2 * SUBGROUP_WIDTH
@@ -240,6 +257,10 @@ impl FormationTarget {
             },
             Self {
                 merge_maximal_reconvergence_returns: !merge_maximal_reconvergence_returns,
+                ..*self
+            },
+            Self {
+                inline_calls: !inline_calls,
                 ..*self
             },
         ]
@@ -540,6 +561,13 @@ impl DeviceInfo {
         width == SubgroupWidth::Required32
     }
 
+    /// Whether the device reports `VK_KHR_cooperative_matrix` and the
+    /// `f16 x f16 -> f32` 16x16x16 subgroup shape, before the
+    /// `cooperative_matrix_f16` runtime correctness probe has run.
+    pub(crate) fn queried_cooperative_matrix(&self) -> bool {
+        self.queried.cooperative_matrix && self.queried.cooperative_matrix_f16_16x16x16
+    }
+
     /// The `VK_KHR_shader_fma` widths the device reports, which opening it
     /// enables where fp32 is among them (the `fma_32` property): then
     /// `seismic_fma_rn` is bound to `OpFmaKHR`, so it is fused; otherwise it
@@ -551,7 +579,8 @@ impl DeviceInfo {
     /// The target this device, of `properties`, forms in.
     pub fn formation(&self, properties: &Properties) -> FormationTarget {
         let merge_returns = self.driver_id == vk::DriverId::AMD_PROPRIETARY.as_raw();
-        let target = FormationTarget::of(properties, self.matrix_path, merge_returns);
+        let inline_calls = self.driver_id == vk::DriverId::MESA_RADV.as_raw();
+        let target = FormationTarget::of(properties, self.matrix_path, merge_returns, inline_calls);
         assert!(
             target.consistent(),
             "device properties produced an inconsistent formation target: {target:?}"
@@ -605,6 +634,7 @@ impl Description {
 /// (`seismic_lang::device::vulkan`): each the one field its query names.
 #[derive(Clone, Debug)]
 struct Queried {
+    device_type: DeviceType,
     amd_compute_units: Option<u64>,
     nv_shader_sm_count: Option<u64>,
     subgroup_width: Option<SubgroupWidth>,
@@ -637,7 +667,15 @@ impl seismic_lang::device::vulkan::Queries for Queried {
         self.nv_shader_sm_count
     }
     fn fallback_units(&self) -> Option<u64> {
-        Some(1)
+        // Without a vendor core-count extension (Intel, Apple, mobile GPUs),
+        // avoid `units = 1`, which forces maximum workgroup sizes and minimum
+        // split-KV partitions. Match `BackendFloor(Vulkan)` (`16`) for
+        // integrated/other GPUs, `32` for discrete GPUs, and `1` for CPU.
+        Some(match self.device_type {
+            DeviceType::Discrete => 32,
+            DeviceType::Integrated | DeviceType::Other => 16,
+            DeviceType::Cpu => 1,
+        })
     }
     fn required_subgroup_32(&self) -> Option<u64> {
         (self.subgroup_width? == SubgroupWidth::Required32).then_some(u64::from(SUBGROUP_WIDTH))
@@ -832,6 +870,7 @@ pub(crate) fn describe(
         .then(|| u64::from(nv_sm.shader_sm_count))
         .filter(|&units| units > 0);
     let queried = Queried {
+        device_type,
         amd_compute_units,
         nv_shader_sm_count,
         subgroup_width,

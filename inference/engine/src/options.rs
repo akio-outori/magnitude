@@ -27,7 +27,7 @@ use std::{
 /// assessment use the same token and time-share policy.
 pub fn standard_service_limits() -> ServiceLimits {
     ServiceLimits {
-        prefill_tokens: 512,
+        prefill: magnitude_scheduler::PrefillAllowance::Auto,
         decode_tokens: 32,
         decode_share: 0.5,
         locality_seconds: 1.0,
@@ -355,6 +355,29 @@ impl ResolvedModelPolicy {
     /// generations decoding in front passes (`Mtp::fronting`), whatever the
     /// draft policy.
     pub fn factory(&self, artifact_identity: &str, fronts: bool) -> Result<Arc<dyn Method>, String> {
+        self.factory_with_verify_limit(artifact_identity, fronts, self.method.proposals())
+    }
+
+    /// Like [`Self::factory`], allowing adaptive block drafters (`DFlash` /
+    /// `DSpark`) to verify up to `max_verify` proposals (e.g. `15` for
+    /// zero-cost PLD leaf-grafting) when the prepared executor domain supports
+    /// that linear verify width.
+    pub fn factory_with_verify_limit(
+        &self,
+        artifact_identity: &str,
+        fronts: bool,
+        max_verify: usize,
+    ) -> Result<Arc<dyn Method>, String> {
+        self.factory_for_domain(artifact_identity, fronts, max_verify, None)
+    }
+
+    pub fn factory_for_domain(
+        &self,
+        artifact_identity: &str,
+        fronts: bool,
+        max_verify: usize,
+        defer_prefill_priming: Option<usize>,
+    ) -> Result<Arc<dyn Method>, String> {
         if fronts {
             let ResolvedMethod::Mtp { history, .. } = self.method else {
                 return Err("a load fronts only through its MTP head".into());
@@ -363,18 +386,37 @@ impl ResolvedModelPolicy {
         }
         match (self.method, self.draft_policy) {
             (ResolvedMethod::Mtp { history, .. }, Some(policy)) => {
-                let method = mtp(history, artifact_identity, self.method.proposals())?;
+                let mut method = mtp(history, artifact_identity, self.method.proposals())?;
+                if let Some(chunk) = defer_prefill_priming {
+                    method = method.with_deferred_prefill_priming(chunk);
+                }
                 Ok(Arc::new(match policy {
                     DraftPolicy::Fixed(budget) => method.with_budget(budget)?,
                     DraftPolicy::Adaptive => method.adaptive(),
                 }))
             }
             (ResolvedMethod::DFlash { .. }, Some(policy)) => {
-                let method = DFlash::new(artifact_identity, self.method.proposals())?;
+                let proposals = self.method.proposals();
+                let mut method = DFlash::new(artifact_identity, proposals)?;
+                if let Some(chunk) = defer_prefill_priming {
+                    method = method.with_deferred_prefill_priming(chunk);
+                }
                 Ok(Arc::new(match policy {
                     DraftPolicy::Fixed(budget) => method.with_budget(budget)?,
-                    DraftPolicy::Adaptive => method.adaptive(),
+                    DraftPolicy::Adaptive => method
+                        .with_max_verify_proposals(max_verify.max(proposals))?
+                        .adaptive(),
                 }))
+            }
+            (ResolvedMethod::Mtp { history, .. }, None) if defer_prefill_priming.is_some() => {
+                let method = mtp(history, artifact_identity, self.method.proposals())?
+                    .with_deferred_prefill_priming(defer_prefill_priming.unwrap());
+                Ok(Arc::new(method))
+            }
+            (ResolvedMethod::DFlash { .. }, None) if defer_prefill_priming.is_some() => {
+                let method = DFlash::new(artifact_identity, self.method.proposals())?
+                    .with_deferred_prefill_priming(defer_prefill_priming.unwrap());
+                Ok(Arc::new(method))
             }
             _ => self.method.factory(artifact_identity),
         }
@@ -806,6 +848,8 @@ pub(crate) mod tests {
                 ProjectedRows {
                     key: weight(&format!("{p}k"), &[2, 2]),
                     value: ValueSource::Projected(weight(&format!("{p}v"), &[2, 2])),
+                    key_conv: None,
+                    value_conv: None,
                     key_norm: HeadNorm::Rms(rms(&format!("{p}kn"))),
                     value_norm: ValueNorm::None,
                     domain: TokenDomain::Token,
@@ -818,9 +862,11 @@ pub(crate) mod tests {
                 sections: vec![1],
                 axis_pattern: vec![0],
             },
+            relative_bias: None,
+            log_scale: None,
             scale: 1.0 / 2f64.sqrt(),
             media_rows: MediaRowAttention::Causal,
-            sinks: None,
+            sinks: magnitude_family_contracts::AttentionSinks::None,
             output: OutputProjection::Full(weight(&format!("{p}o"), &[2, 2])),
         };
         let dense = DenseFfn {
@@ -834,15 +880,18 @@ pub(crate) mod tests {
             down: weight(&format!("{p}d"), &[2, 4]),
         };
         Block {
+            transition: None,
             sublayers: vec![
                 Sublayer {
                     input: InputNorm::Rms(rms(&format!("{p}in"))),
                     op: Operator::Attention(Box::new(attention)),
+                    post_conv: None,
                     output: OutputForm::Residual,
                 },
                 Sublayer {
                     input: InputNorm::Rms(rms(&format!("{p}fn"))),
                     op: Operator::DenseFfn(Box::new(dense)),
+                    post_conv: None,
                     output: OutputForm::Residual,
                 },
             ],
@@ -890,6 +939,7 @@ pub(crate) mod tests {
                     norm: ExitNorm::Rms(rms("on")),
                     output: weight("out", &[8, 2]),
                     softcap: None,
+                    unpadded_vocabulary: None,
                 },
             },
             head,
@@ -1114,8 +1164,8 @@ pub(crate) mod tests {
 
     fn with_draft(method: magnitude_family_contracts::DraftMethod) -> ModelDefinition {
         use magnitude_family_contracts::{
-            BlockAttention, BlockLayout, DraftDefinition, DraftEmbedding, SublayerIndex, TapPoint,
-            TokenId,
+            BlockAttention, BlockLayout, DraftDefinition, DraftEmbedding, DraftFusion, DraftMask,
+            SublayerIndex, TapPoint, TokenId,
         };
         ModelDefinition {
             draft: Some(DraftDefinition {
@@ -1125,18 +1175,21 @@ pub(crate) mod tests {
                     block: 0,
                     sublayer: 0,
                 })],
-                fusion: weight("fc", &[2, 2]),
-                fusion_norm: rms("enc"),
+                fusion: DraftFusion::Linear {
+                    projection: weight("fc", &[2, 2]),
+                    norm: rms("enc"),
+                },
                 embedding: DraftEmbedding::Target,
                 output: None,
                 embedding_scale: 1.0,
                 residual: magnitude_family_contracts::ResidualForm::Single,
                 blocks: vec![block("d")],
+                context_projections: None,
                 block_attention: vec![BlockAttention::Bidirectional],
                 output_norm: rms("don"),
                 logit_softcap: None,
                 block_size: 4,
-                mask_token: TokenId(7),
+                mask: DraftMask::Token(TokenId(7)),
                 layout: BlockLayout::MaskSlots,
             }),
             ..definition(true)

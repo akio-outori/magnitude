@@ -30,7 +30,8 @@ fn total_of(sys: &impl Sys, meminfo: Option<&str>) -> Reported<u64> {
 /// Host RAM now, each figure from its sources in order:
 /// - `MemTotal`, `MemFree`: `/proc/meminfo`, else `sysinfo(2)`.
 /// - The floor the kernel keeps free: [`reclaim_floor`].
-/// - Clean cache (`Active(file) + Inactive(file) − Dirty − Writeback`), cold
+/// - Clean cache (`Active(file) + Inactive(file) − Dirty − Writeback`, plus
+///   GPU page pools' `GPUReclaim`), cold
 ///   anonymous pages (`Inactive(anon)`) and free swap (`SwapFree`):
 ///   `/proc/meminfo`, 0 where it has none.
 /// - Harm: `/proc/vmstat`'s refaults with this process's own cgroup's
@@ -55,12 +56,17 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     let cgroups = Cgroups::of_process(sys);
     let limits = limits::process_limits(sys, &cgroups);
     let cold_machine = resolve(&[((), &|| field("Inactive(anon):"))], (), || 0).0;
+    // GPU drivers' page pools (`GPUReclaim`, TTM's freed pages kept for
+    // reuse) are free pages the kernel's shrinker hands back without
+    // writing: clean supply as file cache is, never others' memory. A
+    // process that freed tens of GiB of GPU memory leaves them there.
     let clean_cache = clean_cache(
         ["Active(file):", "Inactive(file):", "Dirty:", "Writeback:"].map(field),
         field("Mapped:")
             .unwrap_or(0)
             .saturating_sub(field("Shmem:").unwrap_or(0)),
-    );
+    )
+    .saturating_add(field("GPUReclaim:").unwrap_or(0));
     let (zone_floor, host_reclaim_band, zone_cma_total, zone_cma_free) =
         reclaim_watermarks_and_cma(sys, total, page);
     // Linux includes `MIGRATE_CMA` pages (`CmaFree:` / `nr_free_cma`) in
@@ -97,9 +103,9 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     let swap_free = resolve(&[((), &|| field("SwapFree:"))], (), || 0).0;
     let cold_reclaimable = cold_machine.min(swap_free).min(total.saturating_sub(immediate));
     let pressure = pressure(sys, &cgroups);
-    let machine = sys
-        .text(Path::new("/proc/vmstat"))
-        .and_then(|vmstat| refault_count(&vmstat));
+    let vmstat = sys.text(Path::new("/proc/vmstat"));
+    let machine = vmstat.as_deref().and_then(refault_count);
+    let swapped_out = vmstat.as_deref().and_then(|vmstat| vmstat_count(vmstat, "pswpout"));
     // Read after the machine's, so an event between the two counts as this
     // process's alone: never another program's.
     let own = cgroups.own(sys).and_then(|cgroup| {
@@ -154,6 +160,7 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
             machine: cold_machine,
             own: cold_own,
         },
+        swapped_out,
         own_reclaimed,
         wired: None,
         harm,
@@ -165,15 +172,18 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
             // The host's supply, a node's and the address space show a
             // growth in the call; a cgroup's `memory.current` charges in
             // the call too, so while `free_beyond_target > 0` (headroom
-            // below `min(memory.max, memory.high) - floor`) growth lowers
+            // below `memory.max - floor` or `memory.high`) growth lowers
             // `free_beyond_target` synchronously without evicting page
             // cache. Only when `free_beyond_target <= 0` and the binding
             // cgroup carries clean cache can growth evict file cache whose
             // drop in `memory.stat` lags within memcg's flush.
             growth: match binding.supplier.map(|index| &limits[index].kind) {
-                Some(ProcessLimitKind::CgroupV1 { .. } | ProcessLimitKind::CgroupV2 { .. })
-                    if binding.scope.supply.clean_cache > 0
-                        && binding.scope.supply.free_beyond_target <= 0 =>
+                Some(
+                    ProcessLimitKind::CgroupV1 { .. }
+                    | ProcessLimitKind::CgroupV2 { .. }
+                    | ProcessLimitKind::CgroupV2High { .. },
+                ) if binding.scope.supply.clean_cache > 0
+                    && binding.scope.supply.free_beyond_target <= 0 =>
                 {
                     FLUSH_TIME
                 }
@@ -383,39 +393,138 @@ fn zones_info(zoneinfo: &str, keep: impl Fn(usize) -> bool) -> (u64, u64, u64, u
 /// kernel built without PSI, booted `psi=0`, a cgroup with
 /// `cgroup.pressure` 0, a sandbox's `/proc`).
 fn pressure(sys: &impl Sys, cgroups: &Cgroups) -> Option<PressureLevel> {
-    let machine = psi_level(sys, Path::new("/proc/pressure/memory"));
+    let at = Instant::now();
+    let sys_key = sys as *const _ as *const () as usize;
+    let machine = psi_level(sys, sys_key, at, Path::new("/proc/pressure/memory"));
     let cgroup = cgroups
         .unified()
-        .and_then(|directory| psi_level(sys, &directory.join("memory.pressure")));
+        .and_then(|directory| psi_level(sys, sys_key, at, &directory.join("memory.pressure")));
     machine.max(cgroup)
 }
 
-/// The pressure level a PSI file `path` reports over the last ten seconds:
-/// critical where every runnable task stalled meaningfully (`full avg10 >= 0.5`),
-/// warn where some task stalled meaningfully (`some avg10 >= 1.0`), avoiding
-/// false triggers on microsecond background allocation stalls; none where the
-/// file is missing.
-///
-/// # Panics
-/// Where the file reads no level.
-fn psi_level(sys: &impl Sys, path: &Path) -> Option<PressureLevel> {
-    let text = sys.text(path)?;
-    Some(parse_psi(&text).unwrap_or_else(|| panic!("invariant violated: {} reads {text:?}", path.display())))
+/// Parsed fields of a Linux PSI file (`/proc/pressure/memory` or
+/// `memory.pressure`): 10-second moving averages (percent) and cumulative
+/// monotonic stall microseconds (`total=`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PsiReading {
+    pub(super) some_avg10: f64,
+    pub(super) full_avg10: f64,
+    pub(super) some_total_us: Option<u64>,
+    pub(super) full_total_us: Option<u64>,
 }
 
-fn parse_psi(text: &str) -> Option<PressureLevel> {
-    let avg10 = |kind: &str| -> Option<f64> {
-        text.lines()
-            .find_map(|line| line.strip_prefix(kind))?
-            .split_whitespace()
-            .find_map(|field| field.strip_prefix("avg10="))?
-            .parse()
-            .ok()
-    };
-    Some(match (avg10("some ")?, avg10("full ")?) {
+/// Minimum elapsed wall interval before computing instantaneous PSI stall rate
+/// `Δtotal_us / Δwall_us` from consecutive readings; shorter gaps fall back to
+/// `avg10` so sub-10ms back-to-back reads do not amplify timer granularity.
+const PSI_MIN_DELTA: Duration = Duration::from_millis(10);
+
+/// Stateful tracker converting cumulative Linux PSI `total=<us>` counters into
+/// instantaneous stall percentages (`100 * Δtotal_us / Δwall_us`) between
+/// consecutive samples, avoiding multi-second shrink ratchets caused by
+/// Linux's 10-second `avg10` decay tail after a transient stall has ended.
+#[derive(Default)]
+pub(super) struct PsiTracker {
+    prev: std::collections::HashMap<(usize, std::path::PathBuf), (Instant, u64, u64)>,
+}
+
+impl PsiTracker {
+    pub(super) fn observe(
+        &mut self,
+        scope: usize,
+        path: &Path,
+        at: Instant,
+        reading: PsiReading,
+    ) -> PressureLevel {
+        let (some_pct, full_pct) = match (reading.some_total_us, reading.full_total_us) {
+            (Some(some_us), Some(full_us)) => {
+                let key = (scope, path.to_path_buf());
+                let prev = self.prev.get(&key).copied();
+                let rates = prev.and_then(|(prev_at, prev_some, prev_full)| {
+                    let dt = at.checked_duration_since(prev_at)?;
+                    if dt < PSI_MIN_DELTA {
+                        return None;
+                    }
+                    let dt_us = dt.as_secs_f64() * 1e6;
+                    if dt_us <= 0.0 {
+                        return None;
+                    }
+                    let d_some = some_us.saturating_sub(prev_some) as f64;
+                    let d_full = full_us.saturating_sub(prev_full) as f64;
+                    Some((100.0 * d_some / dt_us, 100.0 * d_full / dt_us))
+                });
+                // Advance the baseline only on first observation or once
+                // `PSI_MIN_DELTA` has elapsed so rapid polls do not starve the
+                // delta window.
+                if prev.is_none() || rates.is_some() {
+                    self.prev.insert(key, (at, some_us, full_us));
+                }
+                rates.unwrap_or((reading.some_avg10, reading.full_avg10))
+            }
+            _ => (reading.some_avg10, reading.full_avg10),
+        };
+        classify_psi(some_pct, full_pct)
+    }
+}
+
+fn classify_psi(some_pct: f64, full_pct: f64) -> PressureLevel {
+    match (some_pct, full_pct) {
         (_, full) if full >= 0.5 => PressureLevel::Critical,
         (some, _) if some >= 1.0 => PressureLevel::Warn,
         _ => PressureLevel::Normal,
+    }
+}
+
+/// The pressure level a PSI file `path` reports: instantaneous stall rate
+/// `Δtotal_us / Δwall_us` between samples (falling back to `avg10` on the
+/// first reading or when `total=` is absent), critical at `full >= 0.5%`,
+/// warn at `some >= 1.0%`; none where the file is missing.
+///
+/// # Panics
+/// Where the file reads no level.
+fn psi_level(sys: &impl Sys, scope: usize, at: Instant, path: &Path) -> Option<PressureLevel> {
+    let text = sys.text(path)?;
+    let reading = parse_psi_reading(&text)
+        .unwrap_or_else(|| panic!("invariant violated: {} reads {text:?}", path.display()));
+    static TRACKER: std::sync::OnceLock<std::sync::Mutex<PsiTracker>> = std::sync::OnceLock::new();
+    let mut tracker = TRACKER
+        .get_or_init(|| std::sync::Mutex::new(PsiTracker::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Some(tracker.observe(scope, path, at, reading))
+}
+
+pub(super) fn parse_psi_reading(text: &str) -> Option<PsiReading> {
+    let field = |kind: &str, key: &str| -> Option<&str> {
+        text.lines()
+            .find_map(|line| line.strip_prefix(kind))?
+            .split_whitespace()
+            .find_map(|entry| entry.strip_prefix(key))
+    };
+    let some_avg10 = field("some ", "avg10=")?.parse().ok()?;
+    let full_avg10 = field("full ", "avg10=")?.parse().ok()?;
+    let some_total_us = field("some ", "total=").and_then(|v| v.parse().ok());
+    let full_total_us = field("full ", "total=").and_then(|v| v.parse().ok());
+    Some(PsiReading {
+        some_avg10,
+        full_avg10,
+        some_total_us,
+        full_total_us,
+    })
+}
+
+/// One count of a `/proc/vmstat` text, none where it lacks the name.
+///
+/// # Panics
+/// Where the count does not parse.
+fn vmstat_count(text: &str, name: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        (fields.next() == Some(name)).then(|| {
+            fields
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("invariant violated: a vmstat count reads {line:?}"))
+        })
     })
 }
 

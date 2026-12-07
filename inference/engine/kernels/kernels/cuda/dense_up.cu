@@ -7,7 +7,7 @@
 SEISMIC_PROGRAMMATIC_DEPENDENCY
 
 using Raw = projection::Rms<ELEMENT_OF(SEISMIC_NORM), projection::SelectedRows>;
-using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4, Raw>;
+using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE, Raw>;
 using Scaling = projection::scaling<(SEISMIC_DIM_US != 0)>;
 
 #define PROJECTION_G 1
@@ -69,7 +69,8 @@ __global__ void dense_up_gemm_small(SEISMIC_KERNEL_PARAMS) {
 #ifdef SEISMIC_FORMING_DENSE_UP_GEMM
 template <unsigned INT8, unsigned OPERAND, unsigned SPLIT, unsigned ROTATE, unsigned BLOCKS>
 __launch_bounds__(256, BLOCKS) __global__ void dense_up_gemm(SEISMIC_KERNEL_PARAMS) {
-    PROJECTION_GEMM(projection::LargeGemm<ROTATE>, PROJECTION_OPERANDS);
+    using Shape = projection::LargeGemm<ROTATE, BLOCKS>;
+    PROJECTION_GEMM(Shape, PROJECTION_OPERANDS);
 }
 #endif
 

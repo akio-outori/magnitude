@@ -14,7 +14,7 @@ pub(crate) use imports::ImportPlan;
 mod programs;
 mod prices;
 pub use prices::{PlanForms, PlanPrices, PlanSteps};
-pub(crate) use prices::prior;
+pub(crate) use prices::{prefill_stage_rates_of, prior};
 mod prompt_room;
 pub(crate) use prompt_room::pass_ladder;
 mod resources;
@@ -23,7 +23,7 @@ mod weights;
 pub use assessment::{
     AssessmentFit, AssessmentFitVerdict, AssessmentGraphResourceBounds, AssessmentHeaderBounds,
     AssessmentMemoryBounds, AssessmentMemoryCharge, AssessmentMemoryTerms, CONVERSATION_CHECKPOINTS,
-    DeviceProcessBytes, HostProcessBytes, SealedGraphHostBytes, StoreDemands, TargetGraphBounds, UndraftedBounds, VisionGraphBounds, measurement_process_bytes,
+    DeviceProcessBytes, HostProcessBytes, SealedGraphHostBytes, StoreDemands, TargetGraphBounds, UndraftedBounds, VisionGraphBounds, bank_growth_device_claim_bytes, device_claim_bytes_for_allocations, measurement_process_bytes,
 };
 pub(crate) use assessment::{deferred_bank_bytes, deferred_bank_bytes_of_bank, fit_depth};
 pub(crate) use resources::{DomainRows, HeadHistoryGeometry};
@@ -34,7 +34,7 @@ pub use bank::{
     Lender,
     PlacedAllocations, RegionWords,
     ExpertBankPlan, RecordTensor, RecordTensors, RoutedTensor, StagingPool, StoredPart, StoredStack,
-    growth_target, BankMemory, BankSubstrate, BankTier, HostTier, LayerSite, Parking, Placer, PoolSlab,
+    growth_target, BankMemory, BankSubstrate, BankTier, HostTier, LayerSite, Parking, Placer, PoolSlab, PREFILL_STAGE_SLOTS, PrefillStageRates,
 };
 pub(crate) use bank::{layer_homes, releasing};
 #[cfg(test)]
@@ -59,7 +59,7 @@ pub use programs::{
     TargetProgramPlan, VisionProgramPlan,
 };
 pub use resources::{
-    ByPass, CPU_IMAGE_CELLS, EVALUATION_PREFILL_ROWS, FlightDepth, StepAllowances, GraphSlots, MAX_IMAGE_CELLS, NativeGraphCharge, ResourceBytes,
+    ByPass, CPU_IMAGE_CELLS, EVALUATION_PREFILL_ROWS, FlightDepth, StepAllowances, GraphSlots, MAX_IMAGE_CELLS, NativeGraphCharge, PrefillAllowance, ResourceBytes,
     PassLaunches, ResourceCapacity, ResourceLimits, ResourcePlan, ResourcePlanner, StartupSlots,
     StateCapacityPlan, StateResourcePlan, StateStorePlan, TensorOperations, image_cell_limit,
     max_image_cells, reads_decoded_history,
@@ -134,6 +134,61 @@ pub(crate) mod tests {
             bound: 0,
             holding: Holding::Whole,
         }
+    }
+
+    #[test]
+    fn import_program_slot_required_for_excludes_host_and_slot_backed_weights() {
+        let role = WeightRole {
+            scope: WeightScope::Draft,
+            kind: WeightKind::OutputNorm,
+        };
+        let whole = weight(role, "head.norm");
+        assert_eq!(
+            ImportProgramSlot::required_for(&whole),
+            Some(ImportProgramSlot::Dense {
+                source: DType::F16,
+                resident: DType::F16,
+            })
+        );
+
+        let mut host = weight(role, "head.host");
+        host.descriptor.transforms = vec![magnitude_family_contracts::ImportTransform::Progressive {
+            plane: magnitude_family_contracts::ProgressivePlane::ALL[0],
+            depth: magnitude_family_contracts::ProgressiveCodeDepth::Eight,
+        }];
+        assert!(host.placed_on_host());
+        assert_eq!(ImportProgramSlot::required_for(&host), None);
+
+        let mut stored = weight(role, "head.stored");
+        stored.holding = Holding::Streamed(super::weights::StreamedRows {
+            table_rows: 1024,
+            staging_rows: 1,
+            landing_rows: 0,
+            directory: DirectoryForm::Dense,
+            fill: super::weights::TableFill::Stored,
+        });
+        assert_eq!(ImportProgramSlot::required_for(&stored), None);
+
+        let flights = super::weights::TableFlights {
+            flights: crate::planning::fixtures::LIMITS.flights(),
+            lanes: 1,
+            fronts: false,
+        };
+        let mut imported = weight(role, "head.imported");
+        imported.holding = Holding::Streamed(super::weights::StreamedRows {
+            table_rows: 1024,
+            staging_rows: 1,
+            landing_rows: 0,
+            directory: DirectoryForm::Dense,
+            fill: super::weights::TableFill::Imported(flights),
+        });
+        assert_eq!(
+            ImportProgramSlot::required_for(&imported),
+            Some(ImportProgramSlot::Dense {
+                source: DType::F16,
+                resident: DType::F16,
+            })
+        );
     }
 
     #[test]
@@ -262,6 +317,7 @@ pub(crate) mod tests {
         let manifest = fixture_manifest(&definition);
         let limits = ResourceLimits {
             max_launch_rows: 2,
+            max_prefill_rows: 2,
             max_launch_slots: 2,
             max_selected_rows: 2,
             max_drafting_slots: 2,
@@ -387,6 +443,7 @@ pub(crate) mod tests {
             KvCodec::Dense,
             ResourceLimits {
                 max_launch_rows: 2,
+                max_prefill_rows: 2,
                 max_launch_slots: 2,
                 max_selected_rows: 2,
                 max_drafting_slots: 2,
@@ -511,6 +568,7 @@ pub(crate) mod tests {
             KvCodec::Dense,
             ResourceLimits {
                 max_launch_rows: 2,
+                max_prefill_rows: 2,
                 max_launch_slots: 2,
                 max_selected_rows: 2,
                 max_drafting_slots: 2,
@@ -565,6 +623,7 @@ pub(crate) mod tests {
         let manifest = fixture_manifest(&definition);
         let limits = ResourceLimits {
             max_launch_rows: 2,
+            max_prefill_rows: 2,
             max_launch_slots: 2,
             max_selected_rows: 2,
             max_drafting_slots: 2,
@@ -868,6 +927,7 @@ pub(crate) mod tests {
     ) {
         let limits = ResourceLimits {
             max_launch_rows: 2,
+            max_prefill_rows: 2,
             max_launch_slots: 2,
             max_selected_rows: 2,
             max_drafting_slots: 2,
@@ -960,7 +1020,7 @@ pub(crate) mod tests {
                 draft.load().pass(limits),
             )
             .unwrap();
-            assert_eq!(target.held_pass(), checked.group_bytes.most(), "{backend:?}");
+            assert_eq!(target.held_pass(), checked.group_demand.most(), "{backend:?}");
             // The readout the plan commits is the one the load prepares.
             let (assessed, _) = crate::programs::graph::readout::checked_readout_storage(
                 backend,

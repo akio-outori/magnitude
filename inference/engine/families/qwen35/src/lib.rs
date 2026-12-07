@@ -113,6 +113,7 @@ fn block(
             Sublayer {
                 input: InputNorm::Rms(geometry.rms(weight("attn_norm.weight", &[hidden])?)),
                 op: mixer,
+                post_conv: None,
                 output: OutputForm::Residual,
             },
             Sublayer {
@@ -120,9 +121,11 @@ fn block(
                     geometry.rms(weight("post_attention_norm.weight", &[hidden])?),
                 ),
                 op: feed_forward,
+                post_conv: None,
                 output: OutputForm::Residual,
             },
         ],
+        transition: None,
     })
 }
 
@@ -149,7 +152,7 @@ pub fn inspect_components(
     let geometry = Geometry::read(&m, architecture.is_routed())?;
     let hidden = geometry.hidden;
     let context_limit = m.integer("context_length")?;
-    let mut tensors = Tensors::new(directory);
+    let mut tensors = Tensors::new(&m)?;
     let vocabulary = m.vocab_size(tensors.rows("token_embd.weight")?)?;
     let embedding = tensors.bind("token_embd.weight", &[vocabulary, hidden])?;
     let output_norm = tensors.bind("output_norm.weight", &[hidden])?;
@@ -246,6 +249,7 @@ pub fn inspect_components(
                 norm: ExitNorm::Rms(geometry.rms(output_norm)),
                 output,
                 softcap: None,
+                unpadded_vocabulary: None,
             },
         },
         head,

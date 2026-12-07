@@ -126,6 +126,7 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
         // pages from WDDM's system-memory backing commit for `cuMemAlloc` VRAM
         // or unfaulted private commit (`PagefileUsage - PrivateWorkingSetSize`
         // counts both as trimmed host RAM and collapses `in_use`).
+        swapped_out: None,
         own_reclaimed: None,
         wired: None,
         harm: None,

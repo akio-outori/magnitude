@@ -19,38 +19,33 @@ use magnitude_engine::assessment::{
 use magnitude_engine::fingerprint::ModelFingerprint as EngineModelFingerprint;
 use magnitude_engine::options::{ModelMethod, PROFILE_SEQUENCES};
 use magnitude_service_contracts::models::{
-    AddedModel, CustomModelPart,
-    CandidateDrafter, CandidateFile, CandidateInspection, CandidateInspectionProgressSink,
-    CandidateInspectionRequest, CandidateSource, CandidateVersion, CatalogModelState, CatalogModels,
-    CatalogSupport, CustomModel,
-    CustomModelOrigin, CustomModelState, DrafterCandidate, DrafterCandidatesRequest,
-    DrafterCandidatesResponse, DrafterCategory, DrafterChoice, DrafterLineage, DrafterReference,
-    DrafterVerdict, HuggingFaceRepositoryId, LocalModels, ModelAssessment, ModelAssessmentProfile,
-    ModelPerformance, ModelResidency,
-    ModelAssessmentSubject, ModelCandidate, ModelCandidates, ModelFileRole, ModelFingerprint,
-    ModelDeveloper, ModelId, ModelPackage, ModelPackageSource, ParsedModelId, ServableModelBundle, ServingProfile,
+    AddedModel, CandidateDrafter, CandidateFile, CandidateInspection,
+    CandidateInspectionProgressSink, CandidateInspectionRequest, CandidateSource, CandidateVersion,
+    DrafterCandidate, DrafterCandidatesRequest, DrafterCandidatesResponse, DrafterCategory,
+    DrafterChoice, DrafterLineage, DrafterReference, DrafterVerdict, HuggingFaceRepositoryId,
+    LocalModel, LocalModelOrigin, LocalModelPart, LocalModelState, LocalModels, ModelAssessment,
+    ModelAssessmentProfile, ModelAssessmentSubject, ModelCandidate, ModelCandidates,
+    ModelDeveloper, ModelFileRole, ModelFingerprint, ModelId, ModelPackage, ModelPackageSource,
+    ModelPerformance, ModelResidency, ParsedModelId, ServableModelBundle, ServingProfile,
     SpeculativeDraftSource, SpeculativeMethod,
 };
 use magnitude_service_models::SearchRecommendation;
 use magnitude_service_contracts::{
     ComponentRole, ContentIdentity, HuggingFaceRecommendedVersion, HuggingFaceRepositoryFile,
-    HuggingFaceRepositoryRequest,
-    HuggingFaceRepositorySnapshot, InventoryError, ModelPreviewComponentRole,
-    ModelPreviewComponentSource, ModelPreviewSource, ResolvedModel,
+    HuggingFaceRepositoryRequest, HuggingFaceRepositorySnapshot, InventoryError,
+    ModelPreviewComponentRole, ModelPreviewComponentSource, ModelPreviewSource, ResolvedModel,
 };
 use magnitude_service_models::candidate_files::{
-    CandidateFileRole, CandidateGguf, GgufGroup, RecognizedArchitectures, display_name,
-    base_model_repositories, group_ggufs, header_inspection,
-    hugging_face_repository_from_url, is_q4_k_class, local_directory, split_shard, version_label,
+    CandidateFileRole, CandidateGguf, GgufGroup, RecognizedArchitectures, base_model_repositories,
+    display_name, group_ggufs, header_inspection, hugging_face_repository_from_url, is_q4_k_class,
+    local_directory, split_shard, version_label,
 };
 use magnitude_service_models::developers::DeveloperEvidence;
-use magnitude_service_models::lineage::{
-    CatalogLineage, CatalogLineageMatch,
-};
+use magnitude_service_models::lineage::{CatalogLineage, CatalogLineageMatch};
 use magnitude_service_models::{
-    CachedModelAssessment, CachedModelPresentation, CatalogDrafterFit, CatalogFingerprints, ModelShape, CustomModelAcquisition, RecommendedVersions,
-    CustomModelEnrichment, CustomModelEnrichmentResult,
-    CustomModelFacts, DrafterContent, ManagedModelStore, ModelDomainResolver,
+    CachedModelAssessment, CachedModelPresentation, CatalogFingerprints, CustomModelEnrichment,
+    CustomModelEnrichmentResult, CustomModelFacts, DrafterContent, ManagedModelStore,
+    ModelAcquisition, ModelDomainResolver, ModelShape, RecommendedVersions,
     ServableModelBundleKey, WeightSample, refresh_hugging_face_repository,
     servable_model_bundle_key_for_bundle,
 };
@@ -115,6 +110,10 @@ struct DrafterMaterial {
 struct StoredHeaders {
     store: Arc<ManagedModelStore>,
     known: BTreeMap<PathBuf, String>,
+    /// Optional in-memory release headers for a catalog target whose virtual
+    /// `target/...` paths do not exist on disk, when paired with a separate
+    /// disk/preview drafter header in `known` or on disk.
+    release: Option<magnitude_service_models::ReleaseBundleHeaders>,
     /// The digests whose skeleton lost a payload in an earlier pass of the same read: never
     /// served again, whether or not discarding the cache entry took effect.
     lost: BTreeSet<String>,
@@ -132,11 +131,13 @@ impl StoredHeaders {
     fn read<T>(
         store: &Arc<ManagedModelStore>,
         known: BTreeMap<PathBuf, String>,
+        release: Option<magnitude_service_models::ReleaseBundleHeaders>,
         read: impl Fn(&Self) -> T,
     ) -> T {
         let mut headers = Self {
             store: Arc::clone(store),
             known,
+            release,
             lost: BTreeSet::new(),
             served: Mutex::default(),
         };
@@ -202,6 +203,11 @@ impl StoredHeaders {
 
 impl HeaderSource for StoredHeaders {
     fn header(&self, path: &Path) -> Result<FileHeader, ArtifactError> {
+        if let Some(release) = &self.release
+            && release.contains(path)
+        {
+            return release.header(path);
+        }
         let size = std::fs::metadata(path)?.len();
         let directory = match self.known.get(path).and_then(|digest| self.cached(digest)) {
             Some(directory) => directory?,
@@ -215,6 +221,15 @@ impl HeaderSource for StoredHeaders {
             }
         };
         Ok(FileHeader { directory, size })
+    }
+
+    fn same_file(&self, left: &Path, right: &Path) -> Result<bool, ArtifactError> {
+        if let Some(release) = &self.release
+            && (release.contains(left) || release.contains(right))
+        {
+            return Ok(left == right);
+        }
+        FileHeaders.same_file(left, right)
     }
 }
 
@@ -306,22 +321,16 @@ enum Reach {
     Hub,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RecordedCatalogDrafterFit {
-    fit: CatalogDrafterFit,
-    checked_built_in_heads: bool,
-}
-
 /// Computed lineage hints and automatic drafters, keyed by model (carrying its exact target
-/// package, the custom-model inputs revision it was computed at and what it read), and the bytes
+/// package, the local-model inputs revision it was computed at and what it read), and the bytes
 /// of every drafter reference whose header has been read, keyed by reference.
 struct CandidateEnrichment {
     results: std::sync::RwLock<
         BTreeMap<ModelId, (String, u64, Reach, CustomModelEnrichmentResult)>,
     >,
     drafter_contents: std::sync::RwLock<super::BoundedMap<String, DrafterContent>>,
-    catalog_drafter_fits: std::sync::RwLock<BTreeMap<ModelId, RecordedCatalogDrafterFit>>,
-    catalog_drafter_fits_unreachable: std::sync::atomic::AtomicBool,
+    explore_drafter_withheld: std::sync::RwLock<BTreeMap<ModelId, bool>>,
+    explore_drafter_fits_unreachable: std::sync::atomic::AtomicBool,
 }
 
 impl Default for CandidateEnrichment {
@@ -331,8 +340,8 @@ impl Default for CandidateEnrichment {
             drafter_contents: std::sync::RwLock::new(super::BoundedMap::new(
                 MAX_DRAFTER_CONTENT_CACHE_ENTRIES,
             )),
-            catalog_drafter_fits: std::sync::RwLock::new(BTreeMap::new()),
-            catalog_drafter_fits_unreachable: std::sync::atomic::AtomicBool::new(false),
+            explore_drafter_withheld: std::sync::RwLock::new(BTreeMap::new()),
+            explore_drafter_fits_unreachable: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -409,51 +418,25 @@ impl CandidateEnrichment {
             .retain(|model_id, _| active_models.contains(model_id));
     }
 
-    /// Whether how a catalog model serves without its drafter is worked out to the extent needed:
-    /// `need_built_in_heads` is only required for installed models whose separate drafter may be
-    /// absent on disk.
-    fn has_catalog_drafter_fit(&self, model_id: &ModelId, need_built_in_heads: bool) -> bool {
-        self.catalog_drafter_fits
+    fn has_explore_drafter_fit(&self, model_id: &ModelId) -> bool {
+        self.explore_drafter_withheld
             .read()
-            .expect("catalog drafter fits lock poisoned")
-            .get(model_id)
-            .is_some_and(|recorded| !need_built_in_heads || recorded.checked_built_in_heads)
+            .expect("explore drafter fits lock poisoned")
+            .contains_key(model_id)
     }
 
-    /// Record how a catalog model serves without its drafter; whether that is new: it was not
-    /// known before, or it changed what the model serves.
-    #[cfg(test)]
-    fn record_catalog_drafter_fit(&self, model_id: ModelId, fit: CatalogDrafterFit) -> bool {
-        self.record_catalog_drafter_fit_with(model_id, fit, true)
-    }
-
-    fn record_catalog_drafter_fit_with(
-        &self,
-        model_id: ModelId,
-        fit: CatalogDrafterFit,
-        checked_built_in_heads: bool,
-    ) -> bool {
+    fn record_explore_drafter_withheld(&self, model_id: ModelId, withheld: bool) -> bool {
         let mut known = self
-            .catalog_drafter_fits
+            .explore_drafter_withheld
             .write()
-            .expect("catalog drafter fits lock poisoned");
-        let previous = known.get(&model_id).copied();
-        let next = RecordedCatalogDrafterFit {
-            fit,
-            checked_built_in_heads: checked_built_in_heads
-                || previous.is_some_and(|prev| prev.checked_built_in_heads),
-        };
-        known.insert(model_id, next);
-        previous.map(|prev| prev.fit) != Some(fit)
+            .expect("explore drafter fits lock poisoned");
+        let previous = known.insert(model_id, withheld);
+        previous != Some(withheld)
     }
 
-    /// Record that the fits not worked out yet may not be soon: a fit failed, as every one does
-    /// while the Hub is out of reach. Those models then serve as if their drafter fits, as before
-    /// the fit was known, so none waits for it; whether this is new. The local pass, which never
-    /// works fits out, says nothing about them.
-    fn record_catalog_drafter_fits_unreachable(&self) -> bool {
+    fn record_explore_drafter_fits_unreachable(&self) -> bool {
         !self
-            .catalog_drafter_fits_unreachable
+            .explore_drafter_fits_unreachable
             .swap(true, std::sync::atomic::Ordering::AcqRel)
     }
 
@@ -472,10 +455,6 @@ impl CandidateEnrichment {
 }
 
 impl CustomModelEnrichment for CandidateEnrichment {
-    /// The result for the model's exact target, or, while that is being computed (its target
-    /// package changed: a projector appeared beside it, say), the model's previous result. The
-    /// projection checks every automatic candidate against the files present, so a drafter that
-    /// is attached and serving is never shown as none while a recompute is pending.
     fn enrich(&self, model: &CustomModelFacts<'_>) -> CustomModelEnrichmentResult {
         self.results
             .read()
@@ -497,19 +476,19 @@ impl CustomModelEnrichment for CandidateEnrichment {
             .cloned()
     }
 
-    fn catalog_drafter_fit(&self, model_id: &ModelId) -> CatalogDrafterFit {
-        self.catalog_drafter_fits
+    fn explore_drafter_withheld(&self, model_id: &ModelId) -> bool {
+        self.explore_drafter_withheld
             .read()
-            .expect("catalog drafter fits lock poisoned")
+            .expect("explore drafter fits lock poisoned")
             .get(model_id)
-            .map(|recorded| recorded.fit)
-            .unwrap_or_default()
+            .copied()
+            .unwrap_or(false)
     }
 
-    fn knows_catalog_drafter_fit(&self, model_id: &ModelId) -> bool {
-        self.has_catalog_drafter_fit(model_id, false)
+    fn knows_explore_drafter_fit(&self, model_id: &ModelId) -> bool {
+        self.has_explore_drafter_fit(model_id)
             || self
-                .catalog_drafter_fits_unreachable
+                .explore_drafter_fits_unreachable
                 .load(std::sync::atomic::Ordering::Acquire)
     }
 }
@@ -518,13 +497,13 @@ pub struct ManagedModelCandidates {
     assessor: Arc<ModelAssessor>,
     lineage: Arc<CatalogLineage>,
     architectures: RecognizedArchitectures,
-    catalog: Arc<dyn CatalogModels>,
     local: Arc<dyn LocalModels>,
     catalog_facts: tokio::sync::OnceCell<CatalogFacts>,
     gates: super::KeyedGate<String>,
     enrichment: Arc<CandidateEnrichment>,
     resolver: std::sync::OnceLock<Arc<ModelDomainResolver>>,
     weight_samples: std::sync::RwLock<super::BoundedMap<String, Option<WeightSample>>>,
+    enrichment_tasks: std::sync::Mutex<Vec<magnitude_service_utils::owner::Owner>>,
     host: super::HostDevice,
 }
 
@@ -541,7 +520,6 @@ impl ManagedModelCandidates {
         assessor: Arc<ModelAssessor>,
         lineage: Arc<CatalogLineage>,
         architectures: RecognizedArchitectures,
-        catalog: Arc<dyn CatalogModels>,
         local: Arc<dyn LocalModels>,
         host: super::HostDevice,
     ) -> Arc<Self> {
@@ -549,7 +527,6 @@ impl ManagedModelCandidates {
             assessor,
             lineage,
             architectures,
-            catalog,
             local,
             catalog_facts: tokio::sync::OnceCell::new(),
             gates: super::KeyedGate::new(),
@@ -558,6 +535,7 @@ impl ManagedModelCandidates {
             weight_samples: std::sync::RwLock::new(super::BoundedMap::new(
                 MAX_WEIGHT_SAMPLE_CACHE_ENTRIES,
             )),
+            enrichment_tasks: std::sync::Mutex::new(Vec::new()),
             host,
         })
     }
@@ -570,13 +548,13 @@ impl ManagedModelCandidates {
     /// refill that header, but neither pass needs the target's weight download to finish.
     async fn restore_pending_presentation(
         &self,
-        model: &CustomModel,
+        model: &LocalModel,
         reach: Reach,
     ) -> Result<bool, InventoryError> {
-        let CustomModelOrigin::Added { repository, commit } = &model.origin else {
+        let LocalModelOrigin::Added { repository, commit } = &model.origin else {
             return Ok(false);
         };
-        if !matches!(model.state, CustomModelState::NotInstalled) {
+        if !matches!(model.state, LocalModelState::NotInstalled) {
             return Ok(false);
         }
         let ParsedModelId::HuggingFace { artifact_selector, .. } = model.model_id.parsed() else {
@@ -705,23 +683,10 @@ impl ManagedModelCandidates {
     /// own shortfall. Its built-in heads serve while the drafter is not on this computer when they
     /// are automatic: the engine binds them and they keep the model fitting.
     ///
-    /// Assesses the catalog model's own speculative bundle directly (warming `ModelAssessor`'s
-    /// preparation cache for `ManagedModelAssessments`), without a redundant plain pass: for an
-    /// exact catalog model `known_to_work` is always true, and the engine's `with >= without`
-    /// invariant guarantees that a bound drafter that fits also fits plain.
-    #[cfg(test)]
-    fn catalog_drafter_fit<'a>(
+    fn explore_drafter_withheld<'a>(
         &'a self,
         model_id: &'a ModelId,
-    ) -> BoxFuture<'a, Result<CatalogDrafterFit, InventoryError>> {
-        self.catalog_drafter_fit_with(model_id, true)
-    }
-
-    fn catalog_drafter_fit_with<'a>(
-        &'a self,
-        model_id: &'a ModelId,
-        check_built_in_heads: bool,
-    ) -> BoxFuture<'a, Result<CatalogDrafterFit, InventoryError>> {
+    ) -> BoxFuture<'a, Result<bool, InventoryError>> {
         Box::pin(async move {
             let matched = self
                 .lineage
@@ -729,47 +694,21 @@ impl ManagedModelCandidates {
                 .ok_or_else(|| InventoryError::NotFound(model_id.as_str().to_owned()))?;
             let bundle = &matched.model.configuration.bundle;
             let (target, drafter) = self.catalog_bundle_materials(bundle).await?;
-            let (withheld, embedded_catalog) = match bundle {
-                ServableModelBundle::SpeculativeDecoding {
-                    draft_source,
-                    method,
-                    ..
-                } => {
+            let withheld = match bundle {
+                ServableModelBundle::SpeculativeDecoding { method, .. } => {
                     let drafted = self
                         .assess(&target, drafter.as_ref(), engine_method(method))
                         .await?;
                     let verdict = verdict_of(&drafted.profile);
-                    (
-                        is_bound(&verdict) && !fits(&drafted.profile),
-                        matches!(draft_source, SpeculativeDraftSource::Embedded),
-                    )
+                    is_bound(&verdict) && !fits(&drafted.profile)
                 }
-                ServableModelBundle::Standalone { .. } => (false, false),
+                ServableModelBundle::Standalone { .. } => false,
             };
-            let bundle_key = servable_model_bundle_key_for_bundle(bundle);
-            let skip_own = !check_built_in_heads
-                || withheld
-                || embedded_catalog
-                || self
-                    .assessor
-                    .release_catalog()
-                    .target_has_embedded_heads(&bundle_key)
-                    == Some(false);
-            let built_in_heads = if skip_own {
-                false
-            } else {
-                let own = self.assess(&target, None, ModelMethod::Auto).await?;
-                let verdict = verdict_of(&own.profile);
-                is_bound(&verdict) && fits(&own.profile)
-            };
-            Ok(CatalogDrafterFit {
-                withheld,
-                built_in_heads,
-            })
+            Ok(withheld)
         })
     }
 
-    /// A custom model's lineage hint and recommended drafter, from what `reach` reads.
+    /// A local model's lineage hint and recommended drafter, from what `reach` reads.
     async fn enrich_model(
         &self,
         model_id: &ModelId,
@@ -789,31 +728,55 @@ impl ManagedModelCandidates {
             Some((exact, _)) => Some(exact.model_id.clone()),
             None => self.shape_variant_of(plain.fingerprint.as_ref()).await,
         };
-        let catalog_drafters = matches
+        let curated_drafters = matches
             .into_iter()
-            .map(|(matched, _)| matched.model_id)
+            .filter_map(|(matched, _)| {
+                let ServableModelBundle::SpeculativeDecoding { method, .. } =
+                    &matched.model.configuration.bundle
+                else {
+                    return None;
+                };
+                Some((catalog_draft_reference(&matched.model)?, method.clone()))
+            })
             .collect();
         let license = target
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.license.clone());
-        // Every automatic candidate, not only the first: the projection attaches the first one on
-        // this computer, so built-in heads serve while a better drafter is still to be added.
-        let drafters = automatic(self.enumerate_drafters(&target, None, false).await?);
+        let all_candidates = self.enumerate_drafters(&target, None, false).await?;
+        let drafter_withheld = all_candidates.iter().any(|candidate| {
+            matches!(
+                candidate.category,
+                DrafterCategory::NextToModel | DrafterCategory::CuratedDrafter
+            ) && is_bound(&candidate.verdict)
+                && !candidate.automatic
+        }) && !all_candidates.iter().any(|candidate| candidate.automatic);
+        let drafters = automatic(all_candidates.clone());
         let chosen = match self.chosen_drafter(model_id).await {
             Some(reference) => {
                 if reach == Reach::Hub {
                     self.learn_drafter_content(&reference).await;
                 }
-                self.chosen_candidate(&target, &reference, &drafters).await
+                if drafters.iter().any(|candidate| candidate.reference == reference) {
+                    None
+                } else if let Some(candidate) = all_candidates
+                    .iter()
+                    .find(|candidate| candidate.reference == reference)
+                    .cloned()
+                {
+                    Some(candidate)
+                } else {
+                    self.chosen_candidate(&target, &reference, &drafters).await
+                }
             }
             None => None,
         };
         Ok(CustomModelEnrichmentResult {
             variant_of,
             drafters,
-            catalog_drafters,
+            curated_drafters,
             chosen,
+            drafter_withheld,
             license,
         })
     }
@@ -838,9 +801,7 @@ impl ManagedModelCandidates {
                 commit,
                 path,
             } if target.reach == Reach::Hub => format!("{}@{commit}:{path}", repository.as_str()),
-            DrafterReference::HuggingFace { .. }
-            | DrafterReference::Catalog { .. }
-            | DrafterReference::Embedded => return None,
+            DrafterReference::HuggingFace { .. } | DrafterReference::Embedded => return None,
         };
         self.other_drafter(target, &target.lineage, &input)
             .await
@@ -865,23 +826,40 @@ impl ManagedModelCandidates {
     /// and the other adds what the Hub says. A model is never kept waiting on a slow or
     /// unreachable Hub for what its own files decide, and a load meanwhile uses that.
     pub fn start_enrichment(self: &Arc<Self>, resolver: Arc<ModelDomainResolver>) {
+        let mut tasks = self
+            .enrichment_tasks
+            .lock()
+            .expect("enrichment tasks lock poisoned");
         let warmed = Arc::clone(self);
-        magnitude_service_utils::owner::spawn("the catalog's facts", async move {
+        tasks.push(magnitude_service_utils::owner::spawn("the catalog's facts", async move {
             warmed.catalog_facts().await;
-        });
+        }));
         resolver.set_custom_model_enrichment(self.enrichment.clone());
         let _ = self.resolver.set(Arc::clone(&resolver));
-        let catalog_fits = Arc::clone(self);
-        let catalog_resolver = Arc::clone(&resolver);
-        magnitude_service_utils::owner::spawn("catalog drafter fits", async move {
-            catalog_fits.run_catalog_drafter_fits(&catalog_resolver).await;
-        });
+        let explore_fits = Arc::clone(self);
+        let explore_resolver = Arc::clone(&resolver);
+        tasks.push(magnitude_service_utils::owner::spawn("explore drafter fits", async move {
+            explore_fits.run_explore_drafter_fits(&explore_resolver).await;
+        }));
         for reach in [Reach::Local, Reach::Hub] {
             let candidates = Arc::clone(self);
             let resolver = Arc::clone(&resolver);
-            magnitude_service_utils::owner::spawn("a custom models' enrichment", async move {
+            tasks.push(magnitude_service_utils::owner::spawn("a custom models' enrichment", async move {
                 candidates.enrich_custom_models(&resolver, reach).await
-            });
+            }));
+        }
+    }
+
+    /// Stop background enrichment tasks started by [`Self::start_enrichment`].
+    pub fn shutdown(&self) {
+        let tasks = std::mem::take(
+            &mut *self
+                .enrichment_tasks
+                .lock()
+                .expect("enrichment tasks lock poisoned"),
+        );
+        for task in tasks {
+            task.abort();
         }
     }
 
@@ -946,7 +924,7 @@ impl ManagedModelCandidates {
                 .filter_map(|model_id| {
                     let configuration = self
                         .assessor
-                        .configuration_for(&ModelAssessmentSubject::Custom {
+                        .configuration_for(&ModelAssessmentSubject {
                             model_id: model_id.clone(),
                         })
                         .ok()?;
@@ -989,75 +967,58 @@ impl ManagedModelCandidates {
         }
     }
 
-    /// Works out each active catalog model's drafter fit, retrying on failure until every one is
-    /// known and re-checking when catalog installations change (so installed models learn whether
-    /// built-in heads serve without a missing drafter, without blocking startup on uninstalled or
-    /// disabled models).
-    async fn run_catalog_drafter_fits(&self, resolver: &ModelDomainResolver) {
-        let mut changes = self.catalog.watch_catalog().skip(1);
+    /// Works out each Explore model's drafter fit, retrying on failure until every one is known.
+    async fn run_explore_drafter_fits(&self, resolver: &ModelDomainResolver) {
         loop {
-            let complete = self.fit_catalog_drafters(resolver).await;
-            tokio::select! {
-                change = changes.next() => if change.is_none() { return },
-                () = tokio::time::sleep(ENRICHMENT_RETRY_DELAY), if !complete => {}
+            let complete = self.fit_explore_drafters(resolver).await;
+            if complete {
+                return;
             }
+            tokio::time::sleep(ENRICHMENT_RETRY_DELAY).await;
         }
     }
 
-    /// Whether each supported or installed catalog model with a drafter fits only without it.
-    /// Notifies the catalog incrementally as each fit resolves so no single model holds the rest
-    /// in `Assessing`, and checks built-in heads only for installed models (since `desired`
-    /// configurations depend only on `withheld`). Whether every active model's fit is known.
-    fn fit_catalog_drafters<'a>(&'a self, resolver: &'a ModelDomainResolver) -> BoxFuture<'a, bool> {
+    fn fit_explore_drafters<'a>(&'a self, resolver: &'a ModelDomainResolver) -> BoxFuture<'a, bool> {
         Box::pin(async move {
-            let models = match self.catalog.list_catalog().await {
-                Ok(response) => response.models,
-                Err(error) => {
-                    tracing::warn!(%error, "catalog listing failed during drafter fit");
-                    return false;
-                }
-            };
-            let pending = models
-                .into_iter()
-                .filter(|model| {
-                    model.desired.speculative_method.is_some()
-                        && (matches!(model.support, CatalogSupport::Supported { .. })
-                            || matches!(model.local_state, CatalogModelState::Installed { .. }))
+            let pending = self
+                .lineage
+                .catalog()
+                .models
+                .iter()
+                .filter(|definition| {
+                    matches!(
+                        definition.configuration.bundle,
+                        ServableModelBundle::SpeculativeDecoding {
+                            draft_source: SpeculativeDraftSource::Separate { .. },
+                            ..
+                        }
+                    )
                 })
-                .filter_map(|model| {
-                    let check_built_in_heads =
-                        matches!(model.local_state, CatalogModelState::Installed { .. });
-                    (!self
-                        .enrichment
-                        .has_catalog_drafter_fit(&model.id, check_built_in_heads))
-                    .then_some((model.id, check_built_in_heads))
-                })
+                .map(magnitude_service_models::explore_model_id)
+                .filter(|model_id| !self.enrichment.has_explore_drafter_fit(model_id))
                 .collect::<Vec<_>>();
             let mut complete = true;
             let mut results = futures_util::stream::iter(pending)
-                .map(|(model_id, check_built_in_heads)| async move {
-                    let result = self
-                        .catalog_drafter_fit_with(&model_id, check_built_in_heads)
-                        .await;
-                    (model_id, check_built_in_heads, result)
+                .map(|model_id| async move {
+                    let result = self.explore_drafter_withheld(&model_id).await;
+                    (model_id, result)
                 })
                 .buffer_unordered(assessment_concurrency());
-            while let Some((model_id, check_built_in_heads, result)) = results.next().await {
+            while let Some((model_id, result)) = results.next().await {
                 match result {
-                    Ok(fit) => {
-                        if self.enrichment.record_catalog_drafter_fit_with(
-                            model_id,
-                            fit,
-                            check_built_in_heads,
-                        ) {
-                            resolver.catalog_drafter_fit_changed();
+                    Ok(withheld) => {
+                        if self
+                            .enrichment
+                            .record_explore_drafter_withheld(model_id, withheld)
+                        {
+                            resolver.custom_model_enrichment_changed();
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(model.id = %model_id.as_str(), %error, "catalog drafter fit failed");
+                        tracing::warn!(model.id = %model_id.as_str(), %error, "explore drafter fit failed");
                         complete = false;
-                        if self.enrichment.record_catalog_drafter_fits_unreachable() {
-                            resolver.catalog_drafter_fit_changed();
+                        if self.enrichment.record_explore_drafter_fits_unreachable() {
+                            resolver.custom_model_enrichment_changed();
                         }
                     }
                 }
@@ -1091,35 +1052,70 @@ impl ManagedModelCandidates {
         }
     }
 
+    /// Finds a curated drafter package matching an exact Hugging Face `(repository, commit, path)`
+    /// reference so Magnitude-published drafters resolve offline without a Hub round-trip.
+    fn curated_drafter_bundle(
+        &self,
+        reference: &DrafterReference,
+    ) -> Option<(ServableModelBundleKey, ModelPackage)> {
+        let DrafterReference::HuggingFace { .. } = reference else {
+            return None;
+        };
+        let key = reference_key(reference);
+        self.assessor
+            .release_catalog()
+            .catalog()
+            .models
+            .iter()
+            .find_map(|model| {
+                let candidate_ref = catalog_draft_reference(model)?;
+                if reference_key(&candidate_ref) != key {
+                    return None;
+                }
+                let ServableModelBundle::SpeculativeDecoding {
+                    draft_source: SpeculativeDraftSource::Separate { draft },
+                    ..
+                } = &model.configuration.bundle
+                else {
+                    return None;
+                };
+                Some((
+                    servable_model_bundle_key_for_bundle(&model.configuration.bundle),
+                    draft.clone(),
+                ))
+            })
+    }
+
     /// Reads a drafter reference's header to learn its bytes, and remembers them.
     async fn learn_drafter_content(&self, reference: &DrafterReference) -> Option<DrafterContent> {
         let content = match reference {
-            DrafterReference::Catalog { model_id } => {
-                let matched = self.lineage.variant(model_id)?;
-                let bundle_key =
-                    servable_model_bundle_key_for_bundle(&matched.model.configuration.bundle);
-                if let Some(content) = self.assessor.release_catalog().draft_content(&bundle_key) {
-                    if let Some(file) = catalog_draft_reference(&matched.model) {
-                        self.remember_drafter_content(&file, &content);
-                    }
-                    content
-                } else {
-                    let file = catalog_draft_reference(&matched.model)?;
-                    Box::pin(self.learn_drafter_content(&file)).await?
-                }
-            }
             DrafterReference::HuggingFace {
                 repository,
                 commit,
                 path,
             } => {
-                let snapshot = self.snapshot(repository.as_str(), commit).await.ok()?;
-                let file = snapshot_file(&snapshot, Path::new(path)).ok()?;
-                let material = self
-                    .hugging_face_drafter(&snapshot, Path::new(path))
-                    .await
-                    .ok()?;
-                hugging_face_drafter_content(file, &material)
+                if let Some((bundle_key, _draft)) = self.curated_drafter_bundle(reference) {
+                    if let Some(content) = self.assessor.release_catalog().draft_content(&bundle_key)
+                    {
+                        content
+                    } else {
+                        let snapshot = self.snapshot(repository.as_str(), commit).await.ok()?;
+                        let file = snapshot_file(&snapshot, Path::new(path)).ok()?;
+                        let material = self
+                            .hugging_face_drafter(&snapshot, Path::new(path))
+                            .await
+                            .ok()?;
+                        hugging_face_drafter_content(file, &material)
+                    }
+                } else {
+                    let snapshot = self.snapshot(repository.as_str(), commit).await.ok()?;
+                    let file = snapshot_file(&snapshot, Path::new(path)).ok()?;
+                    let material = self
+                        .hugging_face_drafter(&snapshot, Path::new(path))
+                        .await
+                        .ok()?;
+                    hugging_face_drafter_content(file, &material)
+                }
             }
             DrafterReference::Local { .. } | DrafterReference::Embedded => return None,
         };
@@ -1159,11 +1155,12 @@ impl ManagedModelCandidates {
         let (prepared, fallback_context) = if let Some(bundle) =
             bundle_for_assessment(target, drafter, method)
         {
-            let prepared = self
-                .assessor
-                .prepare_bundle_cached(&environment, bundle)
-                .await
-                .map_err(|failure| InventoryError::ModelOperation {
+            let prepared = Box::pin(
+                self.assessor
+                    .prepare_bundle_cached(&environment, bundle),
+            )
+            .await
+            .map_err(|failure| InventoryError::ModelOperation {
                     code: failure.code,
                     message: failure.message,
                     retryable: failure.retryable,
@@ -1230,13 +1227,16 @@ impl ManagedModelCandidates {
         drafter: Option<&DrafterMaterial>,
         method: ModelMethod,
     ) -> Result<(ModelPackagePaths, CandidateHeaderSource), InventoryError> {
-        if drafter.is_none()
-            && let Some(target_pkg) = &target.package
-            && let Some(headers) = self.assessor.release_catalog().bundle_headers(
+        let release = match &target.package {
+            Some(target_pkg) => self.assessor.release_catalog().bundle_headers(
                 &ServableModelBundle::Standalone {
                     package: target_pkg.clone(),
                 },
-            )?
+            )?,
+            None => None,
+        };
+        if drafter.is_none()
+            && let Some(headers) = release
         {
             let paths = ModelPackagePaths {
                 target_shards: headers.target_shards().to_vec(),
@@ -1258,12 +1258,13 @@ impl ManagedModelCandidates {
             .chain(drafter.iter().flat_map(|drafter| &drafter.headers))
             .map(|(path, digest)| (path.clone(), digest.clone()))
             .collect::<BTreeMap<_, _>>();
-        let source = if known.is_empty() {
+        let source = if known.is_empty() && release.is_none() {
             CandidateHeaderSource::Files
         } else {
             CandidateHeaderSource::Stored {
                 store: Arc::clone(self.models()),
                 known,
+                release,
             }
         };
         Ok((paths, source))
@@ -1820,10 +1821,12 @@ impl ManagedModelCandidates {
     /// A version's verdict is the one adding it gives the installed model: its target and
     /// projector with the drafter preselected for it (see `enumerate_drafters`). An unsupported
     /// version keeps its own verdict, and so does one whose drafters can't be worked out.
-    /// The versions' verdicts with the recommended version's composed with its preselected drafter,
-    /// as it installs; every other version keeps its plain verdict, and its drafters and composed
-    /// verdict come from the per-version drafter candidates when it is selected. Composing every
-    /// version would assess each with every drafter candidate.
+    ///
+    /// Resolves the preselected drafter once from the recommended version and composes it across
+    /// every fitting version sharing the same model fingerprint so all quants in a repository
+    /// compare like-for-like (drafter-boosted speeds side by side instead of only the recommended
+    /// quant carrying the drafter). Versions whose composed assessment fails or no longer fits
+    /// retain their plain verdict.
     async fn compose_recommended(
         &self,
         source: &CandidateSource,
@@ -1842,70 +1845,109 @@ impl ManagedModelCandidates {
             .into_iter()
             .map(|assessment| ComposedVersion { assessment, drafter: None })
             .collect::<Vec<_>>();
-        if let Some(index) = recommended {
-            progress.checking_drafters(index);
-            let plain = composed[index].assessment.take();
-            composed[index] = self
-                .with_preselected_drafter(
-                    version_candidate(source, targets[index], projector),
-                    plain,
-                    progress,
-                )
-                .await;
+        let Some(seed_index) = recommended else {
+            return composed;
+        };
+        let seed_fingerprint = composed[seed_index]
+            .assessment
+            .as_ref()
+            .and_then(|assessment| assessment.fingerprint.clone());
+        let seed_unsupported = composed[seed_index]
+            .assessment
+            .as_ref()
+            .is_none_or(|assessment| matches!(assessment.profile, ModelAssessment::Unsupported { .. }));
+        if seed_unsupported {
+            return composed;
+        }
+        progress.checking_drafters(seed_index);
+        let seed_candidate = version_candidate(source, targets[seed_index], projector.clone());
+        let resolved = match self.resolve_preselected_drafter(&seed_candidate, progress).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                tracing::warn!(%error, "the preselected drafter of a candidate version is unavailable");
+                return composed;
+            }
+        };
+        let Some((chosen, drafter_material, engine)) = resolved else {
+            return composed;
+        };
+        let eligible = composed
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let assessment = entry.assessment.as_ref()?;
+                if !matches!(assessment.profile, ModelAssessment::Fits { .. }) {
+                    return None;
+                }
+                if index != seed_index
+                    && (seed_fingerprint.is_none() || assessment.fingerprint != seed_fingerprint)
+                {
+                    return None;
+                }
+                Some(index)
+            })
+            .collect::<Vec<_>>();
+        let drafter_ref = drafter_material.as_ref();
+        let results = futures_util::stream::iter(eligible.into_iter().map(|index| {
+            let candidate = version_candidate(source, targets[index], projector.clone());
+            async move {
+                let target = match self.candidate_target(&candidate).await {
+                    Ok(target) => target,
+                    Err(error) => {
+                        tracing::warn!(%error, index, "failed to load candidate target for drafter composition");
+                        return (index, None);
+                    }
+                };
+                match self.assess(&target.material, drafter_ref, engine).await {
+                    Ok(assessed) if matches!(assessed.profile, ModelAssessment::Fits { .. }) => {
+                        (index, Some(assessed))
+                    }
+                    Ok(_) => (index, None),
+                    Err(error) => {
+                        tracing::warn!(%error, index, "composed drafter assessment failed for candidate version");
+                        (index, None)
+                    }
+                }
+            }
+        }))
+        .buffer_unordered(assessment_concurrency())
+        .collect::<Vec<_>>()
+        .await;
+        for (index, assessed) in results {
+            if let Some(assessed) = assessed {
+                composed[index] = ComposedVersion {
+                    assessment: Some(assessed),
+                    drafter: Some(chosen.clone()),
+                };
+            }
         }
         composed
     }
 
-    async fn with_preselected_drafter(
-        &self,
-        candidate: ModelCandidate,
-        plain: Option<CachedModelAssessment>,
-        progress: &InspectionProgress,
-    ) -> ComposedVersion {
-        let Some(plain) = plain else {
-            return ComposedVersion { assessment: None, drafter: None };
-        };
-        if matches!(plain.profile, ModelAssessment::Unsupported { .. }) {
-            return ComposedVersion { assessment: Some(plain), drafter: None };
-        }
-        match self.preselected_assessment(&candidate, progress).await {
-            Ok((Some(assessed), drafter)) => ComposedVersion { assessment: Some(assessed), drafter },
-            Ok((None, drafter)) => ComposedVersion { assessment: Some(plain), drafter },
-            Err(error) => {
-                tracing::warn!(%error, "the preselected drafter of a candidate version is unavailable");
-                ComposedVersion { assessment: Some(plain), drafter: None }
-            }
-        }
-    }
-
-    /// The assessment of a candidate with its preselected drafter, assessed exactly as its drafter
-    /// candidate was (so it is a cache hit): served plain when none is preselected, as the
-    /// installed model is, with its built-in heads when those are preselected, or `None` when the
-    /// preselected candidate names no method (its plain verdict stands).
-    async fn preselected_assessment(
+    /// Resolve the preselected drafter for `candidate`, returning its metadata, resolved
+    /// `DrafterMaterial` (or `None` for embedded MTP heads), and the engine `ModelMethod` to
+    /// assess with. Returns `Ok(None)` when no drafter is preselected or the preselected drafter
+    /// has no known method (the plain verdict stands).
+    async fn resolve_preselected_drafter(
         &self,
         candidate: &ModelCandidate,
         progress: &InspectionProgress,
-    ) -> Result<(Option<CachedModelAssessment>, Option<DrafterCandidate>), InventoryError> {
+    ) -> Result<Option<(DrafterCandidate, Option<DrafterMaterial>, ModelMethod)>, InventoryError> {
         let target = self.candidate_target(candidate).await?;
         let drafters = self.drafter_list(&target, None, true, progress).await?;
         let Some(chosen) = recommended(drafters.candidates) else {
-            return Ok((
-                Some(self.assess(&target.material, None, ModelMethod::Plain).await?),
-                None,
-            ));
+            return Ok(None);
         };
         let Some(method) = chosen.method.clone() else {
-            return Ok((None, Some(chosen)));
+            return Ok(None);
         };
         let engine = match &chosen.reference {
             DrafterReference::Embedded => {
-                return Ok((
-                    Some(self.assess(&target.material, None, ModelMethod::Auto).await?),
-                    Some(chosen),
-                ));
+                return Ok(Some((chosen, None, ModelMethod::Auto)));
             }
-            DrafterReference::Catalog { .. } => engine_method(&method),
+            DrafterReference::HuggingFace { .. } if chosen.category == DrafterCategory::CuratedDrafter => {
+                engine_method(&method)
+            }
             DrafterReference::HuggingFace { .. } | DrafterReference::Local { .. } => {
                 ModelMethod::Auto
             }
@@ -1916,10 +1958,7 @@ impl ManagedModelCandidates {
                 method,
             })
             .await?;
-        Ok((
-            Some(self.assess(&target.material, drafter.as_ref(), engine).await?),
-            Some(chosen),
-        ))
+        Ok(Some((chosen, drafter, engine)))
     }
 
     /// A local folder's GGUFs, found and classified off the async runtime: reading headers is
@@ -2094,7 +2133,6 @@ impl ManagedModelCandidates {
                     group,
                     assessment: assessment.clone(),
                     model_id: hugging_face_model_id(&snapshot.repository, &group.group)?,
-                    catalog_model: None,
                     on_this_computer: None,
                     drafter: None,
                 })
@@ -2157,7 +2195,6 @@ impl ManagedModelCandidates {
                 .collect::<Vec<_>>();
             let unsupported_architecture = self.unsupported_architecture(&targets);
             let custom = self.custom_models().await;
-            let catalog_installed = self.installed_catalog_models().await;
             let projector_path = projector.map(|projector| projector.group.primary().path.clone());
             progress.checking_versions(version_rows(&targets));
             let identities = {
@@ -2212,39 +2249,17 @@ impl ManagedModelCandidates {
                 .zip(assessments)
                 .filter_map(|(group, ComposedVersion { assessment, drafter })| {
                     let model_id = hugging_face_model_id(&snapshot.repository, &group.group)?;
-                    // The catalog target at its commit, or its bytes at another commit of its
-                    // repository, which install as that catalog model all the same.
-                    let catalog_model = self
-                        .lineage
-                        .exact_target(
-                            &snapshot.repository,
-                            &snapshot.commit,
-                            &group.group.primary().path,
-                        )
-                        .or_else(|| {
-                            self.lineage.target_with_weights(
-                                &snapshot.repository,
-                                &snapshot_weights(&snapshot, &group.group)?,
-                            )
-                        })
-                        .map(|matched| matched.model_id);
-                    let on_this_computer = catalog_model
-                        .clone()
-                        .filter(|model_id| catalog_installed.contains(model_id))
-                        .or_else(|| {
-                            on_this_computer(
-                                self.models(),
-                                &custom,
-                                Some((&model_id, snapshot.commit.as_str())),
-                                group,
-                                None,
-                            )
-                        });
+                    let on_this_computer = on_this_computer(
+                        self.models(),
+                        &custom,
+                        Some((&model_id, snapshot.commit.as_str())),
+                        group,
+                        None,
+                    );
                     Some(AssessedVersion {
                         group,
                         assessment,
                         model_id,
-                        catalog_model,
                         on_this_computer,
                         drafter,
                     })
@@ -2280,10 +2295,7 @@ impl ManagedModelCandidates {
                             .as_ref()
                             .map(ModelShape::of)
                     });
-                    let family = version
-                        .catalog_model
-                        .clone()
-                        .or_else(|| shape.and_then(|shape| shape.variant_of(catalog)));
+                    let family = shape.and_then(|shape| shape.variant_of(catalog));
                     (version.model_id.clone(), family)
                 })
                 .collect::<BTreeMap<_, _>>();
@@ -2447,25 +2459,24 @@ impl ManagedModelCandidates {
             .copied()
             .zip(assessments)
             .filter_map(|(group, ComposedVersion { assessment, drafter })| {
-                // A file with an installed catalog target's bytes (a copy, or a link to one) is
-                // that catalog model, which is on this computer.
-                let catalog_model = group.local_digest.as_deref().and_then(|digest| {
-                    self.models()
-                        .catalog_model_with_content(digest, group.group.primary().size_bytes)
-                });
-                let on_this_computer = catalog_model.clone().or_else(|| {
-                    on_this_computer(self.models(), &custom, None, group, Some(&root))
-                });
-                // A file a listed model is found at keeps that model's identity (a Hugging Face one
-                // when its location gives it); any other file, a copy of a listed model's bytes
-                // included, is identified by its `local:` ID.
+                let on_this_computer = group
+                    .local_digest
+                    .as_deref()
+                    .and_then(|digest| {
+                        self.models().installed_model_with_content(
+                            digest,
+                            group.group.primary().size_bytes,
+                        )
+                    })
+                    .or_else(|| {
+                        on_this_computer(self.models(), &custom, None, group, Some(&root))
+                    });
                 let model_id = listed_at(&custom, &group.group, &root)
                     .or_else(|| group.local_id.clone())?;
                 Some(AssessedVersion {
                     group,
                     assessment,
                     model_id,
-                    catalog_model,
                     on_this_computer,
                     drafter,
                 })
@@ -2535,29 +2546,12 @@ impl ManagedModelCandidates {
         )
     }
 
-    /// Every custom model ICN lists, hidden ones included: hiding never changes a file's identity.
-    async fn custom_models(&self) -> Vec<CustomModel> {
+    /// Every local model ICN lists, hidden ones included: hiding never changes a file's identity.
+    async fn custom_models(&self) -> Vec<LocalModel> {
         self.local
             .list_local()
             .await
             .map(|response| response.models.into_iter().chain(response.hidden).collect())
-            .unwrap_or_default()
-    }
-
-    async fn installed_catalog_models(&self) -> BTreeSet<ModelId> {
-        self.catalog
-            .list_catalog()
-            .await
-            .map(|response| {
-                response
-                    .models
-                    .into_iter()
-                    .filter(|model| {
-                        matches!(model.local_state, CatalogModelState::Installed { .. })
-                    })
-                    .map(|model| model.id)
-                    .collect()
-            })
             .unwrap_or_default()
     }
 
@@ -2664,9 +2658,6 @@ impl ManagedModelCandidates {
     /// metadata as search reads it (so a weight type the engine doesn't run never hides it), else
     /// of the first version the engine fingerprinted.
     async fn inspection_variant_of(&self, versions: &[AssessedVersion<'_>]) -> Option<ModelId> {
-        if let Some(catalog_model) = versions.iter().find_map(|version| version.catalog_model.clone()) {
-            return Some(catalog_model);
-        }
         let store = Arc::clone(self.models());
         let digests = versions
             .iter()
@@ -2916,9 +2907,10 @@ impl ManagedModelCandidates {
         model_id: &'a ModelId,
         reach: Reach,
     ) -> BoxFuture<'a, Result<DrafterTarget, InventoryError>> {
-        match model_id.parsed() {
-            ParsedModelId::Catalog { .. } => self.catalog_target(model_id, reach),
-            _ => self.custom_target(model_id, reach),
+        if self.lineage.variant(model_id).is_some() {
+            self.catalog_target(model_id, reach)
+        } else {
+            self.custom_target(model_id, reach)
         }
     }
 
@@ -2981,7 +2973,7 @@ impl ManagedModelCandidates {
                 .ok_or_else(|| InventoryError::NotFound(model_id.as_str().to_owned()))?;
             let configuration = self
                 .assessor
-                .configuration_for(&ModelAssessmentSubject::Custom {
+                .configuration_for(&ModelAssessmentSubject {
                     model_id: model_id.clone(),
                 })?;
             let target = bundle_target(&configuration.bundle).clone();
@@ -2991,7 +2983,7 @@ impl ManagedModelCandidates {
                 })
                 .await?;
             let repository = match (&model.origin, &target.source) {
-                (CustomModelOrigin::Added { repository, commit }, _) => {
+                (LocalModelOrigin::Added { repository, commit }, _) => {
                     Some((repository.as_str().to_owned(), commit.clone()))
                 }
                 (
@@ -3025,7 +3017,7 @@ impl ManagedModelCandidates {
             let mut lineage = self.header_lineage(material.primary(), &material.headers);
             let (snapshot, downloaded_from) = match &repository {
                 Some(repository) => {
-                    let added = matches!(model.origin, CustomModelOrigin::Added { .. });
+                    let added = matches!(model.origin, LocalModelOrigin::Added { .. });
                     let reached = self.repository_reach(repository, added, reach).await?;
                     lineage.extend(reached.lineage);
                     (reached.snapshot, reached.downloaded_from)
@@ -3118,7 +3110,7 @@ impl ManagedModelCandidates {
     fn own_bytes(
         &self,
         model_id: &ModelId,
-        model: &CustomModel,
+        model: &LocalModel,
         repository: Option<&str>,
         snapshot: Option<&HuggingFaceRepositorySnapshot>,
         target_shards: &[PathBuf],
@@ -3334,20 +3326,50 @@ impl ManagedModelCandidates {
             let mut candidates = in_choice_order(candidates);
             let mut entered = None;
             if let Some(other) = other {
-                let mut related = target.lineage.clone();
-                if let Some((matched, _)) = &matched {
-                    related.extend(self.lineage.lineage_of(&matched.model_id).await);
-                }
-                let candidate = self.other_drafter(&target, &related, other).await?;
-                let key = reference_key(&candidate.reference);
-                match candidates
-                    .iter()
-                    .find(|listed| self.drafter_file_key(&listed.reference) == key)
+                if let Some(matched_catalog) = other
+                    .trim()
+                    .parse::<ModelId>()
+                    .ok()
+                    .and_then(|id| self.lineage.variant(&id))
                 {
-                    Some(listed) => entered = Some(listed.reference.clone()),
-                    None => {
+                    let target_ref = catalog_draft_reference(&matched_catalog.model);
+                    if let Some(listed) = target_ref.as_ref().and_then(|wanted| {
+                        let key = reference_key(wanted);
+                        candidates
+                            .iter()
+                            .find(|listed| reference_key(&listed.reference) == key)
+                    }) {
+                        entered = Some(listed.reference.clone());
+                    } else if let Some(candidate) = self
+                        .catalog_drafter(
+                            &target,
+                            &matched_catalog,
+                            DrafterLineage::None,
+                            &InspectionProgress::silent(),
+                        )
+                        .await
+                    {
+                        let candidate = decide(candidate);
                         entered = Some(candidate.reference.clone());
                         candidates.push(candidate);
+                    }
+                }
+                if entered.is_none() {
+                    let mut related = target.lineage.clone();
+                    if let Some((matched, _)) = &matched {
+                        related.extend(self.lineage.lineage_of(&matched.model_id).await);
+                    }
+                    let candidate = self.other_drafter(&target, &related, other).await?;
+                    let key = reference_key(&candidate.reference);
+                    match candidates
+                        .iter()
+                        .find(|listed| self.drafter_file_key(&listed.reference) == key)
+                    {
+                        Some(listed) => entered = Some(listed.reference.clone()),
+                        None => {
+                            entered = Some(candidate.reference.clone());
+                            candidates.push(candidate);
+                        }
                     }
                 }
             }
@@ -3358,17 +3380,9 @@ impl ManagedModelCandidates {
         })
     }
 
-    /// The file a listed drafter is, as a Hugging Face reference key: a catalog drafter's package
-    /// file, else its own reference.
+    /// The file a listed drafter is, as a reference key.
     fn drafter_file_key(&self, reference: &DrafterReference) -> String {
-        match reference {
-            DrafterReference::Catalog { model_id } => self
-                .lineage
-                .variant(model_id)
-                .and_then(|matched| catalog_draft_key(&matched.model)),
-            _ => None,
-        }
-        .unwrap_or_else(|| reference_key(reference))
+        reference_key(reference)
     }
 
     fn catalog_drafter<'a>(
@@ -3404,8 +3418,8 @@ impl ManagedModelCandidates {
         draft_source: &SpeculativeDraftSource,
         method: &SpeculativeMethod,
     ) -> Option<DrafterCandidate> {
-        let (drafter, size_bytes, on_this_computer) = match draft_source {
-            SpeculativeDraftSource::Embedded => (None, 0, true),
+        let (drafter, size_bytes, on_this_computer, reference) = match draft_source {
+            SpeculativeDraftSource::Embedded => (None, 0, true, DrafterReference::Embedded),
             SpeculativeDraftSource::Separate { draft } => {
                 // Only reuse virtual in-memory `ReleaseBundleHeaders` paths when the target is
                 // also a bundle package (so `assess` routes both through `prepare_bundle_cached`);
@@ -3465,9 +3479,7 @@ impl ManagedModelCandidates {
                         }
                     }
                 };
-                let reference = DrafterReference::Catalog {
-                    model_id: matched.model_id.clone(),
-                };
+                let reference = catalog_draft_reference(&matched.model)?;
                 let content = match target.reach {
                     Reach::Local => self.enrichment.drafter_content(&reference),
                     Reach::Hub => self.learn_drafter_content(&reference).await,
@@ -3476,7 +3488,7 @@ impl ManagedModelCandidates {
                     || content
                         .or_else(|| DrafterContent::of_package(draft))
                         .is_some_and(|content| self.models().has_installed_content(&content));
-                (Some(material), package_bytes(draft), on_this_computer)
+                (Some(material), package_bytes(draft), on_this_computer, reference)
             }
         };
         let assessed = self
@@ -3487,11 +3499,9 @@ impl ManagedModelCandidates {
         let verdict = verdict_of(&assessed.profile);
         let trained_for = format!("Trained for {}", matched.model.display_name);
         let mut candidate = DrafterCandidate {
-            category: DrafterCategory::CatalogDrafter,
+            category: DrafterCategory::CuratedDrafter,
             automatic: false,
-            reference: DrafterReference::Catalog {
-                model_id: matched.model_id.clone(),
-            },
+            reference,
             name: catalog_drafter_name(method, &matched.model.display_name),
             label: match lineage {
                 DrafterLineage::Fingerprint => format!("Untested · {trained_for}"),
@@ -3784,25 +3794,41 @@ impl ManagedModelCandidates {
 
     // Candidate assessment and bundles --------------------------------------------------------
 
+    /// Finds the full catalog bundle matching a curated Hugging Face drafter reference so
+    /// Magnitude-published drafters resolve offline without a Hub round-trip.
+    fn curated_drafter_model_bundle(&self, reference: &DrafterReference) -> Option<ServableModelBundle> {
+        let DrafterReference::HuggingFace { .. } = reference else {
+            return None;
+        };
+        let key = reference_key(reference);
+        self.assessor
+            .release_catalog()
+            .catalog()
+            .models
+            .iter()
+            .find_map(|model| {
+                let candidate_ref = catalog_draft_reference(model)?;
+                (reference_key(&candidate_ref) == key)
+                    .then(|| model.configuration.bundle.clone())
+            })
+    }
+
     async fn candidate_drafter_material(
         &self,
         drafter: &CandidateDrafter,
     ) -> Result<Option<DrafterMaterial>, InventoryError> {
         match &drafter.reference {
             DrafterReference::Embedded => Ok(None),
-            DrafterReference::Catalog { model_id } => {
-                let matched = self
-                    .lineage
-                    .variant(model_id)
-                    .ok_or_else(|| InventoryError::NotFound(model_id.as_str().to_owned()))?;
-                self.drafter_material(matched.model.configuration.bundle.clone())
-                    .await
-            }
             DrafterReference::HuggingFace {
                 repository,
                 commit,
                 path,
             } => {
+                if let Some(bundle) = self.curated_drafter_model_bundle(&drafter.reference)
+                    && let Ok(Some(material)) = self.drafter_material(bundle).await
+                {
+                    return Ok(Some(material));
+                }
                 let snapshot = self.snapshot(repository.as_str(), commit).await?;
                 Ok(Some(
                     self.hugging_face_drafter(&snapshot, Path::new(path))
@@ -3848,22 +3874,6 @@ impl ManagedModelCandidates {
                 SpeculativeDraftSource::Embedded,
                 SpeculativeMethod::Mtp,
             ))),
-            DrafterReference::Catalog { model_id } => {
-                let matched = self
-                    .lineage
-                    .variant(model_id)
-                    .ok_or_else(|| InventoryError::NotFound(model_id.as_str().to_owned()))?;
-                match matched.model.configuration.bundle {
-                    ServableModelBundle::SpeculativeDecoding {
-                        draft_source,
-                        method,
-                        ..
-                    } => Ok(Some((draft_source, method))),
-                    ServableModelBundle::Standalone { .. } => Err(InventoryError::InvalidRequest(
-                        format!("{} has no catalog drafter", model_id.as_str()),
-                    )),
-                }
-            }
             DrafterReference::HuggingFace { .. } => {
                 Ok(self.separate_drafter_package(&drafter.reference).await?.map(|draft| {
                     (
@@ -3876,33 +3886,22 @@ impl ManagedModelCandidates {
         }
     }
 
-    /// The downloadable package of a separate drafter: a catalog model's drafter package or a
-    /// Hugging Face file. Built-in heads and a file on this computer have none.
+    /// The downloadable package of a separate drafter: a curated or Hugging Face file. Built-in
+    /// heads and a file on this computer have none.
     async fn separate_drafter_package(
         &self,
         reference: &DrafterReference,
     ) -> Result<Option<ModelPackage>, InventoryError> {
         match reference {
             DrafterReference::Embedded | DrafterReference::Local { .. } => Ok(None),
-            DrafterReference::Catalog { model_id } => {
-                let matched = self
-                    .lineage
-                    .variant(model_id)
-                    .ok_or_else(|| InventoryError::NotFound(model_id.as_str().to_owned()))?;
-                Ok(match matched.model.configuration.bundle {
-                    ServableModelBundle::SpeculativeDecoding {
-                        draft_source: SpeculativeDraftSource::Separate { draft },
-                        ..
-                    } => Some(draft),
-                    ServableModelBundle::SpeculativeDecoding { .. }
-                    | ServableModelBundle::Standalone { .. } => None,
-                })
-            }
             DrafterReference::HuggingFace {
                 repository,
                 commit,
                 path,
             } => {
+                if let Some((_, draft)) = self.curated_drafter_bundle(reference) {
+                    return Ok(Some(draft));
+                }
                 let snapshot = self.snapshot(repository.as_str(), commit).await?;
                 Ok(Some(
                     self.hugging_face_package(&snapshot, &[PathBuf::from(path)], None)
@@ -3914,7 +3913,7 @@ impl ManagedModelCandidates {
 }
 
 /// How the "different drafter" input names a drafter file, so a configured reference is checked
-/// as one; catalog drafters and built-in heads are listed by themselves.
+/// as one; built-in heads are listed by themselves.
 fn drafter_input(reference: &DrafterReference) -> Option<String> {
     match reference {
         DrafterReference::Local { path } => path.to_str().map(str::to_owned),
@@ -3923,7 +3922,7 @@ fn drafter_input(reference: &DrafterReference) -> Option<String> {
             commit,
             path,
         } => Some(format!("{}@{commit}:{path}", repository.as_str())),
-        DrafterReference::Catalog { .. } | DrafterReference::Embedded => None,
+        DrafterReference::Embedded => None,
     }
 }
 
@@ -4065,11 +4064,11 @@ impl ManagedModelCandidates {
     }
 }
 
-impl CustomModelAcquisition for ManagedModelCandidates {
+impl ModelAcquisition for ManagedModelCandidates {
     fn bundle(
         &self,
         model_id: ModelId,
-        part: Option<CustomModelPart>,
+        part: Option<LocalModelPart>,
     ) -> BoxFuture<'_, Result<Option<ServableModelBundle>, InventoryError>> {
         Box::pin(async move {
             let configuration = self.local.configuration().await?;
@@ -4078,28 +4077,141 @@ impl CustomModelAcquisition for ManagedModelCandidates {
                 .iter()
                 .find(|attachment| attachment.model_id == model_id)
                 .map_or(DrafterChoice::Auto, |attachment| attachment.drafter.clone());
-            let added = configuration
+            let mut added = configuration
                 .added
                 .iter()
-                .find(|added| added.model_id() == model_id);
+                .find(|added| added.model_id() == model_id)
+                .cloned();
+            if added.is_none()
+                && let Ok(listed) = self.local.list_local().await
+                && let Some(local) = listed
+                    .models
+                    .iter()
+                    .chain(&listed.hidden)
+                    .find(|model| model.model_id == model_id)
+                && let LocalModelOrigin::Added { repository, commit } = &local.origin
+                && let ParsedModelId::HuggingFace {
+                    artifact_selector, ..
+                } = model_id.parsed()
+            {
+                added = Some(AddedModel {
+                    repository: repository.clone(),
+                    path: artifact_selector,
+                    revision: commit.clone(),
+                    projector: local
+                        .projector
+                        .as_ref()
+                        .and_then(|p| p.path.file_name())
+                        .map(|n| n.to_string_lossy().into_owned()),
+                });
+            }
             let not_added =
                 || InventoryError::NotFound(format!("{model_id} is not a model added from Hugging Face"));
             match part {
                 None => {
-                    let added = added.ok_or_else(not_added)?;
+                    let added = added.as_ref().ok_or_else(not_added)?;
+                    // Fast path for exact Explore variants at their locked revision on Auto:
+                    // reuse the verified locked package definition (respecting drafter_withheld).
+                    if choice == DrafterChoice::Auto
+                        && let Some(matched) = self.lineage.variant(&model_id)
+                    {
+                        let locked = &matched.model.configuration.bundle;
+                        let target = magnitude_service_models::lineage::catalog_target(
+                            &matched.model,
+                        );
+                        if matches!(
+                            &target.source,
+                            ModelPackageSource::HuggingFace {
+                                repository,
+                                revision,
+                            } if repository.eq_ignore_ascii_case(added.repository.as_str())
+                                && revision == &added.revision
+                        ) {
+                            let withheld = self
+                                .resolver
+                                .get()
+                                .is_some_and(|r| r.model_drafter_withheld(&model_id));
+                            let bundle = if withheld {
+                                ServableModelBundle::Standalone {
+                                    package: target.clone(),
+                                }
+                            } else {
+                                locked.clone()
+                            };
+                            return Ok(Some(bundle));
+                        }
+                    }
                     self.added_bundle(added, added.revision.clone(), &choice)
                         .await
                         .map(Some)
                 }
-                Some(CustomModelPart::Update) => self
-                    .update_bundle(added.ok_or_else(not_added)?, &choice)
+                Some(LocalModelPart::Projector) => {
+                    if let Some(matched) = self.lineage.variant(&model_id) {
+                        let target = magnitude_service_models::lineage::catalog_target(
+                            &matched.model,
+                        );
+                        if let Some(projector) = target
+                            .files
+                            .iter()
+                            .find(|file| file.role == ModelFileRole::Projector)
+                        {
+                            let files = vec![projector.clone()];
+                            let package = ModelPackage {
+                                id: magnitude_service_models::canonical_package_id(&files, &[]),
+                                source: target.source.clone(),
+                                files,
+                                relationships: Vec::new(),
+                                properties: target.properties.clone(),
+                            };
+                            return Ok(Some(ServableModelBundle::Standalone { package }));
+                        }
+                    }
+                    let added = added.as_ref().ok_or_else(not_added)?;
+                    let Some(projector_path) = &added.projector else {
+                        return Ok(None);
+                    };
+                    let bundle = self
+                        .added_bundle(added, added.revision.clone(), &DrafterChoice::None)
+                        .await?;
+                    let target = match bundle {
+                        ServableModelBundle::Standalone { package }
+                        | ServableModelBundle::SpeculativeDecoding { target: package, .. } => {
+                            package
+                        }
+                    };
+                    let Some(projector) = target
+                        .files
+                        .iter()
+                        .find(|file| {
+                            file.role == ModelFileRole::Projector
+                                && file.path.to_string_lossy() == *projector_path
+                        })
+                        .or_else(|| {
+                            target
+                                .files
+                                .iter()
+                                .find(|file| file.role == ModelFileRole::Projector)
+                        })
+                    else {
+                        return Ok(None);
+                    };
+                    let files = vec![projector.clone()];
+                    let package = ModelPackage {
+                        id: magnitude_service_models::canonical_package_id(&files, &[]),
+                        source: target.source.clone(),
+                        files,
+                        relationships: Vec::new(),
+                        properties: target.properties.clone(),
+                    };
+                    Ok(Some(ServableModelBundle::Standalone { package }))
+                }
+                Some(LocalModelPart::Update) => self
+                    .update_bundle(added.as_ref().ok_or_else(not_added)?, &choice)
                     .await
                     .map(Some),
-                // The drafter the model's projection attaches when it is missing, so what a model
-                // shows as missing is always what this fetches.
-                Some(CustomModelPart::Drafter) => {
+                Some(LocalModelPart::Drafter) => {
                     let resolver = self.resolver.get().ok_or_else(|| {
-                        InventoryError::NotReady("custom models are not ready yet".to_owned())
+                        InventoryError::NotReady("local models are not ready yet".to_owned())
                     })?;
                     let Some(reference) = resolver.custom_model_fetched_drafter(&model_id)? else {
                         return Ok(None);
@@ -4291,6 +4403,7 @@ enum CandidateHeaderSource {
     Stored {
         store: Arc<ManagedModelStore>,
         known: BTreeMap<PathBuf, String>,
+        release: Option<magnitude_service_models::ReleaseBundleHeaders>,
     },
 }
 
@@ -4303,9 +4416,11 @@ impl CandidateHeaderSource {
         match self {
             Self::Release(headers) => ModelAssessor::prepare_from_headers(paths, &headers, structure),
             Self::Files => ModelAssessor::prepare_from_headers(paths, &FileHeaders, structure),
-            Self::Stored { store, known } => StoredHeaders::read(&store, known, |headers| {
-                ModelAssessor::prepare_from_headers(paths, headers, structure)
-            }),
+            Self::Stored { store, known, release } => {
+                StoredHeaders::read(&store, known, release, |headers| {
+                    ModelAssessor::prepare_from_headers(paths, headers, structure)
+                })
+            }
         }
     }
 }
@@ -4579,14 +4694,13 @@ fn reference_key(reference: &DrafterReference) -> String {
             path,
         } => format!("hf:{}@{commit}/{path}", repository.as_str().to_lowercase()),
         DrafterReference::Local { path } => format!("local:{}", path.display()),
-        DrafterReference::Catalog { model_id } => format!("catalog:{}", model_id.as_str()),
         DrafterReference::Embedded => "embedded".to_owned(),
     }
 }
 
 /// The catalog drafter's file as a Hugging Face reference.
 fn catalog_draft_reference(
-    model: &magnitude_service_contracts::models::RecommendableModel,
+    model: &magnitude_service_models::RecommendableModel,
 ) -> Option<DrafterReference> {
     let ServableModelBundle::SpeculativeDecoding {
         draft_source: SpeculativeDraftSource::Separate { draft },
@@ -4618,7 +4732,7 @@ fn catalog_draft_reference(
 /// The catalog drafter's file as a Hugging Face reference key, so the same file found elsewhere
 /// is not listed twice.
 fn catalog_draft_key(
-    model: &magnitude_service_contracts::models::RecommendableModel,
+    model: &magnitude_service_models::RecommendableModel,
 ) -> Option<String> {
     catalog_draft_reference(model).map(|reference| reference_key(&reference))
 }
@@ -4968,7 +5082,6 @@ struct AssessedVersion<'a> {
     group: &'a ClassifiedGroup,
     assessment: Option<CachedModelAssessment>,
     model_id: ModelId,
-    catalog_model: Option<ModelId>,
     on_this_computer: Option<ModelId>,
     drafter: Option<DrafterCandidate>,
 }
@@ -4994,14 +5107,14 @@ fn hugging_face_model_id(repository: &str, group: &GgufGroup) -> Option<ModelId>
 /// repository read offline is offered only that repository's flat files; any other model, its
 /// own folder.
 fn drafter_folder(
-    origin: &CustomModelOrigin,
+    origin: &LocalModelOrigin,
     repository: Option<&str>,
     snapshot_read: bool,
     parent: Option<&Path>,
 ) -> Option<DrafterFolder> {
     let path = parent?.to_path_buf();
     match (origin, repository) {
-        (CustomModelOrigin::Added { .. }, _) => None,
+        (LocalModelOrigin::Added { .. }, _) => None,
         (_, Some(_)) if snapshot_read => None,
         (_, Some(repository)) => {
             let (owner, name) = repository.split_once('/')?;
@@ -5040,7 +5153,7 @@ fn assessment_evidence(
 /// sizes wherever they are.
 fn on_this_computer(
     store: &ManagedModelStore,
-    custom: &[CustomModel],
+    custom: &[LocalModel],
     hugging_face: Option<(&ModelId, &str)>,
     classified: &ClassifiedGroup,
     root: Option<&Path>,
@@ -5065,7 +5178,7 @@ fn on_this_computer(
     let listed = || {
         custom
             .iter()
-            .filter(|model| !matches!(model.state, CustomModelState::NotInstalled))
+            .filter(|model| !matches!(model.state, LocalModelState::NotInstalled))
     };
     // A model this version is by identity or location wins over one that merely has its bytes,
     // so a file is never answered with a same-header twin.
@@ -5087,15 +5200,15 @@ fn on_this_computer(
 }
 
 /// The repository commit a listed model is known to be at: an added model's.
-fn known_commit(model: &CustomModel) -> Option<&str> {
+fn known_commit(model: &LocalModel) -> Option<&str> {
     match &model.origin {
-        CustomModelOrigin::Added { commit, .. } => Some(commit),
-        CustomModelOrigin::Found { .. } => None,
+        LocalModelOrigin::Added { commit, .. } => Some(commit),
+        LocalModelOrigin::Found { .. } => None,
     }
 }
 
 /// The listed model found at exactly these files.
-fn listed_at(custom: &[CustomModel], group: &GgufGroup, root: &Path) -> Option<ModelId> {
+fn listed_at(custom: &[LocalModel], group: &GgufGroup, root: &Path) -> Option<ModelId> {
     let paths = group
         .files
         .iter()
@@ -5103,7 +5216,7 @@ fn listed_at(custom: &[CustomModel], group: &GgufGroup, root: &Path) -> Option<M
         .collect::<BTreeSet<_>>();
     custom
         .iter()
-        .filter(|model| !matches!(model.state, CustomModelState::NotInstalled))
+        .filter(|model| !matches!(model.state, LocalModelState::NotInstalled))
         .find(|model| model.files.iter().any(|file| paths.contains(&file.path)))
         .map(|model| model.model_id.clone())
 }
@@ -5113,7 +5226,7 @@ fn listed_at(custom: &[CustomModel], group: &GgufGroup, root: &Path) -> Option<M
 /// whose weights can't be sampled. Files are read only for a model whose sizes already match.
 fn same_bytes(
     store: &ManagedModelStore,
-    model: &CustomModel,
+    model: &LocalModel,
     group: &GgufGroup,
     header_digest: &str,
     local_digest: Option<&str>,
@@ -5202,7 +5315,6 @@ fn candidate_versions(
                 },
                 assessment: version.assessment.map(|assessment| assessment.profile),
                 recommended: Some(index) == recommended,
-                catalog_model: version.catalog_model,
                 on_this_computer: version.on_this_computer,
                 drafter: version.drafter,
             }
@@ -5578,7 +5690,7 @@ fn read_cached_in_store<T>(
     digest: &str,
     read: impl Fn(&Directory) -> Option<T>,
 ) -> Option<T> {
-    StoredHeaders::read(store, BTreeMap::new(), |headers| {
+    StoredHeaders::read(store, BTreeMap::new(), None, |headers| {
         let directory = magnitude_service_models::gguf::known_tensors(headers.cached(digest)?);
         read(&directory.ok()?)
     })
@@ -6012,7 +6124,7 @@ mod tests {
         use SpeculativeMethod::{DFlash2, Mtp};
         let ordered = in_choice_order(vec![
             candidate(DrafterCategory::BuiltIn, Some(Mtp), 0, "heads"),
-            candidate(DrafterCategory::CatalogDrafter, Some(DFlash2), 1, "catalog"),
+            candidate(DrafterCategory::CuratedDrafter, Some(DFlash2), 1, "catalog"),
             candidate(DrafterCategory::NextToModel, Some(Mtp), 9, "mtp-file"),
         ]);
         assert_eq!(names(&ordered), ["mtp-file", "catalog", "heads"]);
@@ -6024,7 +6136,7 @@ mod tests {
         use SpeculativeMethod::{DFlash, Mtp};
         let catalog = in_choice_order(vec![
             candidate(DrafterCategory::BuiltIn, Some(Mtp), 0, "heads"),
-            candidate(DrafterCategory::CatalogDrafter, Some(DFlash), 9, "catalog"),
+            candidate(DrafterCategory::CuratedDrafter, Some(DFlash), 9, "catalog"),
         ]);
         assert_eq!(recommended(catalog).unwrap().name, "catalog");
         let built_in = in_choice_order(vec![candidate(
@@ -6041,7 +6153,7 @@ mod tests {
         use SpeculativeMethod::Mtp;
         let ordered = in_choice_order(vec![
             candidate(DrafterCategory::NextToModel, None, 1, "rejected-repository"),
-            candidate(DrafterCategory::CatalogDrafter, None, 1, "rejected-catalog"),
+            candidate(DrafterCategory::CuratedDrafter, None, 1, "rejected-catalog"),
             candidate(DrafterCategory::Other, Some(Mtp), 1, "entered"),
         ]);
         assert_eq!(recommended(ordered.clone()), None);
@@ -6068,11 +6180,9 @@ mod tests {
 
     #[test]
     fn candidate_enrichment_keeps_a_single_entry_per_model() {
-        let base = magnitude_service_contracts::models::CatalogBaseId::new("enrichment-model")
-            .expect("catalog base ID");
-        let variant = magnitude_service_contracts::models::CatalogVariantId::new("gguf:q4")
-            .expect("catalog variant ID");
-        let model_id = ModelId::catalog(&base, &variant);
+        let model_id: ModelId = "hf:test/enrichment-model/enrichment-model-q4.gguf"
+            .parse()
+            .expect("model ID");
         let enrichment = CandidateEnrichment::default();
         let first = CustomModelEnrichmentResult {
             license: Some("apache-2.0".to_owned()),
@@ -6141,11 +6251,9 @@ mod tests {
     /// fingerprint) to offer a cross-generation drafter.
     #[test]
     fn explicit_weight_lineage_rejection_does_not_fall_back_to_shape_variant() {
-        let base = magnitude_service_contracts::models::CatalogBaseId::new("qwen35-35b-a3b")
-            .expect("catalog base ID");
-        let variant = magnitude_service_contracts::models::CatalogVariantId::new("gguf:q4")
-            .expect("catalog variant ID");
-        let qwen35 = ModelId::catalog(&base, &variant);
+        let qwen35: ModelId = "hf:unsloth/Qwen3.5-35B-A3B-GGUF/Qwen3.5-35B-A3B-Q4.gguf"
+            .parse()
+            .expect("model ID");
 
         let qwen35_fp = ModelFingerprint {
             architecture: "qwen35moe".to_owned(),

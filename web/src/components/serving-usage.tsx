@@ -5,7 +5,7 @@ import { pageLayout } from "./page-layout"
 import { useState } from "react"
 import { Result, useAtomValue } from "@effect-atom/atom-react"
 import { Option } from "effect"
-import { ServingModelId, type ServingUsageSnapshot } from "@magnitudedev/sdk"
+import { localModelAliases, ServingModelId, type ServingUsageSnapshot } from "@magnitudedev/sdk"
 import { useAgentClient, useLocalModels, formatLocalModelDisplayName } from "@magnitudedev/client-common"
 import { GaugeIcon, TimerIcon, ArrowDownIcon, ArrowUpIcon, StackIcon, InfoIcon, ArrowsLeftRightIcon } from "@phosphor-icons/react"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select"
@@ -20,7 +20,12 @@ export function ServingUsage() {
   const client = useAgentClient()
   const result = useAtomValue(client.Models.GetServingUsage({ period, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, model: model ? Option.some(ServingModelId.make(model)) : Option.none() })).result
   const catalog = useLocalModels()
-  const names = Result.isSuccess(catalog) ? new Map(catalog.value.models.map(model => [String(model.modelId), formatLocalModelDisplayName(model)])) : new Map<string, string>()
+  const names = Result.isSuccess(catalog)
+    ? new Map(catalog.value.models.flatMap(model => {
+        const display = formatLocalModelDisplayName(model)
+        return [[String(model.modelId), display] as const, ...localModelAliases(model).map(alias => [String(alias), display] as const)]
+      }))
+    : new Map<string, string>()
   const snapshot = Result.isSuccess(result) ? result.value : null
   return <section aria-label="Local usage" className="mt-6 space-y-6">
     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -41,10 +46,19 @@ export function ServingUsage() {
         </div>
       </div>
     </div>
-    {snapshot?._tag === "Available" ? <UsageActivity days={snapshot.dailyActivity} /> : Result.isInitial(result) ? <UsageActivity days={null} /> : null}
-    <div className="space-y-6 border-t border-slate-200 pt-6 dark:border-slate-750">
-      {snapshot?._tag === "Available" ? <UsageFigures usage={snapshot} /> : Result.isInitial(result) ? <LoadingRegion label="Loading usage"><div className="space-y-6"><UsageFigures usage={null} /></div></LoadingRegion> : <ErrorNotice title="Couldn’t load usage history" description="Usage information is unavailable right now. This does not mean there has been no activity." />}
-    </div>
+    {snapshot?._tag === "Available" ? <>
+      <UsageActivity days={snapshot.dailyActivity} />
+      <div className="space-y-6 border-t border-slate-200 pt-6 dark:border-slate-750">
+        <UsageFigures usage={snapshot} />
+      </div>
+    </> : Result.isInitial(result) ? <LoadingRegion label="Loading usage" pulse innerClassName="space-y-6">
+      <UsageActivity days={null} />
+      <div className="space-y-6 border-t border-slate-200 pt-6 dark:border-slate-750">
+        <UsageFigures usage={null} />
+      </div>
+    </LoadingRegion> : <div className="space-y-6 border-t border-slate-200 pt-6 dark:border-slate-750">
+      <ErrorNotice title="Couldn’t load usage history" description="Usage information is unavailable right now. This does not mean there has been no activity." />
+    </div>}
   </section>
 }
 export function UsageFigures({ usage }: { usage: Extract<ServingUsageSnapshot, { _tag: "Available" }> | null }) {

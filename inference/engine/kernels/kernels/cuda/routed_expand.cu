@@ -27,20 +27,26 @@ using Pro = projection::Plain<ELEMENT_OF(SEISMIC_ELEMENT_A), projection::AllRows
 using Epi = projection::SiluMul<ELEMENT_OF(SEISMIC_ELEMENT_A)>;
 
 // The rows the routed and the shared experts read: the normalized rows, or
-// where their weights take NVFP4 operands the rows the stage launch formed.
-constexpr bool ROUTED_NVFP4 =
-    projection::OperandRecipe<packets::W0_OPERANDS_NVFP4, packets::W1_OPERANDS_NVFP4>::NVFP4;
-constexpr bool SHARED_NVFP4 =
-    projection::OperandRecipe<packets::W2_OPERANDS_NVFP4, packets::W3_OPERANDS_NVFP4>::NVFP4;
-#define ROWS_OF(NVFP4) ((NVFP4) ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS) : SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED))
-#define STRIDE_OF(NVFP4) ((NVFP4) ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0)
+// where their weights take quantized operands the rows the stage launch formed.
+constexpr int ROUTED_RECIPE =
+    projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE>::RECIPE;
+constexpr int SHARED_RECIPE =
+    projection::OperandRecipe<packets::W2_OPERAND_RECIPE, packets::W3_OPERAND_RECIPE>::RECIPE;
+static_assert(ROUTED_RECIPE == 0 || SHARED_RECIPE == 0 || ROUTED_RECIPE == SHARED_RECIPE,
+              "routed and shared experts with non-default operand recipes must share the same recipe");
+constexpr bool ROUTED_NVFP4 = ROUTED_RECIPE != 0;
+constexpr bool SHARED_NVFP4 = SHARED_RECIPE != 0;
+constexpr int STAGE_RECIPE = ROUTED_RECIPE != 0 ? ROUTED_RECIPE : SHARED_RECIPE;
+#define ROWS_OF(STAGED) ((STAGED) ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS) : SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED))
+#define STRIDE_OF(STAGED) ((STAGED) ? SEISMIC_DIM_H : SEISMIC_NORMALIZED_STRIDE_0)
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPAND_STAGE
-// Each normalized row as NVFP4 operands, once for every expert.
+// Each normalized row as quantized operands, once for every expert.
 __global__ void routed_expand_stage(SEISMIC_KERNEL_PARAMS) {
     seismic_dependency_start();
-    projection::form_row(projection::Nvfp4Rows<Pro>{Pro{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
-                                                        SEISMIC_NORMALIZED_STRIDE_0, projection::AllRows{}}},
+    projection::form_row(projection::Operands<STAGE_RECIPE, Pro>{Pro{SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
+                                                                     SEISMIC_NORMALIZED_STRIDE_0,
+                                                                     projection::AllRows{}}},
                          blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS));
 }
 #endif
@@ -65,13 +71,19 @@ __global__ void routed_expand_stage(SEISMIC_KERNEL_PARAMS) {
         const Epi epi{SEISMIC_RESULT_1_OUT, SEISMIC_RESULT_1_STRIDE_0};                                     \
         const auto gate = KERNEL_W2_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_GATE));                            \
         const auto up = KERNEL_W3_AT(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_UP));                                \
-        if (SEISMIC_DIM_M == 1)                                                                             \
-            projection::gemv_segment_ready<Shape>(shared, projection::shared_row_after_dependency(pro, SEISMIC_DIM_H), \
-                                                  1u, SEISMIC_DIM_H / 64, group, SEISMIC_DIM_S, gate, up, epi); \
-        else                                                                                                \
+        if constexpr (Shape::NB == 1) {                                                                     \
+            if (SEISMIC_DIM_M == 1)                                                                         \
+                projection::gemv_segment_ready<Shape>(shared, projection::shared_row_after_dependency(pro, SEISMIC_DIM_H), \
+                                                      1u, SEISMIC_DIM_H / 64, group, SEISMIC_DIM_S, gate, up, epi); \
+            else                                                                                            \
+                projection::gemv_segment_ready<Shape>(shared, projection::after_dependency(pro),            \
+                                                      (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_H / 64, group,   \
+                                                      SEISMIC_DIM_S, gate, up, epi);                        \
+        } else {                                                                                            \
             projection::gemv_segment_ready<Shape>(shared, projection::after_dependency(pro),                \
                                                   (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_H / 64, group,       \
                                                   SEISMIC_DIM_S, gate, up, epi);                            \
+        }                                                                                                   \
     } while (0)
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPAND_CHOICE
@@ -110,7 +122,7 @@ __global__ void routed_expand_choice(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #define ROUTED_EXPAND_GATHERED_BODY(NB)                                                                        \
-    using Shape = routed::DecodeGatheredShape<GATHER_TPW, KSPLIT, NB>;                                         \
+    using Shape = routed::DecodeGatheredShape<GATHER_TPW, GATHER_KSPLIT, NB>;                                  \
     using RoutedReaders = routed::DecodeReaders<packets::W0, packets::W1>;                                     \
     using SharedReaders = routed::DecodeReaders<packets::W2, packets::W3>;                                     \
     using Points = typename projection::PointsOf<typename routed::DecodeUnion<RoutedReaders, SharedReaders>::type>::type; \
@@ -143,7 +155,7 @@ __global__ void routed_expand_choice(SEISMIC_KERNEL_PARAMS) {
     SHARED_EXPERT(Shape, shared, group);
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPAND_GATHERED
-template <int KSPLIT, int GATHER_TPW>
+template <int GATHER_KSPLIT, int GATHER_TPW>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks<1, packets::W0, packets::W1, packets::W2, packets::W3>())
 __global__ void routed_expand_gathered(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPAND_GATHERED_BODY(1)
@@ -151,7 +163,7 @@ __global__ void routed_expand_gathered(SEISMIC_KERNEL_PARAMS) {
 #endif
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPAND_GATHERED16
-template <int KSPLIT, int GATHER_TPW>
+template <int GATHER_KSPLIT, int GATHER_TPW>
 __launch_bounds__(routed::DECODE_THREADS, routed::decode_min_blocks<routed::DECODE_BATCHES, packets::W0, packets::W1, packets::W2, packets::W3>())
 __global__ void routed_expand_gathered16(SEISMIC_KERNEL_PARAMS) {
     ROUTED_EXPAND_GATHERED_BODY(routed::DECODE_BATCHES)

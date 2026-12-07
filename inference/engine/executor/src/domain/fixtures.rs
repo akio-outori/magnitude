@@ -332,6 +332,7 @@ pub fn fixture_on(
 pub fn limits(rows: usize, chain_capacity: usize, lookahead: bool) -> ResourceLimits {
     ResourceLimits {
         max_launch_rows: rows,
+        max_prefill_rows: rows,
         max_launch_slots: 2,
         max_selected_rows: 2,
         max_drafting_slots: 2,
@@ -529,7 +530,7 @@ fn fixture_over_with_state_block_granules(
         history: pool.clone(),
         recurrent: recurrent_pool,
     };
-    let scratch = crate::memory::ClaimDemand { device: execution.resources().bytes().scratch, ..Default::default() };
+    let scratch = execution.resources().scratch_demand().unwrap();
     let arena = crate::memory::ledger::CommittedKind::Arena;
     let resources = fixture_charged(&device, &ledgers, &mut recorded, arena, scratch, |charges| {
         ResourceAllocator::allocate(
@@ -618,6 +619,20 @@ pub fn opening_rows<F: ProgramFamily>(domain: &ExecutorDomain<F>, rows: u64) -> 
 /// The rows `request`'s reservation holds, none where it holds none.
 pub fn reservation_rows<F: ProgramFamily>(domain: &ExecutorDomain<F>, request: RequestId) -> Option<u64> {
     domain.resident(request).map(|resident| resident.claim.rows())
+}
+
+/// Switch `domain`'s ledger scope to strict production ownership checking
+/// (`Changes::strict`) and attach a claimed boundary `FeatureRef` to `request`,
+/// matching `ExecutorDomain::allocate_boundary` for MTP/DFlash models so
+/// `domain.resume_state(request)` carries an `OwnedTensor` with live ledger
+/// claims.
+pub fn strict_claimed_boundary(domain: &mut ExecutorDomain<TestFamily>, request: RequestId) {
+    domain.resources.ledgers().changes().strict();
+    let boundary = domain.allocate_boundary().expect("boundary allocation fits");
+    domain
+        .resident_mut(request)
+        .expect("request is resident")
+        .boundary = Some(boundary);
 }
 
 /// `make`, an allocation a load makes as it starts, under its claim of
@@ -817,6 +832,13 @@ pub fn shrink_settled<F: ProgramFamily>(domain: &mut ExecutorDomain<F>, bindings
         },
         super::state::SlotRelease::None | super::state::SlotRelease::Running => 0,
     };
+    // The state pools return their blocks once the fences pinning them
+    // signal: at once where nothing is in flight (CPU), later on a GPU.
+    // Settled is once every one is returned and dropped to the driver.
+    while domain.releasing_slots() || domain.state_pools().any(|pool| pool.owed() > 0 || pool.releasing()) {
+        domain.advance_state_pool_release();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     shrunk.state.returned + slots
 }
 
@@ -1215,6 +1237,10 @@ pub struct FakeBank {
     /// What its slots above the floor hold on the domain's ledger, as the
     /// served bank's cache does.
     cache: Arc<crate::experts::cache::BankCache>,
+    /// What its one-slot floor holds on the domain's ledger
+    /// (`CommittedKind::BankFloor`), matching `ServedBank::new` so the floor
+    /// slot is never miscounted as `PoolClass::Records` `CacheKind::Spare`.
+    floor: std::sync::OnceLock<crate::memory::ledger::Claim>,
     /// The pool entries of the stores its host tier's slots lie in, which
     /// it charges their bytes as the backend charges a pool's blocks
     /// ([`Self::hold_cache`]).
@@ -1282,7 +1308,7 @@ impl crate::memory::ledger::CacheReclaimer for FakeBankReclaimer {
                     let returned = self
                         .slots
                         .pool()
-                        .return_freed(drop_slots * row)
+                        .return_freed_sync(drop_slots * row)
                         .map_err(|error| ReclaimError::Invariant(error.to_string()))?;
                     cache.fit(crate::BankHolding::Experts, to.saturating_sub(1) * row);
                     Ok(returned)
@@ -1315,6 +1341,7 @@ impl FakeBank {
         for tier in [crate::planning::BankTier::Bank, crate::planning::BankTier::Host] {
             cache.set_reclaimer(
                 tier,
+                seismic::StoreIdentity::HostRam,
                 Arc::new(FakeBankReclaimer {
                     slots: Arc::clone(&slots),
                     host: Arc::clone(&host),
@@ -1338,6 +1365,7 @@ impl FakeBank {
             tier_copy: std::sync::Mutex::new(None),
             covers: std::sync::atomic::AtomicU64::new(1),
             cache,
+            floor: std::sync::OnceLock::new(),
             pools: std::sync::OnceLock::new(),
             decided: std::sync::Mutex::new(Vec::new()),
             discarded: std::sync::Mutex::new(Vec::new()),
@@ -1357,6 +1385,19 @@ impl FakeBank {
         committed: u64,
     ) {
         let ledger = ledgers.of(crate::planning::BankTier::Bank);
+        // Each tier reclaims in the store its ledger keeps.
+        for tier in [crate::planning::BankTier::Bank, crate::planning::BankTier::Host] {
+            self.cache.set_reclaimer(
+                tier,
+                ledgers.of(tier).store(),
+                Arc::new(FakeBankReclaimer {
+                    slots: Arc::clone(&self.slots),
+                    host: Arc::clone(&self.host),
+                    cache: Arc::downgrade(&self.cache),
+                    tier,
+                }),
+            );
+        }
         // A host tier's slots are charged to its store's pool entry: the
         // device store's own on unified memory.
         let mut pools = vec![device_pool];
@@ -1367,12 +1408,18 @@ impl FakeBank {
         ledger
             .change(|_| (0..committed).try_for_each(|_| self.slots.add_slab(seismic::SlabFill::Unwritten).map(drop)))
             .expect("the fixture's ledger holds its bank");
+        if committed > 0 {
+            let floor = ledger
+                .change(|keeping| ledger.claim(&keeping.claims(), crate::memory::ledger::Need::BankFloor { bytes: self.row() }))
+                .expect("the fixture's ledger holds its bank floor");
+            assert!(self.floor.set(floor).is_ok(), "invariant violated: a fake bank holds its floor twice");
+        }
         let above = committed.saturating_sub(1) * self.row();
         let cache = ledger
             .cache(
                 crate::memory::ledger::CacheKind::Bank,
                 above,
-                self.cache.reclaim_for(crate::BankHolding::Experts),
+                self.cache.reclaim_for(crate::BankHolding::Experts, &ledger.store()),
             )
             .expect("the fixture's ledger holds its bank");
         self.cache.hold(crate::BankHolding::Experts, cache);
@@ -1406,6 +1453,17 @@ impl FakeBank {
     /// `steps` of the bank's run from now.
     pub fn running_steps(&self, steps: usize) {
         self.steps.store(steps, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Wait until every block the bank's pool returned has dropped to the
+    /// driver: a GPU drops each once the flight that read it ends, after the
+    /// shrink that returned it reported (`seismic::Pool::releasing`); a CPU
+    /// at once.
+    pub fn settle(&self) {
+        let pool = self.slots.pool();
+        while pool.releasing() || pool.owed() > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     /// Take an installed shrink's release now, as the bank's resize thread
@@ -1609,8 +1667,10 @@ impl ElasticBank for FakeBank {
         let mut targets = vec![HoldingTarget {
             holding: crate::BankHolding::Experts,
             tier: crate::planning::BankTier::Bank,
+            continues: None,
             at,
             owed: self.cache.owed(crate::BankHolding::Experts, at.saturating_sub(1) * unit),
+            prefill_reserve: 0,
             shape: BankShape::new(unit, 1, rows, rows),
             charge: Box::new(move |slots| slots * unit),
         }];
@@ -1618,8 +1678,10 @@ impl ElasticBank for FakeBank {
             targets.push(HoldingTarget {
                 holding: crate::BankHolding::Host,
                 tier: crate::planning::BankTier::Host,
+                continues: None,
                 at: self.host.load(std::sync::atomic::Ordering::Relaxed),
                 owed: self.cache.owed(crate::BankHolding::Host, self.host.load(std::sync::atomic::Ordering::Relaxed)),
+                prefill_reserve: 0,
                 shape: BankShape::new(1, 0, self.host_ceiling, self.host_ceiling),
                 charge: Box::new(|slots| slots),
             });
@@ -1928,8 +1990,9 @@ impl ProgramFamily for TestFamily {
         self.in_gap().map_err(|detail| crate::resources::AllocationError::Plan(crate::error::InvariantError { context: "a group's places", detail }))
     }
 
-    fn release_group(&self, _quiet: super::Quiet) -> Result<(), String> {
-        self.in_gap()
+    fn release_group(&self, _quiet: super::Quiet) -> Result<Option<Box<dyn FnOnce() + Send>>, String> {
+        self.in_gap()?;
+        Ok(None)
     }
 
     fn prepared_program_bytes(&self) -> u64 {
@@ -1948,10 +2011,12 @@ impl ProgramFamily for TestFamily {
         _pressure: &dyn Fn(&dyn ElasticBank) -> Option<crate::domain::RunningPressure>,
     ) -> Result<Chain<Self::TargetSubmission>, crate::programs::ChainRefusal>
     {
-        // The fixture runs no kernels, so it plans no readout: a launch
-        // with rows demanding logits, features or a selection is refused
-        // here, before it runs, rather than finishing without them.
-        if chain.iter().any(|launch| !launch.batch().upload().out_rows.is_empty()) {
+        // The fixture runs no kernels, so it plans no readout for logits or
+        // selections; feature-only primed chunks with a boundary tensor return
+        // a standalone feature readout backed by that boundary tensor.
+        if chain.iter().any(|launch| {
+            !launch.batch().upload().out_rows.is_empty() && launch.boundary().is_none()
+        }) {
             let error = crate::SubmitError::Invariant(crate::InvariantError {
                 context: "controlled fixture",
                 detail: "the fixture plans no readout for a launch demanding outputs".into(),
@@ -1969,12 +2034,27 @@ impl ProgramFamily for TestFamily {
         let now = std::time::Instant::now();
         Ok(chain.map(|launch| {
             let (core, _) = launch.into_submission_parts();
+            let boundary = core.boundary().cloned();
+            let readout = (!core.batch().upload().out_rows.is_empty()).then(|| {
+                let tensor = boundary
+                    .as_ref()
+                    .and_then(|b| b.raw_tensor())
+                    .expect("feature-only controlled launch carries a boundary tensor");
+                crate::programs::TargetReadoutGraphResult {
+                    features: crate::resources::GraphOutputTensor::standalone(tensor),
+                    logits: None,
+                    selected: None,
+                    token_rows: None,
+                    window: 0,
+                    projected_output_rows: Vec::new(),
+                }
+            });
             self.submit(
                 core,
                 (),
                 crate::TargetOutput {
-                    boundary: None,
-                    readout: None,
+                    boundary,
+                    readout,
                     commits: crate::CommitSpan {
                         first: now,
                         last: now,
@@ -1983,17 +2063,31 @@ impl ProgramFamily for TestFamily {
                     stored_reads: STORED_READS
                         .with(|reads| std::mem::take(&mut *reads.borrow_mut())),
                     expert_step: EXPERT_STEPS.with(|steps| steps.borrow_mut().take()),
+                    retained: Vec::new(),
                     decode_reactor_banks: Vec::new(),
                     prompt_routes: None,
+                    cold_prep: false,
                 },
             )
         }))
     }
     fn submit_head(
         &mut self,
-        _: ValidatedHeadLaunch,
+        launch: ValidatedHeadLaunch,
     ) -> Result<Self::HeadSubmission, (crate::SubmitError, ValidatedHeadLaunch)> {
-        panic!("controlled fixture does not submit head work")
+        let (core, workspace, output) = launch.into_submission_parts();
+        let control = PendingControl::default();
+        control.resolve(Ok(()));
+        Ok(ControlledHeadSubmission::Work(PendingSubmission {
+            completion: PendingCompletion(control),
+            core,
+            workspace: (workspace, output),
+            output: crate::programs::HeadOutput {
+                selected: crate::programs::HeadSelected::Causal,
+                landed_reads: Vec::new(),
+                expert_steps: Vec::new(),
+            },
+        }))
     }
     fn submit_vision(
         &mut self,

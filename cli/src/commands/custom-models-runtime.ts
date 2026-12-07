@@ -1,11 +1,9 @@
 import {
   AutomaticModelLocationKindSchema,
-  CustomFormModelIdSchema,
   ModelIdSchema,
   ModelLocationSchema,
   Models,
   type AutomaticModelLocationKind,
-  type CustomFormModelId,
   type ModelId,
   type ModelLocation,
   type ModelLocationKind,
@@ -14,11 +12,9 @@ import {
 import { shownModelLocationPaths, unreadableModelLocationMessage } from "@magnitudedev/client-common"
 import { Effect, Option, Schema } from "effect"
 import { resolveDrafterChoice } from "./hugging-face-runtime"
-import { withClient, type CliModelsClient } from "./inference-client"
+import { withClient, withResolvedModelId, type CliModelsClient } from "./inference-client"
 import {
   absolutePath,
-  decodeCustomModelId,
-  decodeModelId,
   ModelCommandError,
   parseDrafterArgument,
   type DrafterArgument,
@@ -32,11 +28,8 @@ const requirePath = (input: string, what: string): Effect.Effect<string, ModelCo
     : Effect.succeed(absolutePath(trimmed))
 }
 
-export const catalogDrafterRefusal = (modelId: string): string =>
-  `${modelId} is a recommended model. Recommended models keep the drafter Magnitude ships with them; it changes only when you update with \`magnitude models pull ${modelId}\`.`
-
 export const SetDrafterResultSchema = Schema.extend(
-  Schema.Struct({ modelId: CustomFormModelIdSchema }),
+  Schema.Struct({ modelId: ModelIdSchema }),
   Models.setModelDrafter.successSchema,
 )
 export type SetDrafterResult = typeof SetDrafterResultSchema.Type
@@ -53,7 +46,7 @@ export const renderSetDrafter = (result: SetDrafterResult, requested: DrafterArg
   ].join("\n")),
 })
 
-export const setDrafter = (client: CliModelsClient, modelId: CustomFormModelId, argument: DrafterArgument) =>
+export const setDrafter = (client: CliModelsClient, modelId: ModelId, argument: DrafterArgument) =>
   Effect.gen(function* () {
     const drafter = yield* resolveDrafterChoice(client, { _tag: "Model", modelId }, argument)
     const result = yield* client.models.setModelDrafter({ modelId, drafter })
@@ -62,9 +55,8 @@ export const setDrafter = (client: CliModelsClient, modelId: CustomFormModelId, 
 
 export const setModelDrafter = (modelInput: string, drafterInput: string, options: JsonOption = {}) => commandEffect({
   effect: Effect.gen(function* () {
-    const modelId = yield* decodeCustomModelId(modelInput.trim(), catalogDrafterRefusal)
     const argument = yield* parseDrafterArgument(drafterInput)
-    const result = yield* withClient((client) => setDrafter(client, modelId, argument))
+    const result = yield* withResolvedModelId(modelInput, (client, modelId) => setDrafter(client, modelId, argument))
     return { result, requested: argument._tag }
   }),
   render: ({ result, requested }) => renderSetDrafter(result, requested),
@@ -74,17 +66,19 @@ export const setModelDrafter = (modelInput: string, drafterInput: string, option
 const ModelIdJsonSchema = Schema.Struct({ modelId: ModelIdSchema })
 const modelIdJson = jsonDocument(ModelIdJsonSchema, (modelId: ModelId) => ({ modelId }))
 
-/** Found models, including a catalog model whose files are only in an external location; the service refuses others. */
+/** Found models whose files are only in an external location; the service refuses others. */
 export const hideModel = (modelInput: string, options: JsonOption = {}) => commandEffect({
-  effect: decodeModelId(modelInput.trim()).pipe(Effect.flatMap((modelId) =>
-    withClient((client) => client.models.hideModel({ modelId }).pipe(Effect.as(modelId))))),
+  effect: withResolvedModelId(modelInput, (client, modelId) =>
+    client.models.hideModel({ modelId }).pipe(Effect.as(modelId)),
+  ),
   render: (modelId) => `Hid ${modelId} from Magnitude. Its files are untouched.\nUnhide it: magnitude models unhide ${modelId}\n`,
   json: asJson(options, modelIdJson),
 })
 
 export const unhideModel = (modelInput: string, options: JsonOption = {}) => commandEffect({
-  effect: decodeModelId(modelInput.trim()).pipe(Effect.flatMap((modelId) =>
-    withClient((client) => client.models.unhideModel({ modelId }).pipe(Effect.as(modelId))))),
+  effect: withResolvedModelId(modelInput, (client, modelId) =>
+    client.models.unhideModel({ modelId }).pipe(Effect.as(modelId)),
+  ),
   render: (modelId) => `${modelId} is visible in Magnitude again.\n`,
   json: asJson(options, modelIdJson),
 })

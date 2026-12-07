@@ -96,7 +96,7 @@ pub fn inspect_assistant(draft: &Directory, target: &ModelDefinition) -> Result<
     // attend one another does not bear on it.
     let window = window_geometry(&m, MediaRowAttention::Causal)?;
 
-    let mut b = Tensors::new(draft);
+    let mut b = Tensors::new(&m)?;
     let _ = m.vocab_size(decoder.vocabulary)?;
     let table = b.bind("token_embd.weight", &[decoder.vocabulary, width])?;
     let policy = match m.optional_integer("output.cluster_count")? {
@@ -173,12 +173,14 @@ pub fn inspect_assistant(draft: &Directory, target: &ModelDefinition) -> Result<
                         shape.rms(b.bind(&format!("{p}ffn_norm.weight"), &[width])?),
                     ),
                     op: dense(&mut b, &p, width, feed_forward[index])?,
+                    post_conv: None,
                     output: OutputForm::ScaledPostNorm {
                         norm: shape.rms(b.bind(&format!("{p}post_ffw_norm.weight"), &[width])?),
                         layer_scale: b.bind(&format!("{p}layer_output_scale.weight"), &[1])?,
                     },
                 },
             ],
+            transition: None,
         });
     }
     m.finish()?;

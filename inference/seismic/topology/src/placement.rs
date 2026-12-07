@@ -67,6 +67,13 @@ fn lies(kind: &KindReport) -> Lies {
     }
 }
 
+/// Whether `kind` lies in the device's own memory by its storage
+/// attributes (`Lies::Own`): a device-local heap that is no window, or the
+/// device's memory.
+pub(crate) fn lies_own(kind: &KindReport) -> bool {
+    lies(kind) == Lies::Own
+}
+
 /// Whether `kind` lies in a small host-visible device-local BAR window
 /// (`Lies::Window`), which counts as host RAM rather than the device's own
 /// memory.
@@ -135,4 +142,25 @@ pub fn place(
         first
     });
     placed.into_iter().map(|kind| kind.id).collect()
+}
+
+/// Whether `executor` on `topology` mirrors `Region::Upload` from pinned host
+/// memory into device-local VRAM (`Contract::DeviceOnly`) before GPU kernels
+/// read it: discrete CUDA GPUs (`BackendName::Cuda` whose `DeviceOnly` storage
+/// lies outside `HostRam`).
+pub fn mirrors_upload_to_device(
+    topology: &crate::DeviceTopology,
+    executor: &crate::Executor,
+) -> bool {
+    if executor.backend() != seismic_lang::registry::BackendName::Cuda {
+        return false;
+    }
+    let host_ram = topology.host_ram().id();
+    !executor.paths(Contract::DeviceOnly).iter().any(|id| {
+        topology
+            .access_path(*id)
+            .expect("placement belongs to its topology")
+            .store()
+            == host_ram
+    })
 }

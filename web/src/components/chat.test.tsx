@@ -54,7 +54,7 @@ describe("Chat presentation", () => {
     expect(html).toContain('aria-label="Copy code"')
     expect(html).toContain('class="hljs-keyword"')
     expect(html).toContain("38 tok/s")
-    expect(html).toContain("TTFT 0.25s")
+    expect(html).toContain("TTFT 0.24s")
     expect(html).toContain("20 tokens")
     expect(html).toContain("Retry response")
     expect(html).not.toContain("model logo")
@@ -63,7 +63,7 @@ describe("Chat presentation", () => {
 
   it("shows every measurement on one line under a finished response, with nothing to expand", () => {
     const html = renderToStaticMarkup(<ChatResponse response={response()} retry={() => {}} notify={() => {}} />)
-    expect(html).toContain(">Prefill 20 tokens at 400 tok/s (40 cached) · Decode 20 tokens at 38 tok/s · TTFT 0.25s · 1.0s total</p>")
+    expect(html).toContain(">Prefill 20 tokens at 400 tok/s (40 cached) · Decode 20 tokens at 38 tok/s · TTFT 0.24s · 0.74s total</p>")
     expect(html).not.toContain("Response metrics")
     expect(html).not.toContain('aria-expanded="')
     expect(html).not.toContain("<dl")
@@ -76,7 +76,7 @@ describe("Chat presentation", () => {
       usage: { promptTokens: 54, cachedTokens: 0, completionTokens: 11_435 },
       timings: { promptMs: 30.6, predictedMs: 46_030, samplerMs: 1, parserMs: 1, timeToFirstTokenMs: 4_000 },
     } })} notify={() => {}} />)
-    expect(html).toContain(">Prefill 54 tokens at 1,765 tok/s · Decode 11,435 tokens at 248 tok/s · TTFT 4.0s · 62.6s total</p>")
+    expect(html).toContain(">Prefill 54 tokens at 1,765 tok/s · Decode 11,435 tokens at 248 tok/s · TTFT 4.0s · 50.0s total</p>")
   })
 
   it("puts Retry after the time and copy button, revealed on hover with them", () => {
@@ -198,34 +198,53 @@ describe("Chat presentation", () => {
       />
     )
     expect(html).toContain('aria-label="Compiling kernels"')
-    expect(html).toContain("Building kernels for this device (one-time)")
+    expect(html).toContain("Building kernels for this device (one-time, usually under 1 min)")
     expect(html).toContain('aria-valuenow="45"')
     expect(html).toContain("142 / 315")
     expect(html).toContain("00:01")
   })
-  it("renders the tested kernel count while optimizing, without tuning internals", () => {
+  it("renders stable optimization status, budget target, and unclamped wrap-up past budget", () => {
     const html = renderToStaticMarkup(
       <ChatActivityStatus response={running()} live={live({ type: "model_loading", stage: "optimizing" }, tuning("measure"))} now={1100} />
     )
-    expect(html).toContain("Testing kernel variants (one-time, up to 1 min)")
+    expect(html).toContain("Optimizing kernels for this device (one-time, up to 1 min)")
     expect(html).toContain("155 tested")
     expect(html).toContain("00:01 / 01:00")
     expect(html).not.toContain("programs")
     expect(html).not.toContain("budget")
     expect(html).not.toContain("attention_decode")
     expect(html).not.toContain('role="progressbar"')
-    const clamped = renderToStaticMarkup(
+    const overBudget = renderToStaticMarkup(
       <ChatActivityStatus response={running()} live={live({ type: "model_loading", stage: "optimizing" }, tuning("measure"))} now={75_000} activityStartedAt={1_000} />
     )
-    expect(clamped).toContain("01:00 / 01:00")
+    expect(overBudget).toContain("Finishing optimization (one-time)")
+    expect(overBudget).toContain("01:14")
+    expect(overBudget).not.toContain("01:00 /")
   })
-  it("keeps optimization wording stable across rapid tuning operations and missing work details", () => {
+  it("keeps optimization copy stable across micro-operations so layout never jumps", () => {
     const render = (operation?: string) => renderToStaticMarkup(
       <ChatActivityStatus response={running()} live={live({ type: "model_loading", stage: "optimizing" }, tuning(operation))} now={1100} />
     )
-    for (const operation of ["discovery", "form", "measure", "promote", "confirm"]) {
-      expect(render(operation)).toBe(render())
+    for (const op of [undefined, "discovery", "form", "measure", "promote", "confirm"]) {
+      const html = render(op)
+      expect(html).toContain("Optimizing kernels for this device (one-time, up to 1 min)")
+      expect(html).toContain("155 tested")
     }
+    const forming = renderToStaticMarkup(
+      <ChatActivityStatus
+        response={running()}
+        live={live({ type: "model_loading", stage: "optimizing" }, {
+          type: "model_loading",
+          details: {
+            kind: "tuning", measured_configurations: 0, formed_programs: 18, elapsed_ms: 4_000, budget_ms: 60_000,
+            work: { entry: "attention_decode", operation: "form" },
+          },
+        })}
+        now={1100}
+      />
+    )
+    expect(forming).toContain("Optimizing kernels for this device (one-time, up to 1 min)")
+    expect(forming).toContain("0 tested")
   })
   it("renders measured prefill counts and compact percentage without a long progress bar", () => {
     const html = renderToStaticMarkup(

@@ -90,7 +90,12 @@ fn fixture(codes: ScaleCodes, tile: [u64; 2]) -> (ModelDefinition, std::path::Pa
     for stack in stacks(&mut definition) {
         stack.name = format!("{}.weight", stack.name);
         let scale = ImportTransform::companion_scale(&stack.name).expect("a weight's companion scale");
-        stack.transforms = vec![ImportTransform::ScaleBlocks { tensor: scale.clone(), tile, codes }];
+        stack.transforms = vec![ImportTransform::ScaleBlocks {
+            tensor: scale.clone(),
+            tile,
+            codes,
+            activations: magnitude_family_contracts::ScaledActivations::Rounded,
+        }];
         stored.push((stack.name.clone(), stack.shape.clone(), Encoding::F8E4M3));
         stored.push((scale, grid_shape(&stack.shape, tile), codes.stored()));
     }
@@ -193,6 +198,7 @@ fn fp8_experts_under_tile_grids_stream_records_of_their_stored_parts() {
                         allocations: seismic::NativeAllocations::EXACT,
                         host,
                         has_side_queue: backend.fills_beside_compute(),
+                        wddm: false,
                     },
                 )
                 .unwrap_or_else(|error| panic!("{case}: {error:?}"));

@@ -2,12 +2,8 @@ import { describe, expect, it } from "vitest"
 import { Either, Option, Schema } from "effect"
 import {
   LocalModelFitsAssessmentSchema,
-  CatalogBaseIdSchema,
-  CatalogVariantIdSchema,
-  CatalogLocalModelServingStateSchema,
-  CatalogSupportSchema,
+  ExploreGroupIdSchema,
   CandidateInspectionSchema,
-  CustomLocalModelServingStateSchema,
   LocalModelsStateSchema,
   UnsupportedReasonSchema,
   IntelligenceScoreSchema,
@@ -31,25 +27,31 @@ import {
 
 const localId = "local:gemma-4-12b-instruct-q8_0:41ad09c2e7f3"
 
-const catalogModel = {
-  _tag: "Catalog",
-  modelId: "model:gguf:q4",
+const exploreModel = {
+  modelId: "hf:publisher/model-GGUF/model-Q4_K_M.gguf",
+  legacyAliases: ["model:gguf:q4"],
   storageBytes: 1,
   presentation: { displayName: "Model", variantLabel: "Q4", description: "", sourceUrls: [] },
-  catalogData: {
+  explore: {
+    groupId: "model",
+    description: "",
     releaseDate: "2026-08-29",
     parameterization: { architecture: "dense", totalParameters: 1 },
     developer: { lab: "alibaba", name: "Alibaba", country: "CN" },
     intelligence: 1,
-    support: { _tag: "Supported" },
-    quant: { repository: "publisher/model-GGUF", name: "Q4_K_M" },
+    quant: {
+      repository: "publisher/model-GGUF",
+      revision: "main",
+      path: "model-Q4_K_M.gguf",
+      name: "Q4_K_M",
+      downloadBytes: 1,
+    },
     quantizationAware: false,
-    aliases: [],
   },
-  acquisitionState: { _tag: "NotInstalled" },
-  missingComponents: [],
-  storedComponents: [],
+  drafterPending: false,
   drafterWithheld: false,
+  drafterChoice: { _tag: "Auto" },
+  acquisitionState: { _tag: "NotInstalled" },
   servingState: {
     _tag: "Failed",
     profile: { contextLength: 4096 },
@@ -58,10 +60,10 @@ const catalogModel = {
 } as const
 
 const foundModel = {
-  _tag: "Custom",
   modelId: "hf:owner/repository/model.gguf",
   origin: { _tag: "Found", source: { _tag: "HuggingFaceCache" } },
   drafterPending: false,
+  drafterWithheld: false,
   drafterChoice: { _tag: "Auto" },
   presentation: {
     displayName: "Model",
@@ -78,32 +80,12 @@ const foundModel = {
   storageBytes: 1,
 } as const
 
-describe("CatalogSupportSchema", () => {
-  it("requires a disabled reason and a deprecated replacement", () => {
-    expect(() => Schema.decodeUnknownSync(CatalogSupportSchema)({ _tag: "Disabled", reason: "" })).toThrow()
-    expect(() => Schema.decodeUnknownSync(CatalogSupportSchema)({
-      _tag: "Deprecated", since: "2026-09-27", reason: "superseded",
-    })).toThrow()
-    expect(() => Schema.decodeUnknownSync(CatalogSupportSchema)({
-      _tag: "Deprecated", since: "2026-09-27", reason: "superseded", replacement: "model:gguf:q4",
-    })).not.toThrow()
-  })
-
-  it("rates every supported model, and lets a disabled or deprecated one go unrated", () => {
-    const { intelligence: _intelligence, ...unrated } = catalogModel.catalogData
+describe("ExploreModelDataSchema", () => {
+  it("rates every Explore model", () => {
+    const { intelligence: _intelligence, ...unrated } = exploreModel.explore
     const decode = Schema.decodeUnknownSync(LocalModelSchema)
-    expect(() => decode({ ...catalogModel, catalogData: unrated })).toThrow()
-    expect(() => decode({
-      ...catalogModel,
-      catalogData: {
-        ...unrated,
-        support: { _tag: "Deprecated", since: "2026-09-27", reason: "superseded", replacement: "other:gguf:q4" },
-      },
-    })).not.toThrow()
-    expect(() => decode({
-      ...catalogModel,
-      catalogData: { ...unrated, support: { _tag: "Disabled", reason: "not implemented yet" } },
-    })).not.toThrow()
+    expect(() => decode({ ...exploreModel, explore: unrated })).toThrow()
+    expect(() => decode(exploreModel)).not.toThrow()
   })
 })
 
@@ -118,11 +100,12 @@ describe("LocalModelDeveloperSchema", () => {
 })
 
 describe("ModelIdSchema", () => {
-  it("accepts canonical catalog, Hugging Face, and local identities", () => {
-    expect(Schema.decodeUnknownSync(CatalogBaseIdSchema)("qwen3.5-4b")).toBe("qwen3.5-4b")
-    expect(Schema.decodeUnknownSync(CatalogVariantIdSchema)("gguf:q4")).toBe("gguf:q4")
+  it("accepts Explore group IDs and canonical Hugging Face and local identities", () => {
+    expect(Schema.decodeUnknownSync(ExploreGroupIdSchema)("qwen3.5-4b")).toBe("qwen3.5-4b")
+    for (const badGroupId of ["hf", "qwen3.5-4b:gguf:q4", "owner/repo", ".."]) {
+      expect(() => Schema.decodeUnknownSync(ExploreGroupIdSchema)(badGroupId)).toThrow()
+    }
     for (const id of [
-      "qwen3.5-4b:gguf:q4",
       "hf:owner/repository/model-q4.gguf",
       "hf:owner/repository/subdirectory/model-00001-of-00002.gguf",
       localId,
@@ -131,13 +114,7 @@ describe("ModelIdSchema", () => {
   })
 
   it("parses canonical identity into its semantic components and round-trips them", () => {
-    const catalog = Schema.decodeUnknownSync(ModelIdSchema)("qwen3.5-4b:gguf:q4")
     const huggingFace = Schema.decodeUnknownSync(ModelIdSchema)("hf:owner/repository/sub/model-q4.gguf")
-    expect(parseModelId(catalog)).toEqual({
-      _tag: "Catalog",
-      baseId: "qwen3.5-4b",
-      variantId: "gguf:q4",
-    })
     expect(parseModelId(huggingFace)).toEqual({
       _tag: "HuggingFace",
       repositoryId: "owner/repository",
@@ -155,12 +132,12 @@ describe("ModelIdSchema", () => {
     expect(sameModelId(localId, "local:gemma-4-12b-instruct-q8_0:41ad09c2e7f4")).toBe(false)
     expect(sameModelId("hf:owner/repository/model.gguf", "hf:owner/repository/model.gguf")).toBe(true)
     expect(sameModelId("hf:owner/repository/model.gguf", "hf:owner/repository/other.gguf")).toBe(false)
-    expect(sameModelId("model:gguf:q4", "model:gguf:q4")).toBe(true)
   })
 
-  it("rejects aliases, missing selectors, traversal, backslashes, and non-GGUF artifacts", () => {
+  it("rejects legacy catalog IDs, aliases, missing selectors, traversal, backslashes, and non-GGUF artifacts", () => {
     for (const id of [
       "qwen3.5-4b",
+      "qwen3.5-4b:gguf:q4",
       "hf:owner/repository",
       "hf:owner/repository/../model.gguf",
       "hf:owner/repository/path\\model.gguf",
@@ -181,71 +158,67 @@ describe("ModelIdSchema", () => {
 })
 
 describe("LocalModelSchema invariants", () => {
-  it("carries the components a catalog model lacks apart from its acquisition state", () => {
+  it("carries missing projector bytes apart from acquisition state", () => {
     const decoded = Schema.decodeUnknownSync(LocalModelSchema)({
-      ...catalogModel,
-      missingComponents: [{ component: "Projector", downloadBytes: 1_034_945_421 }],
+      ...exploreModel,
+      missingProjectorBytes: 1_034_945_421,
     })
-    expect(decoded._tag === "Catalog" && decoded.missingComponents)
-      .toEqual([{ component: "Projector", downloadBytes: 1_034_945_421 }])
+    expect(decoded.missingProjectorBytes).toEqual(Option.some(1_034_945_421))
     expect(() => Schema.decodeUnknownSync(LocalModelSchema)({
-      ...catalogModel,
-      missingComponents: [{ component: "Weights", downloadBytes: 1 }],
+      ...exploreModel,
+      missingProjectorBytes: -1,
     })).toThrow()
   })
+
   it("preserves structured acquisition failure facts", () => {
     const decoded = Schema.decodeUnknownSync(LocalModelSchema)({
-      ...catalogModel,
+      ...exploreModel,
       acquisitionState: {
         _tag: "InstallFailed",
         failure: { _tag: "InsufficientDiskSpace", requiredBytes: 40, availableBytes: 30 },
       },
     })
-    expect(decoded._tag === "Catalog" && decoded.acquisitionState).toEqual({
+    expect(decoded.acquisitionState).toEqual({
       _tag: "InstallFailed",
       failure: { _tag: "InsufficientDiskSpace", requiredBytes: 40, availableBytes: 30 },
     })
   })
 
-  it("allows a catalog failure before a serving profile can be resolved", () => {
-    expect(() => Schema.decodeUnknownSync(LocalModelSchema)({
-      ...catalogModel,
+  it("allows a failure before a serving profile can be resolved", () => {
+    const decoded = Schema.decodeUnknownSync(LocalModelSchema)({
+      ...exploreModel,
       servingState: {
         _tag: "Failed",
         failure: { code: "assessment_failed", message: "Assessment failed", retryable: true },
       },
-    })).not.toThrow()
+    })
+    expect(decoded.servingState._tag === "Failed" && decoded.servingState.profile).toEqual(Option.none())
   })
 
-  it("requires domain-specific catalog and custom-model facts", () => {
-    const { catalogData: _catalogData, ...catalogWithoutData } = catalogModel
+  it("requires canonical model IDs and allows optional explore overlay and origin", () => {
     expect(() => Schema.decodeUnknownSync(LocalModelSchema)({
-      ...catalogWithoutData,
+      ...exploreModel,
+      modelId: "model:gguf:q4",
     })).toThrow()
-    expect(() => Schema.decodeUnknownSync(LocalModelSchema)({
-      ...catalogModel,
-      modelId: "hf:owner/repository/model.gguf",
-    })).toThrow()
-    const found = Schema.decodeUnknownSync(LocalModelSchema)(foundModel)
-    expect(found._tag).toBe("Custom")
     expect(() => Schema.decodeUnknownSync(LocalModelSchema)({
       ...foundModel,
       modelId: "model:gguf:q4",
     })).toThrow()
+    const exploreDecoded = Schema.decodeUnknownSync(LocalModelSchema)(exploreModel)
+    expect(Option.isSome(exploreDecoded.explore)).toBe(true)
+    expect(Option.isNone(exploreDecoded.origin)).toBe(true)
+    const foundDecoded = Schema.decodeUnknownSync(LocalModelSchema)(foundModel)
+    expect(Option.isNone(foundDecoded.explore)).toBe(true)
+    expect(Option.isSome(foundDecoded.origin)).toBe(true)
   })
 
-  it("ties origin to identity and to who owns the files", () => {
+  it("supports Found and Added origins across local and Hugging Face models", () => {
     for (const source of [{ _tag: "Ollama" }, { _tag: "LmStudio" }, { _tag: "Folder", path: "/models" }]) {
       expect(() => Schema.decodeUnknownSync(LocalModelSchema)({
         ...foundModel,
         modelId: localId,
         origin: { _tag: "Found", source },
       })).not.toThrow()
-      // Only a location that records a file's Hub origin gives it a Hugging Face ID.
-      expect(() => Schema.decodeUnknownSync(LocalModelSchema)({
-        ...foundModel,
-        origin: { _tag: "Found", source },
-      })).toThrow()
     }
     for (const modelId of [localId, foundModel.modelId]) {
       expect(() => Schema.decodeUnknownSync(LocalModelSchema)({
@@ -256,28 +229,8 @@ describe("LocalModelSchema invariants", () => {
     }
     expect(() => Schema.decodeUnknownSync(LocalModelSchema)({
       ...foundModel,
-      modelId: localId,
-    })).toThrow()
-    expect(() => Schema.decodeUnknownSync(LocalModelSchema)({
-      ...foundModel,
-      origin: { _tag: "Added", repository: "owner/repository", commit: "abc" },
-    })).toThrow()
-    expect(() => Schema.decodeUnknownSync(LocalModelSchema)({
-      ...foundModel,
       origin: { _tag: "Added", repository: "owner/repository", commit: "abc" },
       acquisitionState: { _tag: "Installing", progress: { stage: "downloading", completedBytes: 1, totalBytes: 2 } },
-    })).not.toThrow()
-  })
-
-  it("keeps a custom model's failed serving state tied to a profile", () => {
-    const failure = { code: "failed", message: "Failed", retryable: true } as const
-    expect(() => Schema.decodeUnknownSync(LocalModelSchema)({
-      ...foundModel,
-      servingState: { _tag: "Failed", failure },
-    })).toThrow()
-    expect(() => Schema.decodeUnknownSync(LocalModelSchema)({
-      ...foundModel,
-      servingState: { _tag: "Failed", profile: { contextLength: 4096 }, failure },
     })).not.toThrow()
   })
 
@@ -350,7 +303,7 @@ describe("LocalModelSchema invariants", () => {
     expect(Either.isLeft(decode({ _tag: "Grew", from: 40, by: 0, atUnixMs: 12 }))).toBe(true)
   })
 
-  it("requires estimates for estimated performance and admits Unsupported only for custom models", () => {
+  it("requires estimates for estimated performance and validates Unsupported assessments", () => {
     const assessed = {
       _tag: "Assessed",
       metadata: {
@@ -404,18 +357,17 @@ describe("LocalModelSchema invariants", () => {
         detail: "unrecognized architecture deepseek4",
       },
     }
-    expect(() => Schema.decodeUnknownSync(CatalogLocalModelServingStateSchema)(fits)).not.toThrow()
-    expect(() => Schema.decodeUnknownSync(CatalogLocalModelServingStateSchema)(withoutPerformance)).toThrow()
-    expect(() => Schema.decodeUnknownSync(CatalogLocalModelServingStateSchema)(pending)).not.toThrow()
-    expect(() => Schema.decodeUnknownSync(CatalogLocalModelServingStateSchema)(unavailable)).not.toThrow()
-    expect(() => Schema.decodeUnknownSync(CatalogLocalModelServingStateSchema)(unsupported)).toThrow()
-    expect(() => Schema.decodeUnknownSync(CustomLocalModelServingStateSchema)(unsupported)).not.toThrow()
+    expect(() => Schema.decodeUnknownSync(LocalModelServingStateSchema)(fits)).not.toThrow()
+    expect(() => Schema.decodeUnknownSync(LocalModelServingStateSchema)(withoutPerformance)).toThrow()
+    expect(() => Schema.decodeUnknownSync(LocalModelServingStateSchema)(pending)).not.toThrow()
+    expect(() => Schema.decodeUnknownSync(LocalModelServingStateSchema)(unavailable)).not.toThrow()
+    expect(() => Schema.decodeUnknownSync(LocalModelServingStateSchema)(unsupported)).not.toThrow()
     const { profile: _profile, ...unreadable } = unsupported.assessment
-    expect(Schema.decodeUnknownSync(CustomLocalModelServingStateSchema)({
+    expect(Schema.decodeUnknownSync(LocalModelServingStateSchema)({
       ...unsupported,
       assessment: { ...unreadable, reasons: [{ _tag: "Unreadable" }] },
     })).toMatchObject({ assessment: { _tag: "Unsupported", profile: Option.none() } })
-    expect(() => Schema.decodeUnknownSync(CustomLocalModelServingStateSchema)({
+    expect(() => Schema.decodeUnknownSync(LocalModelServingStateSchema)({
       ...unsupported,
       assessment: { ...unsupported.assessment, reasons: [] },
     })).toThrow()
@@ -723,19 +675,22 @@ describe("comparisonTokensPerSecond", () => {
 })
 
 describe("RecommendedModelSchema", () => {
+  const q2 = "hf:owner/model-GGUF/model-Q2_K.gguf"
+  const q4 = "hf:owner/model-GGUF/model-Q4_K_M.gguf"
+  const q8 = "hf:owner/model-GGUF/model-Q8_0.gguf"
   const recommendation = {
     base: "model",
     name: "Model",
     developer: { lab: "google", name: "Google", country: "US" },
     intelligence: 40,
-    chosen: "model:gguf:q4",
-    rungs: ["model:gguf:q2", "model:gguf:q4"],
+    chosen: q4,
+    rungs: [q2, q4],
     meetsTarget: true,
   }
 
   it("requires the chosen rung among the rungs, and a speed only of a chosen rung", () => {
     expect(() => Schema.decodeUnknownSync(RecommendedModelSchema)(recommendation)).not.toThrow()
-    expect(() => Schema.decodeUnknownSync(RecommendedModelSchema)({ ...recommendation, chosen: "model:gguf:q8" }))
+    expect(() => Schema.decodeUnknownSync(RecommendedModelSchema)({ ...recommendation, chosen: q8 }))
       .toThrow()
     const { chosen: _chosen, ...unchosen } = recommendation
     expect(() => Schema.decodeUnknownSync(RecommendedModelSchema)(unchosen)).toThrow()

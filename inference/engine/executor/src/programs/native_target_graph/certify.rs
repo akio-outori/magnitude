@@ -148,6 +148,257 @@ pub(super) fn fx_set<T>() -> FxHashSet<T> {
 }
 
 /// The same decoder class ladder as `PreparedTargetGraphs::prepare`. The
+/// Certified resource envelope for a `ResidualForm::BlockAttention` target
+/// (Inkling 2): sizes the F32 source stack (`blocks`, `bank`, `partial`,
+/// `prelude`), scratch activations, and optional DSpark tap buffer without
+/// building sealed per-block graphs.
+fn checked_block_attn_res_family(
+    backend: BackendName,
+    load: &ModelLoadPlan,
+    geometry: &Decoder,
+    state: &StateResourcePlan,
+    plan: &TargetProgramPlan,
+    limits: ResourceLimits,
+    pass: PassLaunches,
+) -> Result<CheckedTargetFamily, GraphError> {
+    let bar = crate::operators::block_attn_res::BlockAttnResPlan::of(geometry)
+        .map_err(|error| GraphError::from(error.to_string()))?;
+    let max_rows = limits.max_launch_rows as u64;
+    let hidden = geometry.hidden;
+    let output_bytes = max_rows.saturating_mul(hidden).saturating_mul(4);
+    let upload_bytes = max_rows.saturating_mul(64);
+    let prefill_exts = super::block_attn_res_graph::BarStepBuffers::extents(
+        bar.max_sources as u64,
+        bar.max_bank as u64,
+        max_rows,
+        hidden,
+    );
+    let split_shapes = super::block_attn_res_graph::bar_split_shapes(load, geometry);
+    let floor_split_allocs = super::block_attn_res_graph::bar_floor_split_allocations(
+        &split_shapes,
+        max_rows,
+    )
+    .map_err(GraphError::from)?;
+    let mut binding_constant_allocations = Vec::new();
+    let prefill_allocs = super::extents_allocations(prefill_exts.iter()).map_err(GraphError::from)?;
+    for _ in 0..pass.get() {
+        binding_constant_allocations.extend_from_slice(&prefill_allocs);
+    }
+    binding_constant_allocations.extend(floor_split_allocs);
+    let max_spans = super::block_attn_res_graph::bar_admitted_max_spans(state);
+    binding_constant_allocations.extend(
+        super::block_attn_res_graph::block_attn_res_runtime_scratch_allocations(
+            max_rows,
+            hidden,
+            bar.max_sources as u64,
+            bar.max_bank as u64,
+            max_spans,
+            geometry.blocks.len(),
+        )
+        .map_err(GraphError::from)?,
+    );
+    let binding_constant_bytes = binding_constant_allocations
+        .iter()
+        .try_fold(0u64, |acc, &b| acc.checked_add(b))
+        .ok_or_else(|| GraphError::from("BlockAttnRes binding constant bytes overflow".to_owned()))?;
+    // `BoundBlockAttnRes` allocates its step buffers, shared slot, and decode
+    // ring directly from `BoundBlockAttnRes::charges` (`binding_constant_bytes`),
+    // not from the shared target-graph workspace arena (`storage.workspace`).
+    let storage = seismic::NativeGraphStorageBytes {
+        workspace: 0,
+        sync: 0,
+        output: output_bytes,
+        upload: upload_bytes,
+        recorded: Default::default(),
+    };
+    let resources = CheckedGraphResources {
+        storage,
+        graphs: LaunchGraphs::default(),
+        binding_constant_bytes,
+        binding_constant_allocations,
+        host_heap: HostHeap::default(),
+    };
+    let group_rows = super::block_attn_res_graph::bar_group_rows(load, geometry, plan, max_rows);
+    let group_demand = crate::planning::ByPass::of(pass, |places| {
+        let buffers = group_rows
+            .group_demand(&[], places.get())
+            .map_err(GraphError::from)?;
+        let bar_elastic = super::block_attn_res_graph::bar_group_elastic_bytes(
+            bar.max_sources as u64,
+            bar.max_bank as u64,
+            max_rows,
+            hidden,
+            &split_shapes,
+            places.get(),
+        )
+        .map_err(GraphError::from)?;
+        buffers
+            .checked_plus(crate::memory::ClaimDemand {
+                device: bar_elastic,
+                ..Default::default()
+            })
+            .ok_or_else(|| GraphError::from("BlockAttnRes group bytes overflow".to_string()))
+    })?;
+    let resolve_weight = |role: WeightRole| -> Option<&crate::WeightPlan> {
+        load.weight_by_role(role)
+            .or_else(|| load.expert_bank().and_then(|bank| bank.resident_plan(role)))
+    };
+
+    fn eval_single_launch(
+        _: BackendName,
+        _: &[(&str, seismic::Element)],
+        _: &[(&str, u64)],
+        _: &[(&str, u64, bool)],
+    ) -> Result<u64, seismic::ContractError> {
+        Ok(1)
+    }
+
+    fn eval_streamed_only_launch(
+        _: BackendName,
+        _: &[(&str, seismic::Element)],
+        _: &[(&str, u64)],
+        words: &[(&str, u64, bool)],
+    ) -> Result<u64, seismic::ContractError> {
+        let is_whole = words.iter().any(|&(name, word, set)| {
+            name == "policy" && word == magnitude_kernels::constants::POLICY_WHOLE && set
+        });
+        Ok(u64::from(!is_whole))
+    }
+
+    let build_call = |op: &crate::operators::block_attn_res::BarStageOp| -> crate::programs::graph::sizing::SizedCall {
+        let bound_ports = op
+            .weights
+            .iter()
+            .enumerate()
+            .filter_map(|(ordinal, &role)| {
+                let w = resolve_weight(role)?;
+                Some(crate::programs::graph::sizing::SizedBoundPort {
+                    parameter_ordinal: ordinal,
+                    element: w.resident,
+                    extents: w.shape.clone(),
+                    bytes: w.resident_bytes,
+                    is_weight: true,
+                    is_upload: false,
+                })
+            })
+            .collect();
+        crate::programs::graph::sizing::SizedCall {
+            entry: op.entry,
+            backend,
+            elements: Vec::new(),
+            dimensions: op
+                .dimensions
+                .iter()
+                .map(|&(name, value)| (name.to_owned(), value))
+                .collect(),
+            bound_ports,
+            timeline_before: 0,
+            eval_launches: if op.streamed_only {
+                eval_streamed_only_launch
+            } else {
+                eval_single_launch
+            },
+        }
+    };
+
+    let mut entry_calls: Vec<crate::programs::graph::sizing::SizedCall> = bar
+        .entry_ops(geometry)
+        .iter()
+        .chain(bar.exit_ops(geometry).iter())
+        .map(&build_call)
+        .collect();
+    if entry_calls.is_empty() {
+        entry_calls.push(crate::programs::graph::sizing::SizedCall {
+            entry: "embedding_rows",
+            backend,
+            elements: Vec::new(),
+            dimensions: vec![("D".to_owned(), hidden)],
+            bound_ports: Vec::new(),
+            timeline_before: 0,
+            eval_launches: eval_single_launch,
+        });
+    }
+    let resolve_meta = |role: WeightRole| {
+        resolve_weight(role).map(|w| {
+            crate::operators::block_attn_res::ResolvedWeightMeta::from_parts(
+                w.resident,
+                &w.shape,
+                w.scale.is_none() && w.bound == 0,
+            )
+        })
+    };
+    let visit_stages = bar
+        .visit_stages_with(geometry, &resolve_meta)
+        .map_err(|error| GraphError::from(error.to_string()))?;
+
+    let mut block_shapes: Vec<BlockDecodeCensus> = Vec::new();
+    let mut block_map = Vec::with_capacity(visit_stages.len());
+    for stage in &visit_stages {
+        let attn_calls: Vec<_> = stage.attention_ops.iter().map(&build_call).collect();
+        let ffn_scope = WeightScope::TargetSublayer(magnitude_family_contracts::SublayerIndex {
+            block: stage.visit as u32,
+            sublayer: 1,
+        });
+        let is_banked = load
+            .expert_bank()
+            .is_some_and(|bank| bank.layer(ffn_scope).is_some());
+
+        let shape = if is_banked {
+            if let Some(streamed_ops) = &stage.ffn_streamed_ops {
+                let mut streamed_calls = attn_calls.clone();
+                streamed_calls.extend(streamed_ops.iter().map(&build_call));
+                let mut resident_calls = attn_calls;
+                resident_calls.extend(stage.ffn_resident_ops.iter().map(&build_call));
+                BlockDecodeCensus {
+                    calls: streamed_calls,
+                    timelines: 1,
+                    resident: Some((resident_calls, 0)),
+                }
+            } else {
+                let mut calls = attn_calls;
+                calls.extend(stage.ffn_resident_ops.iter().map(&build_call));
+                BlockDecodeCensus {
+                    calls,
+                    timelines: 0,
+                    resident: None,
+                }
+            }
+        } else {
+            let mut calls = attn_calls;
+            calls.extend(stage.ffn_resident_ops.iter().map(&build_call));
+            BlockDecodeCensus {
+                calls,
+                timelines: 0,
+                resident: None,
+            }
+        };
+
+        let idx = if let Some(pos) = block_shapes.iter().position(|s| s == &shape) {
+            pos
+        } else {
+            block_shapes.push(shape);
+            block_shapes.len() - 1
+        };
+        block_map.push(idx);
+    }
+    let prefill_arena = crate::planning::ByPass::of(pass, |_| Ok::<_, GraphError>(0u64))?;
+    Ok(CheckedTargetFamily {
+        resources,
+        sealed: PlannedSealedGraphs::default(),
+        upload_regions: vec![upload_bytes.max(1)],
+        graphs: LaunchGraphs::default(),
+        group_demand,
+        prefill_arena,
+        census: TargetFamilySizingCensus {
+            entry_calls,
+            block_shapes,
+            block_map,
+            ..TargetFamilySizingCensus::default()
+        },
+        cache: Arc::new(()),
+    })
+}
+
 /// family takes independent maxima because its workspace, output and upload
 /// holdings may peak in different members.
 #[cfg(test)]
@@ -159,6 +410,21 @@ pub(crate) fn checked_target_family_storage(
     plan: &TargetProgramPlan,
     limits: ResourceLimits,
 ) -> Result<CheckedGraphResources, GraphError> {
+    if matches!(
+        geometry.residual,
+        magnitude_family_contracts::ResidualForm::BlockAttention { .. }
+    ) {
+        return checked_block_attn_res_family(
+            backend,
+            load,
+            geometry,
+            state,
+            plan,
+            limits,
+            PassLaunches::whole_chain(limits),
+        )
+        .map(|certificate| certificate.resources);
+    }
     certify_target_family::<NativeGraphLayout>(
         backend,
         load,
@@ -183,6 +449,12 @@ pub(crate) fn checked_target_family(
     limits: ResourceLimits,
     pass: PassLaunches,
 ) -> Result<CheckedTargetFamily, GraphError> {
+    if matches!(
+        geometry.residual,
+        magnitude_family_contracts::ResidualForm::BlockAttention { .. }
+    ) {
+        return checked_block_attn_res_family(backend, load, geometry, state, plan, limits, pass);
+    }
     let outline = FamilyOutline::of(backend, load, geometry, state, plan, limits)?;
     let layouts = FamilyLayouts::<SizingOutline>::of_entries(backend, load, geometry, plan, &outline)?;
     let cache = Arc::new(Mutex::new(layouts));
@@ -202,6 +474,14 @@ pub(crate) fn checked_target_and_undrafted(
     limits: ResourceLimits,
     pass: PassLaunches,
 ) -> Result<[CheckedTargetFamily; 2], GraphError> {
+    if matches!(
+        geometry.residual,
+        magnitude_family_contracts::ResidualForm::BlockAttention { .. }
+    ) {
+        let a = checked_block_attn_res_family(backend, load, geometry, state, plan, limits, pass)?;
+        let b = a.clone_checked();
+        return Ok([a, b]);
+    }
     let outline = FamilyOutline::of(backend, load, geometry, state, plan, limits)?;
     let layouts = FamilyLayouts::<SizingOutline>::of_entries(backend, load, geometry, plan, &outline)?;
     let cache = Arc::new(Mutex::new(layouts));
@@ -222,10 +502,15 @@ pub(crate) struct CheckedTargetFamily {
     pub upload_regions: Vec<u64>,
     /// What its graphs are made of (`TargetFamilyCertificate::graphs`).
     pub graphs: LaunchGraphs,
-    /// The bytes the own buffers of a prompt group hold beside the floor's
-    /// (`GroupRows::group_bytes`), granted when a group opens: at the places
-    /// each pass size merges, up to the plan's chain places.
-    pub group_bytes: crate::planning::ByPass<u64>,
+    /// Per-contract demand the own buffers and elastic prefill workspace arena
+    /// of a prompt group hold beside the floor's (`GroupRows::group_demand`),
+    /// granted when a group opens: at the places each pass size merges, up to
+    /// the plan's chain places.
+    pub group_demand: crate::planning::ByPass<crate::memory::ClaimDemand>,
+    /// Elastic prefill workspace arena bytes (`prefill_arena_bytes`) allocated
+    /// as a single `NativeExecutionArena` when a prompt group of `pass` places
+    /// opens (`BoundTargetGraphs::prefill_arena`).
+    pub prefill_arena: crate::planning::ByPass<u64>,
     /// Accumulated launch census and deduplicated kernel set recorded by
     /// `SizingDraft` during assessment (empty when certified via `NativeGraphLayout`).
     pub census: TargetFamilySizingCensus,
@@ -242,13 +527,15 @@ impl CheckedTargetFamily {
             resources: CheckedGraphResources {
                 storage: self.resources.storage,
                 binding_constant_bytes: self.resources.binding_constant_bytes,
+                binding_constant_allocations: self.resources.binding_constant_allocations.clone(),
                 graphs: self.resources.graphs.clone(),
                 host_heap: self.resources.host_heap,
             },
             sealed: self.sealed,
             upload_regions: self.upload_regions.clone(),
             graphs: self.graphs.clone(),
-            group_bytes: self.group_bytes.clone(),
+            group_demand: self.group_demand.clone(),
+            prefill_arena: self.prefill_arena.clone(),
             census: self.census.clone(),
             cache: Arc::clone(&self.cache),
         }
@@ -275,6 +562,12 @@ impl CheckedTargetFamily {
         limits: ResourceLimits,
         pass: PassLaunches,
     ) -> Result<CheckedTargetFamily, GraphError> {
+        if matches!(
+            geometry.residual,
+            magnitude_family_contracts::ResidualForm::BlockAttention { .. }
+        ) {
+            return checked_block_attn_res_family(backend, load, geometry, state, plan, limits, pass);
+        }
         let outline = FamilyOutline::of(backend, load, geometry, state, plan, limits)?;
         let mutex = cache
             .as_ref()
@@ -362,6 +655,47 @@ pub(super) struct TargetFamilyCertificate<L = NativeGraphLayout> {
     pub(super) stage_axes: StageAxes,
     /// The passes a group runs, settled by `execution_plan` and bounded by `chain_capacity`.
     pub(super) passes: Passes,
+    /// Largest 1-place prefill block workspace (`rows > VERIFY_ROWS`,
+    /// `OnceStage::Fill`, or 1-place `OnceStage::Pass`). Allocated elastically
+    /// in `BoundTargetGraphs::prefill_arena` whenever exceeding the decode-only
+    /// startup floor workspace (`resources.storage.workspace`).
+    pub(super) prefill_floor_workspace: u64,
+    /// Multi-launch `OnceStage::Pass` workspace bytes (`pass_rows > passes.region`),
+    /// keyed by `pass_rows`. Shares the same elastic `BoundTargetGraphs::prefill_arena`.
+    pub(super) pass_workspaces: BTreeMap<u64, u64>,
+}
+
+/// Unified elastic prefill workspace arena bytes required for a prompt group of
+/// `places` places beyond the decode-only startup floor workspace
+/// (`floor_workspace`), covering both 1-place prefill (`rows > VERIFY_ROWS`,
+/// `Fill`, 1-place `Pass`) and multi-launch `OnceStage::Pass` graphs up to
+/// `places`. Returns `0` when every prefill graph up to `places` fits in the
+/// decode floor arena.
+pub(super) fn prefill_arena_bytes(
+    floor_workspace: u64,
+    prefill_floor_workspace: u64,
+    passes: Passes,
+    pass_workspaces: &BTreeMap<u64, u64>,
+    places: usize,
+) -> u64 {
+    if places == 0 {
+        return 0;
+    }
+    let mut needed = prefill_floor_workspace;
+    if places >= 2 {
+        let max_rows = passes.of_chain(places);
+        let max_pass_ws = pass_workspaces
+            .range(..=max_rows)
+            .map(|(_, &ws)| ws)
+            .max()
+            .unwrap_or(0);
+        needed = needed.max(max_pass_ws);
+    }
+    if needed > floor_workspace {
+        needed
+    } else {
+        0
+    }
 }
 
 /// What every class of one block's row regime prepares to: one topology.
@@ -542,6 +876,7 @@ impl EntryScope {
 #[derive(Clone, PartialEq)]
 struct GroupKey {
     passes: Passes,
+    pass_chunk_div: u64,
     untapped: bool,
     shape: BlockGraphShape,
 }
@@ -552,6 +887,7 @@ impl GroupKey {
         let mut h = FxHasher::default();
         self.passes.region.hash(&mut h);
         self.passes.launches.hash(&mut h);
+        self.pass_chunk_div.hash(&mut h);
         self.untapped.hash(&mut h);
         self.shape.fx_hash().hash(&mut h);
         h.finish()
@@ -563,6 +899,7 @@ struct OnceKey {
     stage: OnceStage,
     rows: u64,
     streams: bool,
+    pass_chunk_div: u64,
     shape: OnceGraphShape,
 }
 
@@ -573,6 +910,7 @@ impl OnceKey {
         std::mem::discriminant(&self.stage).hash(&mut h);
         self.rows.hash(&mut h);
         self.streams.hash(&mut h);
+        self.pass_chunk_div.hash(&mut h);
         self.shape.fx_hash().hash(&mut h);
         h.finish()
     }
@@ -622,6 +960,8 @@ struct CertifiedCore<L> {
     sealed: PlannedSealedGraphs,
     upload_regions: Vec<u64>,
     passes: Passes,
+    prefill_floor_workspace: u64,
+    pass_workspaces: BTreeMap<u64, u64>,
     /// `(block_index, launch_id, group_id, launches, groups)` per distinct block shape.
     distinct_blocks: Vec<(usize, usize, Option<usize>, Arc<ShapeLayouts<L>>, Arc<ShapeLayouts<L>>)>,
     distinct_untapped: Vec<(usize, Arc<ShapeLayouts<L>>, Arc<ShapeLayouts<L>>)>,
@@ -1051,8 +1391,22 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
         let held_pass = crate::PassLaunches::new(
             std::num::NonZeroUsize::new(core.passes.launches()).expect("a pass covers a launch"),
         );
-        let group_bytes = crate::planning::ByPass::of(held_pass, |pass| {
-            core.group.group_bytes(&core.served, pass.get())
+        let floor_workspace = core.resources.storage.workspace;
+        let prefill_arena = crate::planning::ByPass::of(held_pass, |pass| {
+            Ok::<_, GraphError>(prefill_arena_bytes(
+                floor_workspace,
+                core.prefill_floor_workspace,
+                core.passes,
+                &core.pass_workspaces,
+                pass.get(),
+            ))
+        })?;
+        let group_demand = crate::planning::ByPass::of(held_pass, |pass| {
+            let buffers = core.group.group_demand(&core.served, pass.get())?;
+            let arena = *prefill_arena.at(pass);
+            buffers
+                .checked_plus(crate::memory::ClaimDemand { device: arena, ..Default::default() })
+                .ok_or_else(|| "group bytes overflow".to_owned())
         })?;
         let mut census = TargetFamilySizingCensus::default();
         let mut launch_ids: Vec<usize> = Vec::with_capacity(core.distinct_blocks.len());
@@ -1155,7 +1509,8 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             sealed: core.sealed,
             upload_regions: core.upload_regions,
             graphs: core.graphs,
-            group_bytes,
+            group_demand,
+            prefill_arena,
             census,
             cache,
         })
@@ -1222,6 +1577,8 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             untapped,
             stage_axes: core.stage_axes,
             passes: core.passes,
+            prefill_floor_workspace: core.prefill_floor_workspace,
+            pass_workspaces: core.pass_workspaces,
         })
     }
 
@@ -1403,6 +1760,7 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             }
             let key = GroupKey {
                 passes,
+                pass_chunk_div: ctx.load.pass_chunk_div(),
                 untapped: of_untapped,
                 shape,
             };
@@ -1477,6 +1835,7 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
                     stage,
                     rows,
                     streams: served.streams,
+                    pass_chunk_div: if stage == OnceStage::Pass { ctx.load.pass_chunk_div() } else { 1 },
                     shape: once_shape.clone(),
                 };
                 let once_hash = once_key.fx_hash();
@@ -1619,9 +1978,23 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
                     (index, Arc::clone(&self.launches[launch_id].1), group_arc)
                 })
                 .collect();
+        let mut prefill_floor_workspace: u64 = 0;
+        let mut pass_workspaces: BTreeMap<u64, u64> = BTreeMap::new();
         for (_, _, _, launches, groups) in &distinct_block_pairs {
-            for (graph, included) in launches.values().chain(groups.values()) {
-                let storage = graph.layout.storage_bytes();
+            for (&topology, (graph, included)) in launches.iter().chain(groups.iter()) {
+                let mut storage = graph.layout.storage_bytes();
+                let is_multi_pass = topology.3 == Stage::Once(OnceStage::Pass) && topology.4 > passes.region;
+                let is_prefill = !topology.0.is_decode() || matches!(topology.3, Stage::Once(_));
+                if is_multi_pass {
+                    pass_workspaces
+                        .entry(topology.4)
+                        .and_modify(|ws| *ws = (*ws).max(storage.workspace))
+                        .or_insert(storage.workspace);
+                    storage.workspace = 0;
+                } else if is_prefill {
+                    prefill_floor_workspace = prefill_floor_workspace.max(storage.workspace);
+                    storage.workspace = 0;
+                }
                 match included {
                     Included::PerRow(per_row) => {
                         family.include(
@@ -1635,7 +2008,7 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
         }
         let untapped_rows = outline.untapped_rows;
         for (_, launches, groups) in &distinct_untapped_pairs {
-            for (graph, included) in launches.values().chain(groups.values()) {
+            for (&topology, (graph, included)) in launches.iter().chain(groups.iter()) {
                 let Included::PerRow(per_row) = included else {
                     unreachable!("an untapped shape certifies only run graphs")
                 };
@@ -1643,8 +2016,13 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
                     .iter()
                     .any(|(rows, _)| has_untapped_graph(true, *rows, untapped_rows))
                 {
+                    let mut storage = graph.layout.storage_bytes();
+                    if !topology.0.is_decode() {
+                        prefill_floor_workspace = prefill_floor_workspace.max(storage.workspace);
+                        storage.workspace = 0;
+                    }
                     family.include(
-                        graph.layout.storage_bytes(),
+                        storage,
                         per_row
                             .iter()
                             .filter(|(rows, _)| has_untapped_graph(true, *rows, untapped_rows))
@@ -1722,9 +2100,11 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             &stage_axes,
             constants,
         )?;
-        // The floor group's buffers and the pass's and the selection notice,
-        // which the family binds with its constants
-        // (`PreparedTargetGraphs::binding_constant_bytes`).
+        // The decode floor group's buffers and the selection notice, which the
+        // family binds with its constants (`PreparedTargetGraphs::binding_constant_bytes`).
+        // Split crossing and merged pass buffers (`merged.experts`, `merged.table`)
+        // are allocated elastically in `BoundTargetGraphs::hold_group` and
+        // charged in `group_bytes`, freeing 100% of prefill pass storage for decode.
         let mut resources = family.finish()?;
         let notice = notice_bytes(notice_rows(load, outline.largest_rows))?;
         let carries = outline.carries.iter().any(|c| c.carry_out.is_some());
@@ -1740,12 +2120,16 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             &composition.picked,
             outline.max_segments,
         )?;
-        let floor = group_rows.extents(&served, 1);
-        let (group, pass_bytes) = (floor.bytes()?, floor.pass_bytes()?);
+        let floor = group_rows.floor_extents();
+        let floor_allocs = floor.allocations()?;
+        let group = floor.bytes()?;
+        resources.binding_constant_allocations.extend(floor_allocs);
+        if notice > 0 {
+            resources.binding_constant_allocations.push(notice);
+        }
         resources.binding_constant_bytes = resources
             .binding_constant_bytes
             .checked_add(group)
-            .and_then(|bytes| bytes.checked_add(pass_bytes))
             .and_then(|bytes| bytes.checked_add(notice))
             .ok_or("target binding charge overflows")?;
         Ok(CertifiedCore {
@@ -1757,6 +2141,8 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             sealed: composition.sealed,
             upload_regions: composition.upload_regions,
             passes,
+            prefill_floor_workspace,
+            pass_workspaces,
             distinct_blocks: distinct_block_pairs,
             distinct_untapped: distinct_untapped_pairs,
             untapped_holders: ids.untapped_holders,
@@ -2221,7 +2607,9 @@ impl TargetFamilyComposition {
         let mut sigs: FxHashSet<(bool, bool, bool, u64, bool)> = fx_set();
 
         for &rows in row_classes {
-            let is_decode_launch = decode_launch((rows, 1, 1, 0, 0), limits);
+            let direct_launch = load.target_prefill_submission(rows, limits)
+                == crate::programs::graph::SubmissionMode::Direct;
+            let is_decode_launch = decode_launch((rows, 1, 1, 0, 0), limits) && !direct_launch;
             let is_decode_rows = crate::operators::attention::graph::decodes(rows);
             let form = RowForm::of(rows);
 
@@ -2254,8 +2642,10 @@ impl TargetFamilyComposition {
 
             for &(first_seg, max_seg, first_slot, listed, scored) in &sigs {
                 runs.fill(0);
-                for &id in &entry_ids {
-                    runs[id as usize] += 1;
+                if !direct_launch {
+                    for &id in &entry_ids {
+                        runs[id as usize] += 1;
+                    }
                 }
                 for g in &block_groups {
                     if g.served.stages(rows).contains(&RunStage::Front) {
@@ -2284,19 +2674,21 @@ impl TargetFamilyComposition {
                     if !matches {
                         continue;
                     }
-                    for &stage in g.served.sealed_stages(rows) {
-                        let axes = stage_axes.of(g.first, form, stage);
-                        let topo = (form, listed > 0 && axes.listed, scored && axes.segments, Stage::Run(stage), 0);
-                        let id = graphed_ids[&Graphed::Block(g.first, topo)];
-                        runs[id as usize] += g.count;
-                        if has_untapped_graph(g.u_holder.is_some(), rows, untapped_rows) {
-                            if let Some(uh) = g.u_holder {
-                                let u_graphed = match uh {
-                                    Holder::Block(block) => Graphed::Block(outline.first_of_shape(block), topo),
-                                    Holder::Untapped(first_u) => Graphed::Untapped(first_u, topo),
-                                };
-                                let u_id = graphed_ids[&u_graphed];
-                                runs[u_id as usize] += g.count;
+                    if !direct_launch {
+                        for &stage in g.served.sealed_stages(rows) {
+                            let axes = stage_axes.of(g.first, form, stage);
+                            let topo = (form, listed > 0 && axes.listed, scored && axes.segments, Stage::Run(stage), 0);
+                            let id = graphed_ids[&Graphed::Block(g.first, topo)];
+                            runs[id as usize] += g.count;
+                            if has_untapped_graph(g.u_holder.is_some(), rows, untapped_rows) {
+                                if let Some(uh) = g.u_holder {
+                                    let u_graphed = match uh {
+                                        Holder::Block(block) => Graphed::Block(outline.first_of_shape(block), topo),
+                                        Holder::Untapped(first_u) => Graphed::Untapped(first_u, topo),
+                                    };
+                                    let u_id = graphed_ids[&u_graphed];
+                                    runs[u_id as usize] += g.count;
+                                }
                             }
                         }
                     }
@@ -2314,11 +2706,15 @@ impl TargetFamilyComposition {
         }
 
         let overflow = || GraphError::from("a target family's graph census overflows");
+        let direct_once = load.direct_prefill_once();
         let recorded = |graphed: Graphed| -> Result<GraphCensus, GraphError> {
             let layout = match graphed {
                 Graphed::Entry(source) => &entries[&source],
                 Graphed::PerLayer => per_layer.ok_or("a per-layer run has no layout")?,
                 Graphed::Block(index, topology) => {
+                    if direct_once && matches!(topology.3, Stage::Once(_)) {
+                        return Ok(GraphCensus::default());
+                    }
                     &by_holder
                         .get(&(Holder::Block(index), topology))
                         .ok_or_else(|| {
@@ -2327,6 +2723,9 @@ impl TargetFamilyComposition {
                         .layout
                 }
                 Graphed::Untapped(index, topology) => {
+                    if direct_once && matches!(topology.3, Stage::Once(_)) {
+                        return Ok(GraphCensus::default());
+                    }
                     &by_holder
                         .get(&(Holder::Untapped(index), topology))
                         .ok_or("an untapped block class has no certified layout")?
@@ -2611,14 +3010,27 @@ fn verify_composition_against_enumeration<L: Certified>(
     let mut decode = vec![0u64; k];
     let mut runs = vec![0u64; k];
     for &class in &enumeration.launch_classes {
+        let direct_launch = load.target_prefill_submission(class.0, limits)
+            == crate::programs::graph::SubmissionMode::Direct;
         runs.fill(0);
-        for &id in &entry_ids {
-            runs[id as usize] += 1;
+        if !direct_launch {
+            for &id in &entry_ids {
+                runs[id as usize] += 1;
+            }
         }
         for &id in launch_runs.of_class(class, passes, windows) {
-            runs[id as usize] += 1;
+            let launch_graphed = match graphed_table[id as usize] {
+                Graphed::Block(_, (_, _, _, Stage::Once(_), _)) => true,
+                Graphed::Entry(_)
+                | Graphed::PerLayer
+                | Graphed::Block(..)
+                | Graphed::Untapped(..) => !direct_launch,
+            };
+            if launch_graphed {
+                runs[id as usize] += 1;
+            }
         }
-        let is_decode = decode_launch(class, limits);
+        let is_decode = decode_launch(class, limits) && !direct_launch;
         for i in 0..k {
             let count = runs[i];
             if count > most[i] {
@@ -2630,12 +3042,23 @@ fn verify_composition_against_enumeration<L: Certified>(
         }
     }
     let overflow = || GraphError::from("a target family's graph census overflows");
+    let direct_once = load.direct_prefill_once();
     let recorded = |graphed: Graphed| -> Result<GraphCensus, GraphError> {
         let layout = match graphed {
             Graphed::Entry(source) => &entries[&source],
             Graphed::PerLayer => per_layer.ok_or("a per-layer run has no layout")?,
-            Graphed::Block(index, topology) => &by_holder[&(Holder::Block(index), topology)].layout,
-            Graphed::Untapped(index, topology) => &by_holder[&(Holder::Untapped(index), topology)].layout,
+            Graphed::Block(index, topology) => {
+                if direct_once && matches!(topology.3, Stage::Once(_)) {
+                    return Ok(GraphCensus::default());
+                }
+                &by_holder[&(Holder::Block(index), topology)].layout
+            }
+            Graphed::Untapped(index, topology) => {
+                if direct_once && matches!(topology.3, Stage::Once(_)) {
+                    return Ok(GraphCensus::default());
+                }
+                &by_holder[&(Holder::Untapped(index), topology)].layout
+            }
         };
         Ok(layout.storage_bytes().recorded)
     };

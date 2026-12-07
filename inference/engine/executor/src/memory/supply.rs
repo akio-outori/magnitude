@@ -43,7 +43,7 @@
 //!       and immune to inactive `cold` page re-aging) raises B by that exact
 //!       gain, clearing B to `None` only when no unverified cold overhang sits
 //!       above the raised ceiling.
-//!     - On judged OSes, sustained uninterrupted calm (`CALM_PROBE_BASE` with
+//!     - On judged OSes, sustained uninterrupted calm (`calm_probe_base` with
 //!       exponential backoff per consecutive wall strike) raises B by one
 //!       bounded probe increment, never jumping straight to `None`.
 //!   - Each OS pressure event (`seismic::PressureEvents`) while pressure is
@@ -58,28 +58,88 @@
 
 use std::time::{Duration, Instant};
 
-/// Sustained machine-minus-own paging rate above which compressed/swapped
-/// working sets are actively thrashing rather than lazily waking up (64 MiB/s).
-const THRASH_RATE_BPS: f64 = (64 * (1 << 20)) as f64;
+/// Derive the sustained paging thrash threshold (bytes/s) from measured
+/// volume bandwidth (`volume_bps`): 2% of sustained volume throughput (on a
+/// 3.2 GB/s NVMe this is ~64 MB/s; scales proportionally on faster Gen5 NVMe
+/// or slower SATA/USB storage). When no volume rate is supplied, falls back
+/// to the 64 MiB/s byte-rate floor (independent of OS page granularity so
+/// 16 KiB Apple Silicon pages do not inflate the threshold 4x).
+fn thrash_rate_bps(volume_bps: Option<f64>, _page_bytes: u64) -> f64 {
+    match volume_bps {
+        Some(bps) if bps.is_finite() && bps > 0.0 => bps * 0.02,
+        _ => (64 * (1 << 20)) as f64,
+    }
+}
+
+/// Derive the exogenous relief tolerance (bytes) directly from the pool
+/// granule `unit` and scarcity band `threshold`: an exogenous memory release
+/// must exceed at least one pool granule (or `threshold / 8`).
+fn exogenous_relief_tolerance(unit: u64, threshold: u64) -> u64 {
+    unit.max(threshold / 8)
+}
+
+/// Derive the calm-probe increment (bytes) directly from the pool granule
+/// `unit` and scarcity band `threshold`, bounded within `[unit, threshold.max(unit)]`.
+fn calm_probe_bytes(unit: u64, threshold: u64) -> u64 {
+    unit.max(threshold / 2).min(threshold.max(unit))
+}
+
+/// Derive the base uninterrupted calm dwell before probing a standing `Harm`
+/// cap upward from the OS counter lag (`lag`), scaling proportionally with
+/// counter lag (at least `30 * THRASH_CONFIRM_WINDOW`).
+fn calm_probe_base(lag: Duration) -> Duration {
+    lag.max(THRASH_CONFIRM_WINDOW).saturating_mul(30)
+}
+
+#[cfg(test)]
+mod m5_supply_derivation_tests {
+    use super::*;
+
+    #[test]
+    fn thrash_and_relief_scale_from_volume_and_granule() {
+        // 5 GB/s NVMe -> 2% = 100 MB/s; 500 MB/s SATA -> 10 MB/s.
+        assert!((thrash_rate_bps(Some(5.0e9), 4096) - 100.0e6).abs() < 1e-6);
+        assert!((thrash_rate_bps(Some(500.0e6), 4096) - 10.0e6).abs() < 1e-6);
+        // Byte tolerances scale with pool granule `unit` and scarcity `threshold`.
+        let unit = 16 << 20;
+        let threshold = 512 << 20;
+        assert_eq!(exogenous_relief_tolerance(unit, threshold), threshold / 8);
+        assert_eq!(calm_probe_bytes(unit, threshold), threshold / 2);
+        // Small threshold never shrinks below one pool granule `unit`.
+        assert_eq!(exogenous_relief_tolerance(unit, 8 << 20), unit);
+        assert_eq!(calm_probe_bytes(unit, 8 << 20), unit);
+    }
+}
 
 /// Minimum elapsed time across consecutive thrashing spans (>= 2 spans) before
 /// confirming contention so a single tab switch or process exit never locks `cap`.
 const THRASH_CONFIRM_WINDOW: Duration = Duration::from_secs(1);
 
-/// Increase in `free` or `room` across a span indicating an exogenous memory
-/// release (another app quitting or freeing allocations) rather than scarcity contention.
-const EXOGENOUS_RELIEF_TOLERANCE: u64 = 64 * (1 << 20);
+/// Others' pages written out to swap within [`DISPLACED_WINDOW`] at or above
+/// which the boundary yields them back (32 MiB): what a host that swaps
+/// before it drops clean cache shows first when a program needs memory it has
+/// no free page for. Below it, the OS's occasional aging of idle pages out to
+/// swap never moves B.
+const DISPLACED_TRIGGER: u64 = 32 << 20;
+
+/// How many times what others lost the boundary yields: release outpaces
+/// the growth that displaced them, so a program growing faster than one
+/// reading's swap-out shows is overtaken within a few readings rather than
+/// chased, and the bank regrows only by single slots on calm
+/// ([`Boundary::probe_after_calm`]) or by what others free.
+const DISPLACED_GAIN: u64 = 2;
+
+/// The span over which others' swapped-out pages count toward
+/// [`DISPLACED_TRIGGER`].
+const DISPLACED_WINDOW: Duration = Duration::from_secs(1);
 
 /// Dwell intervals before a standing OS pressure level with no edge events
 /// steps `cap` down by one block (`unit`).
 const STANDING_WARN_DWELL: Duration = Duration::from_secs(1);
 const STANDING_CRITICAL_DWELL: Duration = Duration::from_millis(250);
 
-/// Base uninterrupted calm duration before probing a standing `Harm` cap upward
-/// by one bounded increment; doubles on each consecutive probe strike up to 16x.
-const CALM_PROBE_BASE: Duration = Duration::from_secs(30);
+/// Maximum exponential-backoff shift (`2^4 = 16x`) across consecutive probe strikes.
 const CALM_PROBE_MAX_SHIFT: u32 = 4;
-const CALM_PROBE_MIN_BYTES: u64 = 256 * (1 << 20);
 
 /// Derived immediate-supply scarcity threshold in bytes:
 ///
@@ -102,21 +162,42 @@ pub(crate) fn scarcity_threshold(reclaim_band: u64, unit: u64, others_step: u64)
     reclaim_band.saturating_add(unit).saturating_add(others_step)
 }
 
-/// Elastic VRAM cache reserve for discrete GPU devices (CUDA and Vulkan) so
-/// background expert-bank growth leaves enough free VRAM for:
-/// - discrete CUDA: an external process retaining a CUDA primary context
-///   (`cuDevicePrimaryCtxRetain`, ~258 MiB on A10G and ~300–450 MiB on
-///   RTX 4090/5090 or Seismic device open) to trigger live shrink instead of
-///   failing immediately with `CUDA_ERROR_OUT_OF_MEMORY` (F-050);
-/// - discrete Vulkan: serving-time `Contract::Upload` argument chunks on
-///   ReBAR VRAM (`256 KiB` per chunk), driver pipeline/command-pool/scratch
-///   growth, and external graphics/compute clients instead of exhausting
-///   `allocatable()` right after post-load bank growth and failing with
-///   `device_lost`.
+/// Derive the discrete CUDA elastic-cache reserve from measured primary-context
+/// overhead: `free_before_ctx - free_after_ctx` when both pre-open (NVML/DXGI)
+/// and post-open (`cuMemGetInfo`) readings were observed, or the initial
+/// post-open driver footprint `capacity - free_after_ctx` when opened directly
+/// without a pre-open reading.
+///
+/// Leaves enough free VRAM for an external process to retain a CUDA primary
+/// context and trigger Magnitude's live shrink path instead of failing
+/// immediately with `CUDA_ERROR_OUT_OF_MEMORY` (F-050), without arbitrary
+/// capacity fractions or clamps.
 ///
 /// Applied strictly to elastic bank cache sizing (`import_room`, `hold_room`,
 /// `target`), never to `budget()` / `room()` / resident model admission.
-pub(crate) fn discrete_device_cache_reserve(capacity: u64) -> u64 {
+pub(crate) fn cuda_primary_ctx_reserve(
+    free_before_ctx: Option<u64>,
+    free_after_ctx: u64,
+    capacity: u64,
+) -> u64 {
+    match free_before_ctx {
+        Some(before) => before.saturating_sub(free_after_ctx).min(capacity),
+        None => capacity.saturating_sub(free_after_ctx).min(capacity),
+    }
+}
+
+/// Elastic cache reserve for a Vulkan device's own memory (discrete VRAM or
+/// a unified device's carve-out, which fills to its last bytes as readily
+/// and fails command submission the same way) so background
+/// expert-bank growth leaves enough free VRAM for serving-time
+/// `Contract::Upload` argument chunks on ReBAR VRAM (`256 KiB` per chunk),
+/// driver pipeline/command-pool/scratch growth, and external graphics/compute
+/// clients instead of exhausting `allocatable()` right after post-load bank
+/// growth and failing with `device_lost`.
+///
+/// Applied strictly to elastic bank cache sizing (`import_room`, `hold_room`,
+/// `target`), never to `budget()` / `room()` / resident model admission.
+pub(crate) fn device_cache_reserve(capacity: u64) -> u64 {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
     if capacity < 4 * GIB {
@@ -125,27 +206,92 @@ pub(crate) fn discrete_device_cache_reserve(capacity: u64) -> u64 {
     (capacity / 32).clamp(384 * MIB, 512 * MIB)
 }
 
+/// Parse Linux `/proc/zoneinfo` `high` watermarks plus `/proc/sys/vm/min_free_kbytes`
+/// (or summed zone `min` watermarks when `min_free_kbytes` is absent) into the
+/// kernel compaction/reclaim reserve in bytes.
+///
+/// High-order GPU/DMA page allocations (`cuMemAlloc`, Vulkan `DEVICE_LOCAL`) on
+/// Linux UMA trigger direct reclaim and compaction stalls when free RAM drops
+/// below the kernel's `high` watermark + `min_free_kbytes` floor.
+pub(crate) fn parse_linux_uma_reserve(
+    zoneinfo: &str,
+    min_free_kbytes: Option<u64>,
+    page_bytes: u64,
+) -> Option<u64> {
+    if page_bytes == 0 {
+        return None;
+    }
+    let mut total_high_pages = 0u64;
+    let mut total_min_pages = 0u64;
+    let mut in_zone = false;
+    for line in zoneinfo.lines() {
+        if line.starts_with("Node ") {
+            in_zone = true;
+            continue;
+        }
+        if !in_zone {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        match fields.next() {
+            Some("high") => {
+                if let Some(val) = fields.next().and_then(|v| v.parse::<u64>().ok()) {
+                    total_high_pages = total_high_pages.saturating_add(val);
+                }
+            }
+            Some("min") => {
+                if let Some(val) = fields.next().and_then(|v| v.parse::<u64>().ok()) {
+                    total_min_pages = total_min_pages.saturating_add(val);
+                }
+            }
+            _ => {}
+        }
+    }
+    if total_high_pages == 0 {
+        return None;
+    }
+    let high_bytes = total_high_pages.saturating_mul(page_bytes);
+    let min_bytes = match min_free_kbytes {
+        Some(kib) => kib.saturating_mul(1024),
+        None => total_min_pages.saturating_mul(page_bytes),
+    };
+    Some(high_bytes.saturating_add(min_bytes))
+}
+
 /// Elastic bank headroom reserved below `budget()` on unified GPU host stores
 /// without a wired ceiling (`HostGrant::Limit` / `HostGrant::Budget` on
-/// Linux/Windows UMA): high-order GPU/DMA page allocations (`cuMemAlloc`,
-/// Vulkan `DEVICE_LOCAL`) trigger kernel page compaction and direct reclaim
-/// when free RAM falls below the compaction floor, stalling claims for seconds
-/// and evicting engine RSS.
-///
-/// `clamp(total / 64, 512 MiB, 2 GiB)` matches Metal's
-/// [`Ceiling::execution_reserve_for`] 2 GiB cap (~1.90 GiB on 122 GiB DGX
-/// Spark, staying well above the < 0.8 GiB direct-reclaim cliff while
-/// preserving `cold_reclaimable` in `budget()` for pageable unified banks).
+/// Linux/Windows UMA), derived directly from OS watermark state:
+/// - On Linux: `/proc/zoneinfo` summed `high` watermarks + `/proc/sys/vm/min_free_kbytes`.
+/// - Fallback (non-Linux or unavailable `/proc/zoneinfo`): `2 * reclaim_band`
+///   (`high - min = 2 * distance` in `mm/page_alloc.c`, `0` on Windows where
+///   `windows_floor` is already subtracted from `free_beyond_target`).
 ///
 /// Applied via [`Reading::cache_reserve`] strictly to elastic bank sizing
 /// (`bank_budget`, `import_room`, `hold_room`, `grow_room`, `target`), never
-/// to `budget()` / `room()` / resident model admission, and without excluding
-/// `cold_reclaimable` (which belongs strictly to unreclaimable pinned host
-/// banks via `pinned_budget()`).
-pub(crate) fn unified_gpu_bank_reserve(total: u64) -> u64 {
-    const MIN_RESERVE: u64 = 512 << 20;
-    const MAX_RESERVE: u64 = 2 << 30;
-    (total / 64).clamp(MIN_RESERVE, MAX_RESERVE).min(total)
+/// to `budget()` / `room()` / resident model admission.
+pub(crate) fn unified_gpu_bank_reserve(reclaim_band: u64, page_bytes: u64, total: u64) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        // On Linux unwired unified GPU hosts (e.g. CUDA/Vulkan UMA), unswappable
+        // GPU-mapped allocations (`cuMemAlloc` / `DEVICE_LOCAL`) also carry kernel
+        // IOMMU/GPU page-table and driver overhead (~1.5% of mapped RAM, up to
+        // 2 GiB on 128 GB hosts) beyond `/proc/zoneinfo` `high + min` (~140-350 MB).
+        // Preserving `max(os_watermarks, min(total / 64, 2 GiB))` strictly on the
+        // Linux `/proc/zoneinfo` unwired-UMA path keeps the host clear of kernel
+        // OOM-kill during `bind_head` and `pass=P` prefill graph instantiation
+        // without altering the non-Linux / Windows fallback.
+        if let Ok(zoneinfo) = std::fs::read_to_string("/proc/zoneinfo") {
+            let min_free_kbytes = std::fs::read_to_string("/proc/sys/vm/min_free_kbytes")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            if let Some(reserve) = parse_linux_uma_reserve(&zoneinfo, min_free_kbytes, page_bytes) {
+                let driver_overhead_floor = (total / 64).min(2u64 << 30);
+                return reserve.max(driver_overhead_floor).min(total);
+            }
+        }
+    }
+    let _ = page_bytes;
+    reclaim_band.saturating_mul(2).min(total)
 }
 
 /// The percent of host RAM's room the expert bank may hold as cache: the
@@ -217,35 +363,25 @@ pub(crate) enum HostGrant {
 }
 
 /// The system's wired ceiling and what is wired now, the process's
-/// included, at the instant `wire_count` was sampled.
+/// included, at the instant `wire_count` was sampled, together with the
+/// OS-derived baseline execution reserve (`sample.reclaim_band`, i.e. macOS
+/// `vm_page_background_target - free_target`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Ceiling {
     pub(crate) limit: u64,
     pub(crate) wired: u64,
+    pub(crate) reserve: u64,
     pub(crate) at: Instant,
 }
 
 impl Ceiling {
-    /// Execution headroom reserved below Metal's wired working-set ceiling
-    /// (`recommendedMaxWorkingSetSize` or `iogpu.wired_limit_mb`) for command
-    /// buffers, residency-set commits, driver heaps, and transient kernel/IOGPU
-    /// wiring. Subtracted from `Read::grant`, `Reading::capacity`, and
-    /// `MemoryBudget::stable` / `live_status` so committed claims
-    /// (`PromptScratch`, KV slabs, graph slots) cannot consume it and static
-    /// assessment agrees with live load headroom.
-    ///
-    /// `clamp(limit / 12, 512 MiB, 2 GiB)` (bounded by `limit`) reserves
-    /// ~954 MB on a 16 GB M1 (11.45 GB working set), and caps at 2.0 GiB on
-    /// 32/48/64 GB Macs—preserving >500 MiB headroom above the 1.48 GB Metal 4
-    /// 4K-token prefill cliff while reclaiming 1.2–3.0+ GiB on 48/64 GB Macs.
-    pub(crate) fn execution_reserve_for(limit: u64) -> u64 {
-        const MIN_RESERVE: u64 = 512 << 20;
-        const MAX_RESERVE: u64 = 2 << 30;
-        (limit / 12).clamp(MIN_RESERVE, MAX_RESERVE).min(limit)
-    }
-
+    /// OS-derived baseline execution headroom reserved below Metal's wired
+    /// working-set ceiling (`sample.reclaim_band`, bounded by `limit`).
+    /// During active execution, `Ledger` additionally tracks the live Metal
+    /// driver/command-buffer delta (`currentAllocatedSize - Pool::allocated`)
+    /// and takes the maximum of both without double-counting.
     pub(crate) fn execution_reserve(&self) -> u64 {
-        Self::execution_reserve_for(self.limit)
+        self.reserve.min(self.limit)
     }
 }
 
@@ -263,7 +399,22 @@ pub(crate) struct Paging {
     /// ledger leaves out of cold supply (`memory::ledger`).
     pub(crate) own_cold: Option<u64>,
     pub(crate) pressure: Option<seismic::PressureLevel>,
+    /// The machine's bytes written out to swap, cumulative
+    /// ([`seismic::HostSample::swapped_out`] in bytes), and beside it the
+    /// process's own bytes out of RAM ([`seismic::OwnReclaimed::bytes`]),
+    /// whose rise is the process's share: the boundary yields what others
+    /// lose to swap ([`Boundary::observe`]). None where the OS counts no
+    /// swap-out.
+    pub(crate) swapped_out: Option<SwappedOut>,
     pub(crate) counted: seismic::Counted,
+}
+
+/// The machine's and the process's own bytes out to swap at one reading
+/// ([`Paging::swapped_out`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SwappedOut {
+    pub(crate) machine: u64,
+    pub(crate) own: u64,
 }
 
 impl Reading {
@@ -287,6 +438,10 @@ impl Reading {
                 cold: others_cold(sample),
                 own_cold: sample.cold.own,
                 pressure: sample.pressure,
+                swapped_out: sample.swapped_out.map(|pages| SwappedOut {
+                    machine: pages.saturating_mul(sample.page_bytes),
+                    own: sample.own_reclaimed.map_or(0, |own| own.bytes),
+                }),
                 counted: sample.counted,
             }),
             own_reclaimed: sample.own_reclaimed,
@@ -320,7 +475,12 @@ impl Reading {
                     seismic::WiredLimit::Set(bytes) => bytes.min(working_set),
                 };
                 HostGrant::Wired {
-                    ceiling: Ceiling { limit, wired: wired.wire_count, at: wired.at },
+                    ceiling: Ceiling {
+                        limit,
+                        wired: wired.wire_count,
+                        reserve: sample.reclaim_band.min(limit),
+                        at: wired.at,
+                    },
                     left: left.map(|left| left.min(working_set)),
                 }
             }
@@ -335,7 +495,9 @@ impl Reading {
     /// Unified host RAM bounded by a static device ceiling `limit` (unified
     /// CUDA's total or usable memory on Linux or Windows).
     pub fn host_limit(sample: &seismic::HostSample, limit: u64) -> Self {
-        Self { grant: Some(HostGrant::Limit(limit)), ..Self::host(sample) }
+        let mut reading = Self { grant: Some(HostGrant::Limit(limit)), ..Self::host(sample) };
+        reading.cache_reserve = unified_gpu_bank_reserve(sample.reclaim_band, sample.page_bytes, sample.total);
+        reading
     }
 
     /// Unified host RAM bounded by a Vulkan heap budget (`left` left of
@@ -346,13 +508,15 @@ impl Reading {
     /// Where the grant leaves more than `capacity`.
     pub fn host_budget(sample: &seismic::HostSample, capacity: u64, left: u64) -> Self {
         assert!(left <= capacity, "invariant violated: a host-memory device grant leaves {left} of its {capacity} bytes");
-        Self { grant: Some(HostGrant::Budget { capacity, left }), ..Self::host(sample) }
+        let mut reading = Self { grant: Some(HostGrant::Budget { capacity, left }), ..Self::host(sample) };
+        reading.cache_reserve = unified_gpu_bank_reserve(sample.reclaim_band, sample.page_bytes, sample.total);
+        reading
     }
 
-    /// Add `dedicated` bytes of OS-unmanaged device-dedicated memory (e.g.
-    /// Windows DXGI `DedicatedVideoMemory` or a Linux driver's carve-out on an
-    /// integrated GPU whose placement spans `[DeviceMemory(dedicated),
-    /// HostRam(beyond)]`) to this unified host reading's total, and the
+    /// Add `dedicated` bytes of OS-unmanaged device-dedicated memory (Windows
+    /// DXGI `DedicatedVideoMemory` on an integrated GPU whose placement spans
+    /// `[DeviceMemory(dedicated), HostRam(beyond)]`, every kind charged alike
+    /// along it) to this unified host reading's total, and the
     /// `free` of them the device's sample leaves to its immediate free supply.
     /// The carve-out's use shows in no host counter: added whole, a full
     /// carve-out reads as free and the process's bytes in it as unobserved,
@@ -409,22 +573,15 @@ impl Reading {
 
     /// Elastic-cache-only headroom reserved below `budget()`:
     /// - explicit device reserve attached via [`Self::with_cache_reserve`]
-    ///   (e.g. discrete CUDA primary-context reserve), and
-    /// - [`unified_gpu_bank_reserve`] on unified GPU host stores without a
-    ///   wired ceiling (`HostGrant::Limit` / `HostGrant::Budget` on a
-    ///   host-paged store, e.g. Linux/Windows unified CUDA or Vulkan).
+    ///   (e.g. discrete CUDA measured primary-context overhead), or
+    /// - OS-derived UMA compaction/reclaim reserve populated by
+    ///   [`Self::host_limit`] / [`Self::host_budget`] via
+    ///   [`unified_gpu_bank_reserve`].
     ///
     /// Never subtracted from `budget()` or resident admission `room()`, and
     /// never excludes `cold_reclaimable`.
     pub(crate) fn cache_reserve(&self) -> u64 {
-        let unified = if self.paging.is_some()
-            && matches!(self.grant, Some(HostGrant::Limit(_) | HostGrant::Budget { .. }))
-        {
-            unified_gpu_bank_reserve(self.total)
-        } else {
-            0
-        };
-        self.cache_reserve.max(unified)
+        self.cache_reserve
     }
 
     pub fn total(&self) -> u64 {
@@ -585,6 +742,69 @@ pub(crate) struct Boundary {
     /// below it, so a boundary sheds cache alone and never the floor the
     /// load serves with.
     committed: u64,
+    /// Others' swap-out since the window began ([`Displaced`]).
+    displaced: Option<Displaced>,
+    /// Backoff on regrowth that others' swap-out answers ([`Regrowth`]).
+    regrowth: Regrowth,
+    /// Optional measured backing volume bandwidth (bytes/s) used to scale the
+    /// paging thrash threshold proportionally to device I/O speed.
+    volume_bps: Option<f64>,
+}
+
+/// Exponential backoff on lifting B where lifting it displaced others: each
+/// time others lose pages to swap within a lift's dwell (the dwell its
+/// strikes set: the calm-probe base ([`calm_probe_base`]) doubling per strike up to
+/// `1 << CALM_PROBE_MAX_SHIFT`), it is a strike, and no lift follows until
+/// that dwell passes. A program that frees and takes memory again (a game's
+/// loading screens) settles B below its peak, instead of the bank regrowing
+/// into it and swapping it out at each turn. A dwell of the longest with no
+/// swap-out forgets the strikes.
+#[derive(Clone, Copy, Debug, Default)]
+struct Regrowth {
+    strikes: u32,
+    /// When B last rose (an exogenous release or a calm probe).
+    lifted: Option<Instant>,
+    /// When others last lost pages to swap.
+    displaced: Option<Instant>,
+    /// No lift before this instant.
+    held_until: Option<Instant>,
+}
+
+impl Regrowth {
+    /// The dwell `strikes` set over the counters' `lag`.
+    fn dwell(strikes: u32, lag: Duration) -> Duration {
+        calm_probe_base(lag).saturating_mul(1u32 << strikes.min(CALM_PROBE_MAX_SHIFT))
+    }
+
+    /// Others lost pages to swap at `at`, the counters lagging by `lag`.
+    fn displaced(&mut self, at: Instant, lag: Duration) {
+        let longest = Self::dwell(CALM_PROBE_MAX_SHIFT, lag);
+        if self.displaced.is_some_and(|last| at.saturating_duration_since(last) > longest) {
+            self.strikes = 0;
+        }
+        if self.lifted.is_some_and(|lifted| at.saturating_duration_since(lifted) <= Self::dwell(self.strikes, lag)) {
+            self.strikes = self.strikes.saturating_add(1);
+            self.held_until = Some(at + Self::dwell(self.strikes - 1, lag));
+        }
+        self.displaced = Some(at);
+    }
+
+    fn holds(&self, at: Instant) -> bool {
+        self.held_until.is_some_and(|until| at < until)
+    }
+
+    fn lifted(&mut self, at: Instant) {
+        self.lifted = Some(at);
+    }
+}
+
+/// Others' pages written out to swap across readings: the counts at the
+/// last reading and the bytes others lost since `since`.
+#[derive(Clone, Copy, Debug)]
+struct Displaced {
+    last: SwappedOut,
+    since: Instant,
+    bytes: u64,
 }
 
 /// What one reading gives the boundary.
@@ -723,13 +943,29 @@ impl Boundary {
                 }
             }
         }
+        // Others' pages leaving RAM while free memory is scarce: yield what
+        // they lost. Above the scarcity threshold the OS swaps idle pages out
+        // whatever we hold (a high `vm.swappiness` prefers it to dropping
+        // clean cache), so their swap-out there is not ours to answer, as OS
+        // pressure there is not either.
+        let displaced = self.displaced(paging.swapped_out, at).filter(|_| scarce_free);
+        if displaced.is_some() {
+            self.regrowth.displaced(at, lag);
+        }
+        if displaced.is_some() && unit > 0 && held > self.committed {
+            pressure_trigger = Some(pressure_trigger.map_or(seismic::PressureLevel::Warn, |level| level.max(seismic::PressureLevel::Warn)));
+        }
         self.pressed = pressure_trigger;
         if self.pressed.is_some() {
             // Each pressure event or standing dwell lowers B by one block
-            // (or `events` blocks) even if an earlier async shrink is still
-            // releasing toward the previous cap, never below committed memory.
+            // (or `events` blocks), and others' swap-out by what they lost,
+            // even if an earlier async shrink is still releasing toward the
+            // previous cap, never below committed memory.
             let step_units = events.max(1);
-            let blocks = unit.saturating_mul(step_units);
+            // Others' swap-out yields twice what they lost and their rise
+            // since the reading before (`others_step`): they still grow.
+            let yields = displaced.map_or(0, |bytes| bytes.saturating_add(others_step).saturating_mul(DISPLACED_GAIN));
+            let blocks = unit.saturating_mul(step_units).max(yields.div_ceil(unit.max(1)).saturating_mul(unit));
             let bytes = held.saturating_sub(blocks).max(self.committed);
             let anchor = held.saturating_add(free);
             let cap = match self.cap {
@@ -747,13 +983,19 @@ impl Boundary {
             };
             self.cap = Some(cap);
         }
-        let pressure_calm = self.level.is_none() || (self.pressed.is_none() && !scarce_free);
+        // Calm: nothing pressed at this reading, and no OS pressure under
+        // scarcity. Others' swap-out presses with no OS level.
+        let pressure_calm = self.pressed.is_none() && (self.level.is_none() || !scarce_free);
         let Some(harm) = paging.harm else {
             // No share of the process's is counted: nothing judges harm,
             // growth or a step; B, where pressure set it, lifts on others' release.
             self.unjudged = true;
             if pressure_calm {
-                self.raise_on_exogenous_release(held, free, room, unit, threshold, at);
+                // Where the OS counts swap-out, others' swap-out judges a
+                // probe as harm does elsewhere.
+                if !self.raise_on_exogenous_release(held, free, room, unit, threshold, at) && paging.swapped_out.is_some() {
+                    self.probe_after_calm(held, room, unit, threshold, lag, at);
+                }
             } else if let Some(cap) = self.cap.as_mut() {
                 cap.calm_since = None;
             }
@@ -777,9 +1019,11 @@ impl Boundary {
         let harmed_bytes = harmed.saturating_mul(paging.page_bytes);
         let rate_bps = harmed_bytes as f64 / span;
         let scarce = scarce_free;
-        let no_exogenous_relief = free <= last.free.saturating_add(EXOGENOUS_RELIEF_TOLERANCE)
-            && room <= last.room.saturating_add(EXOGENOUS_RELIEF_TOLERANCE);
-        let excess_span = ((rate_bps - THRASH_RATE_BPS).max(0.0) * span).round() as u64;
+        let relief_tol = exogenous_relief_tolerance(unit, threshold);
+        let no_exogenous_relief = free <= last.free.saturating_add(relief_tol)
+            && room <= last.room.saturating_add(relief_tol);
+        let thrash_bps = thrash_rate_bps(self.volume_bps, paging.page_bytes);
+        let excess_span = ((rate_bps - thrash_bps).max(0.0) * span).round() as u64;
         let confirmed_excess = if scarce && no_exogenous_relief && excess_span > 0 {
             let streak = self.thrash.get_or_insert(ThrashStreak {
                 since: last.at,
@@ -869,7 +1113,7 @@ impl Boundary {
         let calm = !thrashing && self.thrash.is_none() && self.step.is_none() && pressure_calm;
         if calm {
             if !self.raise_on_exogenous_release(held, free, room, unit, threshold, at) {
-                self.probe_after_calm(held, room, unit, threshold, at);
+                self.probe_after_calm(held, room, unit, threshold, lag, at);
             }
         } else if let Some(cap) = self.cap.as_mut() {
             cap.calm_since = None;
@@ -882,8 +1126,40 @@ impl Boundary {
     /// `cold` overhang remains above the raised ceiling (`raised >= room` or
     /// `room <= held + free + unit`), so an exogenous release never triggers an
     /// unbounded leap into a known `Harm` wall. Returns whether `cap` moved.
+    /// Fold in the swap-out counts at `at`: the bytes others lost to swap
+    /// within [`DISPLACED_WINDOW`] once they reach [`DISPLACED_TRIGGER`]
+    /// (the window then starts again), none below it. The process's own
+    /// rise out of RAM is its own, never others'.
+    fn displaced(&mut self, now: Option<SwappedOut>, at: Instant) -> Option<u64> {
+        let Some(now) = now else {
+            self.displaced = None;
+            return None;
+        };
+        let Some(mut window) = self.displaced else {
+            self.displaced = Some(Displaced { last: now, since: at, bytes: 0 });
+            return None;
+        };
+        let others = now.machine.saturating_sub(window.last.machine).saturating_sub(now.own.saturating_sub(window.last.own));
+        window.last = now;
+        if at.saturating_duration_since(window.since) > DISPLACED_WINDOW {
+            window.since = at;
+            window.bytes = 0;
+        }
+        window.bytes = window.bytes.saturating_add(others);
+        let fired = (window.bytes >= DISPLACED_TRIGGER).then_some(window.bytes);
+        if fired.is_some() {
+            window.since = at;
+            window.bytes = 0;
+        }
+        self.displaced = Some(window);
+        fired
+    }
+
     fn raise_on_exogenous_release(&mut self, held: u64, free: u64, room: u64, unit: u64, threshold: u64, at: Instant) -> bool {
         let Some(cap) = self.cap else { return false };
+        if self.regrowth.holds(at) {
+            return false;
+        }
         let max_lift_gain = threshold.max(unit);
         let min_gain = cap.step.min(max_lift_gain).max(unit);
         let held_plus_free = held.saturating_add(free);
@@ -893,6 +1169,7 @@ impl Boundary {
             return false;
         }
         let raised = cap.bytes.saturating_add(gain);
+        self.regrowth.lifted(at);
         let no_cold_overhang = room <= held_plus_free.saturating_add(unit);
         if no_cold_overhang || raised >= room {
             self.cap = None;
@@ -909,24 +1186,30 @@ impl Boundary {
         true
     }
 
-    /// After sustained uninterrupted calm under a standing cap on a judged OS,
-    /// raise `cap.bytes` by one bounded probe increment (never clearing to
-    /// `None`) with exponential backoff across consecutive wall-hit strikes.
-    fn probe_after_calm(&mut self, held: u64, room: u64, unit: u64, threshold: u64, at: Instant) {
+    /// After sustained uninterrupted calm under a standing cap on a judged OS
+    /// (or one that counts swap-out), raise `cap.bytes` by one bounded probe
+    /// increment (never clearing to `None`) with exponential backoff across
+    /// consecutive wall-hit strikes (harm's, or [`Regrowth`]'s swap-out).
+    fn probe_after_calm(&mut self, held: u64, room: u64, unit: u64, threshold: u64, lag: Duration, at: Instant) {
+        if self.regrowth.holds(at) {
+            return;
+        }
+        let strikes = self.regrowth.strikes;
         let Some(cap) = self.cap.as_mut() else { return };
         if unit == 0 {
             return;
         }
         let since = *cap.calm_since.get_or_insert(at);
-        let dwell = CALM_PROBE_BASE.saturating_mul(1u32 << cap.strikes.min(CALM_PROBE_MAX_SHIFT));
+        let dwell = Regrowth::dwell(cap.strikes.max(strikes), lag);
         if at.saturating_duration_since(since) < dwell {
             return;
         }
-        let probe = unit.max(CALM_PROBE_MIN_BYTES).min(threshold.max(unit));
+        let probe = calm_probe_bytes(unit, threshold);
         let next = cap.bytes.saturating_add(probe);
         if held.saturating_add(probe) > cap.bytes && room >= next {
             cap.bytes = next;
             cap.calm_since = Some(at);
+            self.regrowth.lifted(at);
         }
     }
 
@@ -1046,6 +1329,7 @@ mod tests {
             cold: 0,
             own_cold: None,
             pressure: Some(pressure),
+            swapped_out: None,
             counted: seismic::Counted { at, lag: LAG },
         };
         Observed { paging, reclaim_band, others_step: 0, allocated: held, held, room: held + free, free, unit, events, committed: 20 * GB }
@@ -1159,6 +1443,122 @@ mod tests {
     ///   (macOS/Linux) where standing `Warn` is normal desktop compressor state;
     /// - `Critical` past 250 ms on every OS while `free <= scarcity_threshold`;
     /// - neither fires when immediate `free` exceeds `scarcity_threshold`.
+    /// A 64 GiB Linux host at `vm.swappiness = 150` with zram, unjudged (the
+    /// engine shares its cgroup): another program takes memory and the kernel
+    /// swaps others' pages out while PSI reads Normal. Where free memory is
+    /// plentiful the OS swaps idle pages whatever the process holds, and
+    /// that swap-out never moves B. Where free memory is scarce (a reclaim
+    /// band of 4 GiB here, free of 2-3 GiB), the boundary yields twice what
+    /// others lost to swap at the reading that shows it, in whole blocks,
+    /// never below committed; the process's own swap-out and the OS's slow
+    /// aging of idle pages to swap never move it; and B lifts once the other
+    /// program frees its memory.
+    #[test]
+    fn others_swap_out_yields_their_bytes_only_where_free_is_scarce() {
+        let start = Instant::now();
+        let unit = 384 * MB;
+        let held = 50 * GB;
+        let plentiful = |at: Duration, machine: u64| {
+            let mut o = obs(start + at, 64 * MB, 0, held, 20 * GB, unit, 0, seismic::PressureLevel::Normal);
+            o.paging.harm = None;
+            o.paging.pressure = None;
+            o.paging.swapped_out = Some(SwappedOut { machine, own: 0 });
+            o
+        };
+        let mut calm = Boundary::default();
+        calm.observe(plentiful(Duration::ZERO, 10 * GB));
+        calm.observe(plentiful(Duration::from_millis(80), 14 * GB));
+        assert_eq!(calm.pressed(), None, "others' swap-out beside plentiful free memory is the OS's own policy");
+        assert_eq!(calm.cap(), None);
+        let read = |at: Duration, held: u64, free: u64, machine: u64, own: u64| {
+            let mut o = obs(start + at, 4 * GB, 0, held, free, unit, 0, seismic::PressureLevel::Normal);
+            o.paging.harm = None;
+            o.paging.pressure = None;
+            o.paging.swapped_out = Some(SwappedOut { machine, own });
+            o
+        };
+        let mut boundary = Boundary::default();
+        boundary.observe(read(Duration::ZERO, held, 3 * GB, 10 * GB, 0));
+        // Idle aging: 16 MiB a second, never 32 MiB within one window.
+        for sec in 1..=5u64 {
+            boundary.observe(read(Duration::from_millis(1100 * sec), held, 3 * GB, 10 * GB + sec * 16 * MB, 0));
+            assert_eq!(boundary.pressed(), None, "idle aging at {sec}");
+            assert_eq!(boundary.cap(), None);
+        }
+        let base = 10 * GB + 5 * 16 * MB;
+        // The process's own 1 GiB out to swap is its own.
+        boundary.observe(read(Duration::from_millis(6000), held, 3 * GB, base + GB, GB));
+        assert_eq!(boundary.pressed(), None);
+        assert_eq!(boundary.cap(), None);
+        // Others lose 1.2 GiB to swap within one decode step.
+        boundary.observe(read(Duration::from_millis(6080), held, 2 * GB, base + GB + 1200 * MB, GB));
+        assert_eq!(boundary.pressed(), Some(seismic::PressureLevel::Warn));
+        // Twice what they lost, in whole blocks.
+        let yielded = (2 * 1200 * MB).div_ceil(unit) * unit;
+        assert_eq!(boundary.cap(), Some(held - yielded));
+        // A further 40 MiB within the window lowers it again: 80 MiB, one block.
+        boundary.observe(read(Duration::from_millis(6160), held - yielded, 2 * GB + yielded, base + GB + 1240 * MB, GB));
+        assert_eq!(boundary.cap(), Some(held - yielded - unit));
+        // Never below committed (`obs` commits 20 GiB).
+        boundary.observe(read(Duration::from_millis(6240), 21 * GB, 31 * GB, base + GB + 40 * GB, GB));
+        assert_eq!(boundary.cap(), Some(20 * GB));
+        // The other program exits: free rises with no swap-out, and B lifts.
+        boundary.observe(read(Duration::from_millis(9000), 21 * GB, 45 * GB, base + GB + 40 * GB, GB));
+        assert!(boundary.cap().is_none_or(|cap| cap > 20 * GB), "B lifts on others' release: {:?}", boundary.cap());
+    }
+
+    /// A program that frees and takes its memory again (a game's loading
+    /// screens): the first release lifts B at once; others' swap-out within
+    /// the lift's dwell is a strike, and the next release lifts only once the
+    /// doubled dwell has passed; a dwell of the longest with no swap-out
+    /// forgets the strikes.
+    #[test]
+    fn regrowth_that_displaces_others_backs_off_exponentially() {
+        let start = Instant::now();
+        let unit = 384 * MB;
+        let mut out = 10 * GB;
+        let mut read = |boundary: &mut Boundary, at: Duration, held: u64, free: u64, lost: u64| {
+            out += lost;
+            let mut o = obs(start + at, 64 * MB, 0, held, free, unit, 0, seismic::PressureLevel::Normal);
+            o.paging.harm = None;
+            o.paging.pressure = None;
+            o.paging.swapped_out = Some(SwappedOut { machine: out, own: 0 });
+            boundary.observe(o);
+        };
+        let s = Duration::from_secs;
+        let mut boundary = Boundary::default();
+        read(&mut boundary, s(0), 50 * GB, 3 * GB, 0);
+        // The game takes 8 GiB: others lose 4 GiB to swap; B yields it.
+        read(&mut boundary, s(1), 50 * GB, 256 * MB, 4 * GB);
+        let capped = boundary.cap().expect("swap-out sets B");
+        assert!(capped <= 46 * GB);
+        // The game frees: B lifts at once (no strike yet).
+        read(&mut boundary, s(10), capped, 12 * GB, 0);
+        let lifted = boundary.cap().map_or(u64::MAX, |cap| cap);
+        assert!(lifted > capped, "first release lifts B: {lifted} vs {capped}");
+        // It takes the memory again within 30 s of the lift: a strike.
+        read(&mut boundary, s(20), 50 * GB, 256 * MB, 4 * GB);
+        let capped = boundary.cap().expect("swap-out sets B");
+        // It frees again: held for the strike's dwell (30 s from the strike).
+        read(&mut boundary, s(30), capped, 12 * GB, 0);
+        assert_eq!(boundary.cap(), Some(capped), "lift held within the dwell");
+        read(&mut boundary, s(49), capped, 12 * GB + 64 * MB, 0);
+        assert_eq!(boundary.cap(), Some(capped), "lift held within the dwell");
+        read(&mut boundary, s(51), capped, 12 * GB + 2 * GB, 0);
+        assert!(boundary.cap().is_none_or(|cap| cap > capped), "lift past the dwell: {:?}", boundary.cap());
+        // Again within the (now doubled) dwell: a second strike, held 60 s.
+        read(&mut boundary, s(60), 50 * GB, 256 * MB, 4 * GB);
+        let capped = boundary.cap().expect("swap-out sets B");
+        read(&mut boundary, s(115), capped, 14 * GB, 0);
+        assert_eq!(boundary.cap(), Some(capped), "second strike holds 60 s");
+        read(&mut boundary, s(121), capped, 16 * GB, 0);
+        assert!(boundary.cap().is_none_or(|cap| cap > capped));
+        // Eight quiet minutes forget the strikes: the next displacement after
+        // a lift holds only the base dwell again.
+        read(&mut boundary, s(121 + 481), 50 * GB, 256 * MB, 4 * GB);
+        assert_eq!(boundary.regrowth.strikes, 0, "strikes forgotten after the longest dwell");
+    }
+
     #[test]
     fn standing_pressure_yields_past_dwell_even_without_edge_events() {
         let start = Instant::now();
@@ -1340,7 +1740,8 @@ mod tests {
                 cold,
                 own_cold: None,
                 pressure: Some(seismic::PressureLevel::Normal),
-                counted: seismic::Counted { at, lag: LAG },
+                swapped_out: None,
+            counted: seismic::Counted { at, lag: LAG },
             },
             reclaim_band: MACOS_64G_BAND,
             others_step: 0,
@@ -1379,13 +1780,14 @@ mod tests {
             );
         }
 
-        // After CALM_PROBE_BASE (30 s) of uninterrupted calm (starting from step close at sec 4),
-        // `cap` probes upward by one bounded increment (256 MiB), never clearing to `None`.
+        // After calm_probe_base (30 s) of uninterrupted calm (starting from step close at sec 4),
+        // `cap` probes upward by one bounded increment (`calm_probe_bytes(unit, threshold)`), never clearing to `None`.
         boundary.observe(obs_with_cold(start + Duration::from_secs(35), 2 * rate_pages, wall, 3300 * MB, 4000 * MB));
-        let probed = wall + CALM_PROBE_MIN_BYTES;
+        let expected_probe = calm_probe_bytes(unit, scarcity_threshold(MACOS_64G_BAND, unit, 0));
+        let probed = wall + expected_probe;
         assert_eq!(boundary.cap(), Some(probed), "sustained calm probes by one bounded increment");
 
-        // Probe grows +256 MiB and hits the exact same Harm wall -> snaps back to `wall` with backoff strike 1.
+        // Probe grows and hits the exact same Harm wall -> snaps back to `wall` with backoff strike 1.
         let mut pages = 2 * rate_pages;
         pages += rate_pages;
         boundary.observe(obs_with_cold(start + Duration::from_secs(36), pages, probed, 0, 500 * MB));
@@ -1393,9 +1795,9 @@ mod tests {
         boundary.observe(obs_with_cold(start + Duration::from_secs(37), pages, probed, 0, 500 * MB));
         assert_eq!(boundary.cap(), Some(wall), "failed probe snaps back to wall");
 
-        // Shrink back -256 MiB (returning 256 MiB to `free`, preserving `held + free == anchor`)
+        // Shrink back (returning probe bytes to `free`, preserving `held + free == anchor`)
         // and wait 40 s (> 30 s base, < 60 s backed-off dwell): must NOT probe yet.
-        let free_after_probe_shrink = CALM_PROBE_MIN_BYTES;
+        let free_after_probe_shrink = expected_probe;
         boundary.observe(obs_with_cold(start + Duration::from_secs(38), pages, wall, free_after_probe_shrink, 4000 * MB));
         boundary.observe(obs_with_cold(start + Duration::from_secs(78), pages, wall, free_after_probe_shrink, 4000 * MB));
         assert_eq!(boundary.cap(), Some(wall), "backed-off dwell (60 s) holds steady at +40 s");
@@ -1517,13 +1919,65 @@ mod tests {
     }
 
     #[test]
-    fn execution_reserve_caps_at_two_gib_while_preserving_floor_and_limit() {
-        assert_eq!(Ceiling::execution_reserve_for(256 * MB), 256 * MB);
-        assert_eq!(Ceiling::execution_reserve_for(4 * GB), 512 * MB);
-        assert_eq!(Ceiling::execution_reserve_for(12 * GB), 1 * GB);
-        assert_eq!(Ceiling::execution_reserve_for(24 * GB), 2 * GB);
-        assert_eq!(Ceiling::execution_reserve_for(32 * GB), 2 * GB);
-        assert_eq!(Ceiling::execution_reserve_for(48 * GB), 2 * GB);
-        assert_eq!(Ceiling::execution_reserve_for(64 * GB), 2 * GB);
+    fn os_and_driver_derived_reserves_cover_linux_uma_cuda_and_metal() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        // 1. Linux UMA: `/proc/zoneinfo` `high` watermarks + `/proc/sys/vm/min_free_kbytes`.
+        // Realistic 128 GiB UMA host (4 KiB pages, DMA32 + Normal zones):
+        // Normal high = 76_800 pages (300 MiB), DMA32 high = 2_048 pages (8 MiB),
+        // min_free_kbytes = 46_340 KiB (~45.3 MiB) -> total = 308 MiB + 46_340 KiB.
+        let zoneinfo_128g = "\
+Node 0, zone    DMA32
+  pages free     100000
+        min      1024
+        low      1536
+        high     2048
+Node 0, zone   Normal
+  pages free     30000000
+        min      10561
+        low      43680
+        high     76800
+";
+        let reserve_128g = parse_linux_uma_reserve(zoneinfo_128g, Some(46_340), 4096).unwrap();
+        assert_eq!(reserve_128g, (2_048 + 76_800) * 4096 + 46_340 * 1024);
+
+        // When `min_free_kbytes` is absent, falls back to summed zone `min` pages.
+        let reserve_from_zone_min = parse_linux_uma_reserve(zoneinfo_128g, None, 4096).unwrap();
+        assert_eq!(reserve_from_zone_min, (2_048 + 76_800 + 1_024 + 10_561) * 4096);
+
+        // Empty or missing zoneinfo returns None cleanly.
+        assert_eq!(parse_linux_uma_reserve("", Some(65536), 4096), None);
+
+        // 2. CUDA: measured `free_before_ctx - free_after_ctx` on 12 GB, 24 GB, 32 GB.
+        // 12 GB RTX 3060 (~280 MiB primary context):
+        assert_eq!(
+            cuda_primary_ctx_reserve(Some(12 * GIB - 200 * MIB), 12 * GIB - 480 * MIB, 12 * GIB),
+            280 * MIB
+        );
+        // 24 GB A10G (~258 MiB primary context):
+        assert_eq!(
+            cuda_primary_ctx_reserve(Some(24 * GIB), 24 * GIB - 258 * MIB, 24 * GIB),
+            258 * MIB
+        );
+        // 32 GB RTX 5090 (~410 MiB primary context):
+        assert_eq!(
+            cuda_primary_ctx_reserve(Some(32 * GIB), 32 * GIB - 410 * MIB, 32 * GIB),
+            410 * MIB
+        );
+        // Direct open without prior unopened sample uses initial post-open driver delta:
+        assert_eq!(
+            cuda_primary_ctx_reserve(None, 24 * GIB - 320 * MIB, 24 * GIB),
+            320 * MIB
+        );
+
+        // 3. Metal: `Ceiling::execution_reserve()` derives from OS `reclaim_band`, bounded by `limit`.
+        let m4_sample = seismic::host_samples::m4_pro();
+        let reading = Reading::unified(&m4_sample, seismic::fixtures::M4_PRO_WORKING_SET);
+        let ceiling = reading.ceiling().expect("unified Metal reading has a wired ceiling");
+        assert_eq!(ceiling.execution_reserve(), m4_sample.reclaim_band);
+        // Bounded by `limit` even if `reclaim_band` exceeds a tiny working set.
+        let tiny = Reading::unified(&m4_sample, 256 * MIB);
+        assert_eq!(tiny.ceiling().unwrap().execution_reserve(), 256 * MIB);
     }
 }

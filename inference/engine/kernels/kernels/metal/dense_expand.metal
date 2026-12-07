@@ -21,9 +21,9 @@ typedef ELEMENT_OF(SEISMIC_NORM) norm_element;
 // The rows both weights take (the normalized rows, or NVFP4 operands): the
 // GEMV row classes form them while staging, the normalize launches into
 // the scratch every other form reads.
-constant constexpr bool NVFP4 =
-    projection::OperandRecipe<packets::W0_OPERANDS_NVFP4, packets::W1_OPERANDS_NVFP4>::NVFP4;
-typedef projection::operands<NVFP4> Operands;
+constant constexpr int OPERAND_RECIPE =
+    projection::OperandRecipe<packets::W0_OPERAND_RECIPE, packets::W1_OPERAND_RECIPE>::RECIPE;
+typedef projection::operands<OPERAND_RECIPE> Operands;
 
 #define PROJECTION_ARGUMENTS                                                            \
     device const float *residual [[buffer(SEISMIC_BUFFER_RESIDUAL)]],                   \
@@ -57,7 +57,8 @@ typedef projection::operands<NVFP4> Operands;
 // form past the GEMV reads.
 #define PROJECTION_OPERANDS                                                             \
     const uint m = uint(SEISMIC_DIM_O), n = uint(SEISMIC_DIM_F), k = uint(SEISMIC_DIM_H); \
-    projection::Rms<activation_element, norm_element, projection::SelectedRows> raw{residual,   \
+    projection::InputOf<activation_element, norm_element, projection::SelectedRows,     \
+        SEISMIC_DIM_NM, SEISMIC_DIM_PT>::type raw{residual,                             \
         SEISMIC_RESIDUAL_STRIDE_0, SEISMIC_RESIDUAL_STRIDE_1, norm, SEISMIC_NORM_STRIDE_0, \
         as_type<float>(uint(SEISMIC_PARAM_EPS)), k, {out_rows}};                        \
     const projection::Plain<activation_element, projection::AllRows> in{normalized, k, 1, k, {}}; \

@@ -35,6 +35,10 @@ impl VulkanOpened {
             // The store of every kind the device's placements allocate in.
             kinds: memory.kind_stores(),
             host: memory.host_store(),
+            // The device's own memory as its kernel driver counts it, which
+            // a block of a device-local type is admitted by beside its heap's
+            // budget, so the block lies where its type says.
+            own_left: Some(Arc::new(seismic_discovery::device_memory_left)),
         };
         let service = seismic_vulkan::Device::open(uuid, stores, probed).map_err(|error| match error {
             seismic_vulkan::OpenError::Missing => OpenError::IdentityChanged(info.selector()),
@@ -67,7 +71,9 @@ impl VulkanOpened {
     /// A buffer charged as `charge` says, landing on the first of its kinds
     /// with room, ordered by
     /// `access`'s hazard domain where given; it lies along the path of the
-    /// kind it landed in ([`seismic_vulkan::Buffer::kind`]).
+    /// kind it landed in ([`seismic_vulkan::Buffer::kind`]). Each store's
+    /// kinds are tried in turn, charged to that store's entry: a store
+    /// short of room (a capacity refusal) passes the buffer to the next.
     pub(crate) fn allocate_contract(
         &self,
         charge: crate::memory::AllocationCharge<'_>,
@@ -75,28 +81,38 @@ impl VulkanOpened {
         alignment: u64,
         access: Option<Arc<driver::AccessGroup>>,
     ) -> Result<Arc<Allocation>, ExecutionError> {
-        let crate::memory::AllocationCharge { entry, kinds } = charge;
-        driver::allocate_in(self.allocation_limits(), &self.memory, bytes, alignment, access, || {
-            let buffer = self.service.allocate_kinds(kinds, bytes, alignment, entry)?;
-            let kind = buffer.kind();
-            let storage: Box<dyn Storage> = Box::new(VulkanStorage { service: self.service.clone(), buffer: Arc::new(buffer) });
-            Ok((kind, storage))
-        })
+        let (last, earlier) = charge.stores.split_last().expect("an allocation is charged in a store");
+        let allocate = |kinds: &[u32], entry: &Arc<dyn crate::memory::Entry>| {
+            driver::allocate_in(self.allocation_limits(), &self.memory, bytes, alignment, access.clone(), || {
+                let buffer = self.service.allocate_kinds(kinds, bytes, alignment, entry)?;
+                let kind = buffer.kind();
+                let storage: Box<dyn Storage> = Box::new(VulkanStorage { service: self.service.clone(), buffer: Arc::new(buffer) });
+                Ok((kind, storage))
+            })
+        };
+        for (kinds, entry) in earlier {
+            match allocate(kinds, entry) {
+                Err(error) if error.capacity_refusal().is_some() => continue,
+                done => return done,
+            }
+        }
+        allocate(&last.0, last.1)
     }
 
-    /// One block of a granule pool, one memory object of `kind` and the
-    /// buffer bound to it, lying along the kind's path
-    /// (`driver::Opened::allocate_block`).
+    /// One block of a granule pool, one memory object on the first kind of
+    /// `kinds` with room and the buffer bound to it, lying along the landed
+    /// kind's path (`driver::Opened::allocate_block`).
     pub(crate) fn allocate_block(
         &self,
-        kind: u32,
+        kinds: &[u32],
         bytes: u64,
         entry: &Arc<dyn crate::memory::Entry>,
         access: Arc<driver::AccessGroup>,
         fill: seismic_memory::SlabFill,
     ) -> Result<Arc<Allocation>, ExecutionError> {
         self.allocation_limits().admit_bytes(bytes)?;
-        let buffer = self.service.allocate_block(kind, bytes, entry, fill)?;
+        let buffer = self.service.allocate_block_kinds(kinds, bytes, entry, fill)?;
+        let kind = buffer.kind();
         Ok(Allocation::new_in(
             driver::fresh_allocation_identity(),
             bytes,
@@ -164,5 +180,5 @@ pub(crate) fn test_stores(info: &seismic_vulkan::DeviceInfo) -> seismic_vulkan::
     let store: Arc<dyn crate::memory::Store> =
         Arc::new(seismic_memory::entry::Tally::unbounded(seismic_topology::StoreIdentity::HostRam));
     let kinds = (0..info.memory.types.len() as u32).map(|kind| (kind, store.clone())).collect();
-    seismic_vulkan::MemoryStores { kinds, host: store }
+    seismic_vulkan::MemoryStores { kinds, host: store, own_left: None }
 }

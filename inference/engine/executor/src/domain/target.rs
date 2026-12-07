@@ -158,7 +158,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         reservation: TargetGraphReservation,
     ) -> Result<TargetFlight<F>, SubmitFailure> {
         let (mut work, front) = match reservation {
-            TargetGraphReservation::Claim(slots) => self.claim_queued(operations, slots),
+            TargetGraphReservation::Claim(slots) => match self.claim_queued(operations, slots) {
+                Ok(claimed) => claimed,
+                Err(error) => return Err(SubmitFailure::Failed(error)),
+            },
             TargetGraphReservation::Launch(reservation) => {
                 match self.launch_target(operations, reservation) {
                     Ok(launched) => launched,
@@ -238,7 +241,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         };
         let rest = match self.behind(operations) {
             Behind::Chain { chunks } => {
-                self.build_chain(operations, &first, priming.as_ref(), chunks)
+                self.build_chain(operations, &first, priming.as_ref().map(|p| &p.advance), chunks)
             }
             Behind::Nothing | Behind::Continuation { .. } | Behind::NextChunk { .. } => Ok((Vec::new(), Vec::new())),
         };
@@ -291,6 +294,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let work = TargetWork {
             runnable: self.service_start(&flight_requests, started),
             verifies: operations.iter().any(|operation| self.verify_pass(operation)),
+            demands_features: operations.iter().any(|operation| {
+                matches!(operation, Operation::Forward { demand, .. } if demand.contains(crate::batching::Demand::FEATURES))
+            }),
             requests,
             submission,
             priming: None,
@@ -389,7 +395,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             .map(|readout| readout.features.clone())
             .expect("invariant violated: a primed prompt chunk publishes no features");
         let store = self.head_store.clone().expect("invariant violated: a drafter entry without a drafter store");
-        let vocabulary = self.definition.decoder.vocabulary as usize;
+        let vocabulary = self.definition.decoder.active_vocabulary() as usize;
         let class_limits = self.head_class_limits();
         let batch = match self.execution.policy().method().draft_form() {
             Some(crate::DraftForm::Block) => self
@@ -729,7 +735,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let (slots, conditioning_slices): (Vec<_>, Vec<_>) = prepared.into_iter().unzip();
         let batch = match ValidatedTargetBatch::covering(
             &slots,
-            self.definition.decoder.vocabulary as usize,
+            self.definition.decoder.active_vocabulary() as usize,
             class_limits,
             segments,
         ) {
@@ -865,11 +871,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         &mut self,
         flight: TargetWork<F>,
     ) -> Result<Vec<PendingOperationOutcome>, DomainError> {
+        let cold_prep = self.family.target_cold_prep(&flight.submission);
         let completed = match flight.submission.finish() {
             Ok(completed) => completed,
             Err(error) => {
                 return Err(DomainError::Device(error));
             }
+        };
+        let target_ended = Instant::now();
+        // A 1-row `FrontEntry::Verify` re-anchor pass (`!verifies`, no chained
+        // front head, requesting `Demand::FEATURES`) is a verify-entry setup
+        // step, not steady-state plain decode `T(0)`: keep it untimed for
+        // `Passes::sums[0][0]`.
+        let verify_reanchor = !flight.verifies && flight.front.is_none() && flight.demands_features;
+        let target_timed = if verify_reanchor {
+            Timed::Untimed
+        } else {
+            self.timed(flight.epoch.filter(|_| !cold_prep))
         };
         // The expert bank's moves the device ran before this flight, which
         // it read: their failure is this flight's.
@@ -943,7 +961,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         let finish_started = Instant::now();
         let physical_duration = finish_started.saturating_duration_since(flight.runnable);
-        let timed = self.timed(flight.epoch);
+        let timed = self.timed(flight.epoch.filter(|_| !cold_prep));
         if std::env::var_os("MAGNITUDE_TRACE_FLIGHTS").is_some() {
             eprintln!(
                 "flight target duration_ms={:.3} requests={:?}",
@@ -968,6 +986,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // it fail. The step's other sequences are unaffected. A step the
         // expert bank interrupted (a late beat of its load's pulse) poisons
         // nothing: every request of it is interrupted, to be re-run (below).
+        let step_timing = crate::experts::StepTiming::measured(
+            target_ended,
+            !matches!(target_timed, Timed::Untimed),
+            !matches!(timed, Timed::Untimed),
+        );
         let crate::programs::native_target::CompletedTargetOutput {
             readout: output,
             commits,
@@ -975,7 +998,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             failures,
             experts,
             expert_step,
-        } = output.complete(batch, super::recording(self.expert_measures(), core.work())).map_err(DomainError::Invariant)?;
+        } = output
+            .complete(batch, super::recording(self.expert_measures(), core.work()), step_timing)
+            .map_err(DomainError::Invariant)?;
         let interrupted = match experts {
             crate::programs::native_target::ExpertStepEnd::Ran => None,
             crate::programs::native_target::ExpertStepEnd::Interrupted(reason) => Some(reason),

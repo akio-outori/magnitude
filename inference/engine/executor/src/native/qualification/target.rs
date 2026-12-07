@@ -1,6 +1,6 @@
 use super::super::*;
 use super::*;
-use crate::{ReadoutHead, RecurrentForm};
+use crate::{FeaturesBinding, ReadoutBinding, ReadoutHead, RecurrentForm};
 use crate::operators::routed::fused_graph::{TILE_ROWS, grouped_blocks};
 use crate::planning::RecordTensors;
 use magnitude_family_contracts::ProgressivePlane;
@@ -143,8 +143,10 @@ impl<'a> QualificationView<'a> {
                 continue;
             };
             let intermediate = &dense.intermediate;
-            if qualified.insert((binding, *intermediate)) {
-                qualify_dense(charges, kernels, binding, *intermediate, &fixture)?;
+            let label = format!("{binding:?}");
+            let rows = self.feed_forward_rows(block, &label)?;
+            if qualified.insert((binding, *intermediate, rows)) {
+                qualify_dense(charges, kernels, binding, *intermediate, rows, &fixture)?;
             }
         }
 
@@ -271,7 +273,16 @@ impl<'a> QualificationView<'a> {
             let admission = match qualified.entry((banked, binding, rows)) {
                 std::collections::hash_map::Entry::Occupied(admission) => admission.get().clone(),
                 std::collections::hash_map::Entry::Vacant(vacant) => {
-                    let requirement = self.profile.site_requirement(bank.site.as_ref().and_then(|site| site.form.activation.dtype()));
+                    let weights = binding
+                        .record
+                        .gate
+                        .map(|t| t.resident)
+                        .into_iter()
+                        .chain([binding.record.up.resident, binding.record.down.resident]);
+                    let requirement = self.profile.site_requirement(
+                        bank.site.as_ref().and_then(|site| site.form.activation.dtype()),
+                        weights,
+                    );
                     let admission = super::bank::qualify_bank(charges, banked, binding, bank, feed_forward, rows, requirement.as_ref(), self.cache)?;
                     vacant.insert(admission).clone()
                 }
@@ -292,168 +303,205 @@ impl<'a> QualificationView<'a> {
     /// final row under the exit norm, or the exit site's partials,
     /// unnormalized.
     fn qualify_exit(&self, charges: &seismic::Charges, fixture: &TargetFixture) -> Result<(), CatalogFailure> {
-        let hidden = fixture.hidden;
         let exit = crate::operators::InputForm::exit(self.geometry);
-        let exit_rows = semantic_ones(
-            charges,
-            Element::f32(),
-            &[1, exit.parts * hidden],
-            "target_readout",
-            "exit rows",
-        )?;
-        self.qualify_readout(charges, exit, &exit_rows, fixture)?;
-
-        if let (Some(binding), Some(kernel)) = (
+        let features = match (
             self.plan.target().features(),
             self.programs.target.features.as_ref(),
         ) {
-            let label = format!("{binding:?}");
-            let norm = semantic_ones(
-                charges,
-                binding.norm,
-                &[exit.norm_extent(hidden)],
-                "target_features",
-                &label,
-            )?;
-            let parts = readout_parts(
-                &exit_rows,
-                kernel.specialization().statics(),
-                "readout_features_rows",
-                &label,
-            )?;
-            let result = kernel
-                .call(charges, readout_features_rows::Args {
-                    hidden: &parts,
-                    norm: &norm,
-                    out_rows: &fixture.out_rows,
-                    epsilon: 1.0e-5,
-                })
-                .map_err(|error| qualification_dynamic("readout_features_rows", &label, error))?
-                .value;
-            require_finite_nonzero(&result, "readout_features_rows", &label)?;
-        }
-        Ok(())
+            (Some(binding), Some(kernel)) => Some((binding, kernel)),
+            _ => None,
+        };
+        qualify_exit_kernels(
+            charges,
+            exit,
+            self.plan.target().readout(),
+            &self.programs.target.readout,
+            features,
+            self.geometry.active_vocabulary(),
+            fixture,
+        )
     }
+}
 
-    /// The readout's features and head over `exit_rows`, the exit's rows.
-    fn qualify_readout(
-        &self,
-        charges: &seismic::Charges,
-        exit: crate::operators::InputForm,
-        exit_rows: &Tensor,
-        fixture: &TargetFixture,
-    ) -> Result<(), CatalogFailure> {
-        let (hidden, out_rows) = (fixture.hidden, &fixture.out_rows);
-        let binding = self.plan.target().readout();
+/// Qualifies the target decoder's exit readout and optional feature readout
+/// over `exit`'s input form (`[1, exit.parts * hidden]`).
+fn qualify_exit_kernels(
+    charges: &seismic::Charges,
+    exit: crate::operators::InputForm,
+    readout_binding: ReadoutBinding,
+    readout_kernels: &ReadoutKernels,
+    features: Option<(FeaturesBinding, &NativeKernel<readout_features_rows::Entry>)>,
+    vocabulary: u64,
+    fixture: &TargetFixture,
+) -> Result<(), CatalogFailure> {
+    let hidden = fixture.hidden;
+    let exit_rows = semantic_ones(
+        charges,
+        Element::f32(),
+        &[1, exit.parts * hidden],
+        "target_readout",
+        "exit rows",
+    )?;
+    qualify_readout_kernels(
+        charges,
+        exit,
+        &exit_rows,
+        readout_binding,
+        readout_kernels,
+        vocabulary,
+        fixture,
+    )?;
+
+    if let Some((binding, kernel)) = features {
         let label = format!("{binding:?}");
         let norm = semantic_ones(
             charges,
             binding.norm,
             &[exit.norm_extent(hidden)],
-            "target_readout",
+            "target_features",
             &label,
         )?;
-        let kernel = &self.programs.target.readout.features;
         let parts = readout_parts(
-            exit_rows,
-            kernel.specialization().statics(),
+            &exit_rows,
+            exit,
+            hidden,
             "readout_features_rows",
             &label,
         )?;
-        let features = kernel
+        let result = kernel
             .call(charges, readout_features_rows::Args {
                 hidden: &parts,
                 norm: &norm,
-                out_rows,
+                out_rows: &fixture.out_rows,
                 epsilon: 1.0e-5,
             })
             .map_err(|error| qualification_dynamic("readout_features_rows", &label, error))?
             .value;
-        require_finite_nonzero(&features, "readout_features_rows", &label)?;
-        let vocabulary = self.geometry.vocabulary;
-        let readout = match &self.programs.target.readout.head {
-            ReadoutHeadKernels::Qualified {
-                packed,
+        require_finite_nonzero(&result, "readout_features_rows", &label)?;
+    }
+    Ok(())
+}
+
+/// The readout's features and head over `exit_rows`, the exit's rows.
+fn qualify_readout_kernels(
+    charges: &seismic::Charges,
+    exit: crate::operators::InputForm,
+    exit_rows: &Tensor,
+    binding: ReadoutBinding,
+    kernels: &ReadoutKernels,
+    vocabulary: u64,
+    fixture: &TargetFixture,
+) -> Result<(), CatalogFailure> {
+    let (hidden, out_rows) = (fixture.hidden, &fixture.out_rows);
+    let label = format!("{binding:?}");
+    let norm = semantic_ones(
+        charges,
+        binding.norm,
+        &[exit.norm_extent(hidden)],
+        "target_readout",
+        &label,
+    )?;
+    let kernel = &kernels.features;
+    let parts = readout_parts(
+        exit_rows,
+        exit,
+        hidden,
+        "readout_features_rows",
+        &label,
+    )?;
+    let features = kernel
+        .call(charges, readout_features_rows::Args {
+            hidden: &parts,
+            norm: &norm,
+            out_rows,
+            epsilon: 1.0e-5,
+        })
+        .map_err(|error| qualification_dynamic("readout_features_rows", &label, error))?
+        .value;
+    require_finite_nonzero(&features, "readout_features_rows", &label)?;
+    let readout = match &kernels.head {
+        ReadoutHeadKernels::Qualified {
+            packed,
+            progressive,
+            ..
+        } => {
+            qualify_progressive(
+                charges,
                 progressive,
-                ..
-            } => {
-                qualify_progressive(
-                    charges,
-                    progressive,
-                    exit_rows,
-                    &norm,
-                    out_rows,
-                    (vocabulary, hidden),
-                    "target_readout",
-                    &label,
-                )?;
-                packed.as_ref()
-            }
-            readout => readout,
-        };
-        match (readout, binding.head) {
-            (
-                ReadoutHeadKernels::Packed { head, selected },
-                ReadoutHead::Packed {
-                    weight: element,
-                    weight_scale,
-                }
-                | ReadoutHead::Qualified {
-                    weight: element,
-                    weight_scale,
-                },
-            ) => {
-                let weight = semantic_zeros(
-                    charges,
-                    element,
-                    &[vocabulary, hidden],
-                    "target_readout",
-                    &label,
-                )?;
-                let logits = head
-                    .first()
-                    .call(charges, readout_head_rows::Args {
-                        hidden: exit_rows,
-                        norm: &norm,
-                        weight: &weight,
-                        out_rows,
-                        epsilon: 1.0e-5,
-                        softcap: 0.0,
-                        weight_scale: &semantic_ones(
-                            charges,
-                            Element::f32(),
-                            &[weight_scale],
-                            "target_readout",
-                            &label,
-                        )?,
-                    })
-                    .map_err(|error| qualification_dynamic("readout_head_rows", &label, error))?
-                    .value;
-                require_zero_result(&logits, "readout_head_rows", &label)?;
-                let rows = semantic_i32(charges, &[1], &[0], "readout_selected_rows", &label)?;
-                let selected_result = selected
-                    .first()
-                    .call(charges, readout_selected_rows::Args {
-                        hidden: exit_rows,
-                        norm: &norm,
-                        weight: &weight,
-                        out_rows,
-                        selected: &rows,
-                        epsilon: 1.0e-5,
-                        softcap: 0.0,
-                    })
-                    .map_err(|error| {
-                        qualification_dynamic("readout_selected_rows", &label, error)
-                    })?
-                    .value;
-                require_zero_result(&selected_result, "readout_selected_rows", &label)
-            }
-            _ => Err(qualification_dynamic(
+                exit,
+                exit_rows,
+                &norm,
+                out_rows,
+                (vocabulary, hidden),
                 "target_readout",
                 &label,
-                "the prepared head differs from the planned head",
-            )),
+            )?;
+            packed.as_ref()
         }
+        readout => readout,
+    };
+    match (readout, binding.head) {
+        (
+            ReadoutHeadKernels::Packed { head, selected },
+            ReadoutHead::Packed {
+                weight: element,
+                weight_scale,
+            }
+            | ReadoutHead::Qualified {
+                weight: element,
+                weight_scale,
+            },
+        ) => {
+            let weight = semantic_zeros(
+                charges,
+                element,
+                &[vocabulary, hidden],
+                "target_readout",
+                &label,
+            )?;
+            let logits = head
+                .first()
+                .call(charges, readout_head_rows::Args {
+                    hidden: exit_rows,
+                    norm: &norm,
+                    weight: &weight,
+                    out_rows,
+                    epsilon: 1.0e-5,
+                    softcap: 0.0,
+                    weight_scale: &semantic_ones(
+                        charges,
+                        Element::f32(),
+                        &[weight_scale],
+                        "target_readout",
+                        &label,
+                    )?,
+                })
+                .map_err(|error| qualification_dynamic("readout_head_rows", &label, error))?
+                .value;
+            require_zero_result(&logits, "readout_head_rows", &label)?;
+            let rows = semantic_i32(charges, &[1], &[0], "readout_selected_rows", &label)?;
+            let selected_result = selected
+                .first()
+                .call(charges, readout_selected_rows::Args {
+                    hidden: exit_rows,
+                    norm: &norm,
+                    weight: &weight,
+                    out_rows,
+                    selected: &rows,
+                    epsilon: 1.0e-5,
+                    softcap: 0.0,
+                })
+                .map_err(|error| {
+                    qualification_dynamic("readout_selected_rows", &label, error)
+                })?
+                .value;
+            require_zero_result(&selected_result, "readout_selected_rows", &label)
+        }
+        _ => Err(qualification_dynamic(
+            "target_readout",
+            &label,
+            "the prepared head differs from the planned head",
+        )),
     }
 }
 
@@ -493,11 +541,22 @@ fn qualify_dense(
     kernels: &DenseKernels,
     binding: crate::DenseBinding,
     intermediate: u64,
+    rows: SublayerRows,
     fixture: &TargetFixture,
 ) -> Result<(), CatalogFailure> {
     let label = format!("{binding:?}");
     let (hidden, f) = (fixture.hidden, intermediate);
-    let norm = semantic_zeros(charges, binding.norm, &[hidden], "target_dense", &label)?;
+    let input = rows.input(charges, 1, hidden, "target_dense", &label)?;
+    let norm = rows.norm(charges, binding.norm, hidden, "target_dense", &label)?;
+    let residual_values = vec![1.0_f32; rows.residual_width(hidden) as usize];
+    let residual = semantic_f32(
+        charges,
+        &[1, rows.residual_width(hidden)],
+        &residual_values,
+        "target_dense",
+        &label,
+    )?;
+    let inject = rows.inject(charges, 1, "dense_output", &label)?;
     let gate = semantic_zeros(charges, binding.gate, &[f, hidden], "target_dense", &label)?;
     let up = semantic_zeros(charges, binding.up, &[f, hidden], "target_dense", &label)?;
     let down = semantic_zeros(charges, binding.down, &[hidden, f], "target_dense", &label)?;
@@ -507,7 +566,7 @@ fn qualify_dense(
         .expand
         .first()
         .call(charges, dense_expand::Args {
-            residual: &fixture.hidden_residual,
+            residual: &input,
             norm: &norm,
             gate_weight: &gate,
             up_weight: &up,
@@ -527,7 +586,8 @@ fn qualify_dense(
             let output = output.first();
             output
                 .call(charges, dense_output::Args {
-                    residual: &fixture.hidden_residual,
+                    residual: &residual,
+                    inject: &inject,
                     product: &product,
                     down_weight: &down,
                     out_rows: &fixture.out_rows,
@@ -556,7 +616,7 @@ fn qualify_dense(
             ));
         }
     };
-    require_f32_values(&result, &fixture.hidden_values, "dense_output", &label)
+    require_f32_values(&result, &residual_values, "dense_output", &label)
 }
 
 /// What a recurrent layer's entries read: the model's recurrent geometry
@@ -1253,6 +1313,7 @@ pub(super) fn qualify_routed(
                     gate_scale: &unit_scale(charges, kernels.experts.for_rows(&at), "GS", "routed_experts", &label)?,
                     up_scale: &unit_scale(charges, kernels.experts.for_rows(&at), "US", "routed_experts", &label)?,
                     glu_limit: &glu_limit(charges, None, "routed_experts", &label)?,
+                    chunk_div: &chunk_div(charges, kernels.experts.for_rows(&at), "routed_experts", &label)?,
                 })
                 .map_err(|error| qualification_dynamic("routed_experts", &label, error))?
                 .value;
@@ -1446,9 +1507,11 @@ pub(super) fn qualify_general_routed(
                     }
                 };
                 let output = output.for_rows(&at);
+                let inject = zeros(Element::f32(), &[rows, 0])?;
                 output
                     .call(charges, dense_output::Args {
                         residual: &residual,
+                        inject: &inject,
                         product: &product,
                         down_weight: &zeros(down, &[h, s])?,
                         out_rows: &out_rows,
@@ -1609,6 +1672,7 @@ pub(super) fn qualify_general_routed(
                             gate_scale: &unit_scale(charges, grouped, "GS", "routed_experts", &label)?,
                             up_scale: &unit_scale(charges, grouped, "US", "routed_experts", &label)?,
                             glu_limit: &glu_limit(charges, shape.experts_expansion.limit, "routed_experts", &label)?,
+                            chunk_div: &chunk_div(charges, grouped, "routed_experts", &label)?,
                         })
                         .map_err(failed!("routed_experts"))?
                         .value
@@ -1631,6 +1695,7 @@ pub(super) fn qualify_general_routed(
                             records_down: &reads.records.down,
                             up_scale: &unit_scale(charges, grouped, "US", "routed_experts_up", &label)?,
                             activation: shape.experts_expansion.activation,
+                            chunk_div: &chunk_div(charges, grouped, "routed_experts_up", &label)?,
                         })
                         .map_err(failed!("routed_experts_up"))?
                         .value
@@ -1650,9 +1715,11 @@ pub(super) fn qualify_general_routed(
         let result = match (&kernels.latent, binding.latent) {
             (Some((_, up_kernel)), Some((_, up))) => {
                 let up_kernel = up_kernel.for_rows(&at);
+                let inject = zeros(Element::f32(), &[rows, 0])?;
                 up_kernel
                     .call(charges, dense_output::Args {
                         residual: &base,
+                        inject: &inject,
                         product: &routed,
                         down_weight: &zeros(up, &[h, x])?,
                         out_rows: &out_rows,
@@ -2083,6 +2150,7 @@ impl QualificationView<'_> {
 pub(super) fn qualify_progressive(
     charges: &seismic::Charges,
     kernels: &ProgressiveReadoutKernels,
+    form: crate::operators::InputForm,
     hidden_residual: &Tensor,
     norm: &Tensor,
     out_rows: &Tensor,
@@ -2093,22 +2161,13 @@ pub(super) fn qualify_progressive(
     let label = label.to_owned();
     let partials = readout_parts(
         hidden_residual,
-        kernels.top.specialization().statics(),
+        form,
+        hidden,
         "readout_top_rows",
         &label,
     )?;
     let hidden_residual = &partials;
-    let depth = match kernels.top.specialization().statics().get("P") {
-        Some(1) => magnitude_family_contracts::ProgressiveCodeDepth::Four,
-        Some(3) => magnitude_family_contracts::ProgressiveCodeDepth::Eight,
-        _ => {
-            return Err(CatalogFailure::Preparation {
-                entry: context,
-                bindings: label.clone(),
-                outcome: "progressive code depth is absent".into(),
-            });
-        }
-    };
+    let depth = kernels.depth;
     let plane = |plane: ProgressivePlane| {
         semantic_zeros(
             charges,
@@ -2276,6 +2335,7 @@ mod tests {
             ("GS", 0),
             ("US", 0),
             ("LB", 0),
+            ("CD", 1),
             ("SN", 1),
             ("IN", 0),
         ];
@@ -2438,6 +2498,7 @@ mod tests {
             ("DB", 0),
             ("LB", magnitude_family_contracts::GluLimit::word(limit)),
             ("GL", magnitude_family_contracts::GluLimit::word(limit)),
+            ("CD", 1),
             ("SN", 1),
             ("IN", 0),
         ];
@@ -2545,5 +2606,569 @@ mod tests {
         };
         let reads = ExpertReads::general(&charges, binding).unwrap();
         qualify_general_routed(&charges, binding, &kernels, &reads).unwrap();
+    }
+
+    /// CUDA `routed_experts` with chunk divisors `CD = 2` and `CD = 4` must
+    /// produce bit-exact results vs `CD = 1` across full tiles, partial tiles
+    /// (`live < T`), and multi-block experts straddling chunk boundaries.
+    #[test]
+    fn routed_experts_chunk_div_bit_exact_parity() {
+        let devices = seismic::Devices::discover(&[]).unwrap();
+        if !crate::test_support::available(&devices, BackendName::Cuda) {
+            return;
+        }
+        let device = crate::test_support::open_backend(&devices, BackendName::Cuda).unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let bf16 = Element::bf16();
+        let f32_el = Element::f32();
+        const HIDDEN: u64 = 256;
+        const FEATURES: u64 = 256;
+        const EXPERTS: u64 = 12;
+        const SELECTED: u64 = 4;
+        const ROWS: u64 = 137; // non-multiple of TILE_ROWS=32 -> guarantees partial tiles & straddling
+        let blocks = grouped_blocks(ROWS, EXPERTS, SELECTED).unwrap().fixed();
+
+        let group_kernel = prepare(
+            &device,
+            routed_group::native_entry(),
+            &[("E", EXPERTS), ("K", SELECTED), ("T", TILE_ROWS)],
+            &[],
+        );
+        let mk_experts = |cd: u64| {
+            prepare(
+                &device,
+                routed_experts::native_entry_with(routed_experts::Elements {
+                    EGW: bf16,
+                    EUW: bf16,
+                    EDW: bf16,
+                    A: bf16,
+                }),
+                &[
+                    ("H", HIDDEN),
+                    ("F", FEATURES),
+                    ("T", TILE_ROWS),
+                    ("GS", 0),
+                    ("US", 0),
+                    ("LB", 0),
+                    ("CD", cd),
+                ],
+                &[],
+            )
+        };
+        let k1 = mk_experts(1);
+        let k2 = mk_experts(2);
+        let k4 = mk_experts(4);
+
+        // Build deterministic normalized inputs, weights, and routes with uneven
+        // expert popularity (some experts > TILE_ROWS, some partial, some empty).
+        let norm_vals: Vec<f32> = (0..(ROWS * HIDDEN) as usize)
+            .map(|i| (((i * 37 + 13) % 97) as f32 - 48.0) * 0.01)
+            .collect();
+        let normalized = semantic_dense_values(&charges, bf16, &[ROWS, HIDDEN], &norm_vals, "routed_experts", "cd").unwrap();
+        let w_vals = |seed: usize, len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i * 29 + seed) % 89) as f32 - 44.0) * 0.005)
+                .collect()
+        };
+        let gate_w = semantic_dense_values(&charges, bf16, &[EXPERTS, FEATURES, HIDDEN], &w_vals(1, (EXPERTS * FEATURES * HIDDEN) as usize), "routed_experts", "cd").unwrap();
+        let up_w = semantic_dense_values(&charges, bf16, &[EXPERTS, FEATURES, HIDDEN], &w_vals(7, (EXPERTS * FEATURES * HIDDEN) as usize), "routed_experts", "cd").unwrap();
+        let down_w = semantic_dense_values(&charges, bf16, &[EXPERTS, HIDDEN, FEATURES], &w_vals(19, (EXPERTS * HIDDEN * FEATURES) as usize), "routed_experts", "cd").unwrap();
+
+        let mut routes_data = Vec::with_capacity((ROWS * SELECTED) as usize);
+        for r in 0..ROWS {
+            // Bias toward experts 0..4 so they span multiple tiles and straddle chunks,
+            // while leaving some experts sparse (partial tiles).
+            let base = ((r * 3) % 7) as i32;
+            for k in 0..SELECTED as i32 {
+                routes_data.push((base + k) % (EXPERTS as i32));
+            }
+        }
+        let routes = semantic_i32(&charges, &[ROWS, SELECTED], &routes_data, "routed_group", "cd").unwrap();
+        let first = semantic_i32(&charges, &[1], &[0], "routed_group", "cd").unwrap();
+        let rows_t = semantic_i32(&charges, &[1], &[ROWS as i32], "routed_group", "cd").unwrap();
+        let mut counts = Tensor::zeros(&charges, Element::i32(), &[EXPERTS]).unwrap();
+        let mut order = Tensor::zeros(&charges, Element::i32(), &[blocks, TILE_ROWS]).unwrap();
+        let mut inverse = Tensor::zeros(&charges, Element::i32(), &[ROWS, SELECTED]).unwrap();
+        let mut block_experts = Tensor::zeros(&charges, Element::i32(), &[blocks]).unwrap();
+        let mut used = Tensor::zeros(&charges, Element::i32(), &[1]).unwrap();
+        group_kernel
+            .call(&charges, routed_group::Args {
+                first: &first,
+                rows: &rows_t,
+                routes: &routes,
+                counts: &mut counts,
+                order: &mut order,
+                inverse: &mut inverse,
+                blocks: &mut block_experts,
+                used: &mut used,
+            })
+            .unwrap();
+
+        let read_i32s = |t: &Tensor| -> Vec<i32> {
+            t.read_to_host()
+                .unwrap()
+                .chunks_exact(4)
+                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+        let used_blocks = read_i32s(&used)[0] as usize;
+        assert!(used_blocks >= 4, "test requires >= 4 used blocks to exercise CD=4, got {used_blocks}");
+        let order_host = read_i32s(&order);
+
+        let empty_map = Tensor::zeros(&charges, Element::i32(), &[0, magnitude_kernels::constants::MAP_WORDS]).unwrap();
+        let empty_step = Tensor::zeros(&charges, Element::i32(), &[0]).unwrap();
+        let empty_scale = Tensor::zeros(&charges, f32_el, &[0]).unwrap();
+        let no_limit = glu_limit(&charges, None, "routed_experts", "cd").unwrap();
+
+        let run = |kernel: &NativeKernel<routed_experts::Entry>, cd: u64| -> Vec<f32> {
+            let cd_tensor = semantic_i32(&charges, &[0, cd], &[], "routed_experts", "cd").unwrap();
+            let out = kernel
+                .call(&charges, routed_experts::Args {
+                    first: &first,
+                    rows: &rows_t,
+                    normalized: &normalized,
+                    order: &order,
+                    blocks: &block_experts,
+                    used: &used,
+                    expert_gate: &gate_w,
+                    expert_up: &up_w,
+                    expert_down: &down_w,
+                    map: &empty_map,
+                    step: &empty_step,
+                    records_gate: &gate_w,
+                    records_up: &up_w,
+                    records_down: &down_w,
+                    activation: 0,
+                    gate_scale: &empty_scale,
+                    up_scale: &empty_scale,
+                    glu_limit: &no_limit,
+                    chunk_div: &cd_tensor,
+                })
+                .unwrap()
+                .value;
+            read_dense_values(&out, "routed_experts", "cd").unwrap()
+        };
+
+        let ref_out = run(&k1, 1);
+        for (cd, kernel) in [(2u64, &k2), (4u64, &k4)] {
+            let got = run(kernel, cd);
+            assert_eq!(got.len(), ref_out.len());
+            let mut live_checked = 0usize;
+            for b in 0..used_blocks {
+                for l in 0..TILE_ROWS as usize {
+                    if order_host[b * TILE_ROWS as usize + l] >= 0 {
+                        let base = (b * TILE_ROWS as usize + l) * HIDDEN as usize;
+                        for c in 0..HIDDEN as usize {
+                            assert_eq!(
+                                got[base + c].to_bits(),
+                                ref_out[base + c].to_bits(),
+                                "CD={cd} diverged from CD=1 at block={b} lane={l} col={c}: {} vs {}",
+                                got[base + c],
+                                ref_out[base + c],
+                            );
+                        }
+                        live_checked += 1;
+                    }
+                }
+            }
+            assert_eq!(live_checked, (ROWS * SELECTED) as usize);
+        }
+    }
+
+    /// CUDA `pass_experts_shared` (`Contract::Shared` / `Tensor::shared` for
+    /// `merged.experts`) must produce bit-exact results vs `Store::Device`
+    /// across multi-window streamed passes including:
+    /// - opposing slot-order cancellation `[2^24, 1, -2^24]` split across
+    ///   windows `{0, 2}` then `{1}` (global slot-order FMA yields `0.0`,
+    ///   whereas window-order accumulation would yield `1.0`),
+    /// - an intervening delayed/empty window (`all slots == -1`), and
+    /// - nonzero multi-window outputs read by `routed_scatter`.
+    #[test]
+    fn pass_experts_shared_multi_window_opposing_order_parity() {
+        use magnitude_kernels::constants::{MAP_FROM, MAP_RECORD, MAP_UNTIL, MAP_WORDS, STEP_HIGH, STEP_LOW, STEP_WORDS};
+
+        let devices = seismic::Devices::discover(&[]).unwrap();
+        if !crate::test_support::available(&devices, BackendName::Cuda) {
+            return;
+        }
+        let device = crate::test_support::open_backend(&devices, BackendName::Cuda).unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let bf16 = Element::bf16();
+        let f32_el = Element::f32();
+        const HIDDEN: u64 = 128;
+        const FEATURES: u64 = 64;
+        const EXPERTS: u64 = 3;
+        const SELECTED: u64 = 3;
+        const ROWS: u64 = 4;
+        let blocks = grouped_blocks(ROWS, EXPERTS, SELECTED).unwrap().fixed();
+
+        let group_kernel = prepare(
+            &device,
+            routed_group::native_entry(),
+            &[("E", EXPERTS), ("K", SELECTED), ("T", TILE_ROWS)],
+            &[],
+        );
+        let experts_kernel = prepare(
+            &device,
+            routed_experts::native_entry_with(routed_experts::Elements {
+                EGW: bf16,
+                EUW: bf16,
+                EDW: bf16,
+                A: bf16,
+            }),
+            &[
+                ("H", HIDDEN),
+                ("F", FEATURES),
+                ("T", TILE_ROWS),
+                ("GS", 0),
+                ("US", 0),
+                ("LB", 0),
+                ("CD", 2),
+            ],
+            &[],
+        );
+        let scatter_kernel = prepare(
+            &device,
+            routed_scatter::native_entry_with(routed_scatter::Elements { A: bf16, R: f32_el }),
+            &[("H", HIDDEN), ("K", SELECTED), ("T", TILE_ROWS)],
+            &[],
+        );
+
+        // normalized[r, 0] = 16.0; gate[e, 0, 0] = up[e, 0, 0] = 1.0 ->
+        // silu(16.0) * 16.0 = 256.0 exact in bf16.
+        let mut norm_vals = vec![0.0f32; (ROWS * HIDDEN) as usize];
+        for r in 0..ROWS as usize {
+            norm_vals[r * HIDDEN as usize] = 16.0;
+        }
+        let normalized = semantic_dense_values(&charges, bf16, &[ROWS, HIDDEN], &norm_vals, "shared_mw", "norm").unwrap();
+
+        let mut gate_vals = vec![0.0f32; (EXPERTS * FEATURES * HIDDEN) as usize];
+        let mut up_vals = vec![0.0f32; (EXPERTS * FEATURES * HIDDEN) as usize];
+        for e in 0..EXPERTS as usize {
+            gate_vals[e * (FEATURES * HIDDEN) as usize] = 1.0;
+            up_vals[e * (FEATURES * HIDDEN) as usize] = 1.0;
+        }
+        // Columns 0..64: exact powers of 2 giving [2^24, 1.0, -2^24] after * 256.
+        // Columns 64..128: nonzero values giving [256, 512, 1024] -> sum = 1792.0.
+        let mut down_vals = vec![0.0f32; (EXPERTS * HIDDEN * FEATURES) as usize];
+        let cancel_scales = [65_536.0f32, 1.0f32 / 256.0f32, -65_536.0f32];
+        let nonzero_scales = [1.0f32, 2.0f32, 4.0f32];
+        for e in 0..EXPERTS as usize {
+            for col in 0..64usize {
+                down_vals[(e * HIDDEN as usize + col) * FEATURES as usize] = cancel_scales[e];
+            }
+            for col in 64..HIDDEN as usize {
+                down_vals[(e * HIDDEN as usize + col) * FEATURES as usize] = nonzero_scales[e];
+            }
+        }
+        let gate_w = semantic_dense_values(&charges, bf16, &[EXPERTS, FEATURES, HIDDEN], &gate_vals, "shared_mw", "g").unwrap();
+        let up_w = semantic_dense_values(&charges, bf16, &[EXPERTS, FEATURES, HIDDEN], &up_vals, "shared_mw", "u").unwrap();
+        let down_w = semantic_dense_values(&charges, bf16, &[EXPERTS, HIDDEN, FEATURES], &down_vals, "shared_mw", "d").unwrap();
+
+        // Every row routes to [0, 1, 2] with unit weights [1.0, 1.0, 1.0].
+        let mut routes_data = Vec::with_capacity((ROWS * SELECTED) as usize);
+        for _ in 0..ROWS {
+            routes_data.extend_from_slice(&[0, 1, 2]);
+        }
+        let routes = semantic_i32(&charges, &[ROWS, SELECTED], &routes_data, "shared_mw", "routes").unwrap();
+        let weights = semantic_dense_values(
+            &charges,
+            f32_el,
+            &[ROWS, SELECTED],
+            &vec![1.0f32; (ROWS * SELECTED) as usize],
+            "shared_mw",
+            "weights",
+        )
+        .unwrap();
+        let base = Tensor::zeros(&charges, f32_el, &[ROWS, HIDDEN]).unwrap();
+        let first = semantic_i32(&charges, &[1], &[0], "shared_mw", "first").unwrap();
+        let rows_t = semantic_i32(&charges, &[1], &[ROWS as i32], "shared_mw", "rows").unwrap();
+        let mut counts = Tensor::zeros(&charges, Element::i32(), &[EXPERTS]).unwrap();
+        let mut order = Tensor::zeros(&charges, Element::i32(), &[blocks, TILE_ROWS]).unwrap();
+        let mut inverse = Tensor::zeros(&charges, Element::i32(), &[ROWS, SELECTED]).unwrap();
+        let mut block_experts = Tensor::zeros(&charges, Element::i32(), &[blocks]).unwrap();
+        let mut used = Tensor::zeros(&charges, Element::i32(), &[1]).unwrap();
+        group_kernel
+            .call(&charges, routed_group::Args {
+                first: &first,
+                rows: &rows_t,
+                routes: &routes,
+                counts: &mut counts,
+                order: &mut order,
+                inverse: &mut inverse,
+                blocks: &mut block_experts,
+                used: &mut used,
+            })
+            .unwrap();
+
+        let empty_scale = Tensor::zeros(&charges, f32_el, &[0]).unwrap();
+        let no_limit = glu_limit(&charges, None, "shared_mw", "lim").unwrap();
+        let cd_tensor = semantic_i32(&charges, &[0, 2], &[], "shared_mw", "cd").unwrap();
+
+        let mut step_words = vec![0i32; STEP_WORDS as usize];
+        step_words[STEP_LOW as usize] = 1;
+        step_words[STEP_HIGH as usize] = 0;
+        let step = semantic_i32(&charges, &[STEP_WORDS], &step_words, "shared_mw", "step").unwrap();
+
+        let make_map = |records: [i32; 3]| -> Tensor {
+            let mut words = vec![0i32; (EXPERTS * MAP_WORDS) as usize];
+            for e in 0..EXPERTS as usize {
+                let row = e * MAP_WORDS as usize;
+                words[row + MAP_FROM as usize] = 1;
+                words[row + MAP_FROM as usize + 1] = 0;
+                words[row + MAP_UNTIL as usize] = -1;
+                words[row + MAP_UNTIL as usize + 1] = -1;
+                words[row + MAP_RECORD as usize] = records[e];
+            }
+            semantic_i32(&charges, &[EXPERTS, MAP_WORDS], &words, "shared_mw", "map").unwrap()
+        };
+        // Window 0: experts {0, 2}; Window 1: empty/delayed (all -1); Window 2: expert {1}.
+        let window_maps = [make_map([0, -1, 2]), make_map([-1, -1, -1]), make_map([-1, 1, -1])];
+
+        // Build one pass graph that writes `routed_experts` directly into an
+        // externally bound `experts_port` (exactly as production `OnceStage::Pass`
+        // does via `graph.store(&out, &experts_port)`), so we can bind either a
+        // `Store::Device` or `Contract::Shared` (`Tensor::shared`) buffer.
+        let mut graph = device.native_graph();
+        let p_first = graph.port(Element::i32(), &[1u64]).unwrap();
+        let p_rows = graph.port(Element::i32(), &[1u64]).unwrap();
+        let p_norm = graph.port(bf16, &[ROWS, HIDDEN]).unwrap();
+        let p_order = graph.port(Element::i32(), &[blocks, TILE_ROWS]).unwrap();
+        let p_blocks = graph.port(Element::i32(), &[blocks]).unwrap();
+        let p_used = graph.port(Element::i32(), &[1u64]).unwrap();
+        let p_g = graph.port(bf16, &[EXPERTS, FEATURES, HIDDEN]).unwrap();
+        let p_u = graph.port(bf16, &[EXPERTS, FEATURES, HIDDEN]).unwrap();
+        let p_d = graph.port(bf16, &[EXPERTS, HIDDEN, FEATURES]).unwrap();
+        let p_map = graph.port(Element::i32(), &[EXPERTS, MAP_WORDS]).unwrap();
+        let p_step = graph.port(Element::i32(), &[STEP_WORDS]).unwrap();
+        let p_es = graph.port(f32_el, &[0u64]).unwrap();
+        let p_lim = graph.port(Element::i32(), &[0u64, 0u64]).unwrap();
+        let p_cd = graph.port(Element::i32(), &[0u64, 2u64]).unwrap();
+        let mut p_out = graph.port(bf16, &[blocks, TILE_ROWS, HIDDEN]).unwrap();
+        let out = graph
+            .enqueue(
+                &experts_kernel,
+                routed_experts::WorkflowArgs {
+                    first: p_first.tensor().into(),
+                    rows: p_rows.tensor().into(),
+                    normalized: p_norm.tensor().into(),
+                    order: p_order.tensor().into(),
+                    blocks: p_blocks.tensor().into(),
+                    used: p_used.tensor().into(),
+                    expert_gate: p_g.tensor().into(),
+                    expert_up: p_u.tensor().into(),
+                    expert_down: p_d.tensor().into(),
+                    map: p_map.tensor().into(),
+                    step: p_step.tensor().into(),
+                    records_gate: p_g.tensor().into(),
+                    records_up: p_u.tensor().into(),
+                    records_down: p_d.tensor().into(),
+                    activation: 0i32.into(),
+                    gate_scale: p_es.tensor().into(),
+                    up_scale: p_es.tensor().into(),
+                    glu_limit: p_lim.tensor().into(),
+                    chunk_div: p_cd.tensor().into(),
+                },
+            )
+            .unwrap()
+            .value;
+        graph.store(&out, &mut p_out).unwrap();
+        let plan = graph.seal_launched().unwrap();
+
+        let run_multi_window = |experts_buf: &Tensor| -> Vec<f32> {
+            let mut slot = plan.new_slot(&charges).unwrap();
+            for map in &window_maps {
+                let mut bindings = plan.bindings();
+                bindings.set(&charges, &p_first, &first).unwrap();
+                bindings.set(&charges, &p_rows, &rows_t).unwrap();
+                bindings.set(&charges, &p_norm, &normalized).unwrap();
+                bindings.set(&charges, &p_order, &order).unwrap();
+                bindings.set(&charges, &p_blocks, &block_experts).unwrap();
+                bindings.set(&charges, &p_used, &used).unwrap();
+                bindings.set(&charges, &p_g, &gate_w).unwrap();
+                bindings.set(&charges, &p_u, &up_w).unwrap();
+                bindings.set(&charges, &p_d, &down_w).unwrap();
+                bindings.set(&charges, &p_map, map).unwrap();
+                bindings.set(&charges, &p_step, &step).unwrap();
+                bindings.set(&charges, &p_es, &empty_scale).unwrap();
+                bindings.set(&charges, &p_lim, &no_limit).unwrap();
+                bindings.set(&charges, &p_cd, &cd_tensor).unwrap();
+                bindings.set(&charges, &p_out, experts_buf).unwrap();
+                let mut seq = device.native_sequence(seismic::NativeQueue::Compute);
+                slot.attach(bindings, plan.new_outputs(&charges).unwrap())
+                    .unwrap()
+                    .queue(&mut seq)
+                    .unwrap();
+                seq.submit().unwrap().wait().unwrap();
+            }
+            let combined = scatter_kernel
+                .call(&charges, routed_scatter::Args {
+                    base: &base,
+                    expert_output: experts_buf,
+                    inverse: &inverse,
+                    weights: &weights,
+                })
+                .unwrap()
+                .value;
+            read_dense_values(&combined, "shared_mw", "scatter").unwrap()
+        };
+
+        let dev_buf = Tensor::zeros(&charges, bf16, &[blocks, TILE_ROWS, HIDDEN]).unwrap();
+        let shared_buf = Tensor::shared(&charges, bf16, &[blocks, TILE_ROWS, HIDDEN]).unwrap();
+        let dev_out = run_multi_window(&dev_buf);
+        let shared_out = run_multi_window(&shared_buf);
+
+        assert_eq!(shared_out.len(), dev_out.len());
+        for r in 0..ROWS as usize {
+            for col in 0..HIDDEN as usize {
+                let idx = r * HIDDEN as usize + col;
+                assert_eq!(
+                    shared_out[idx].to_bits(),
+                    dev_out[idx].to_bits(),
+                    "Contract::Shared diverged from Store::Device at row={r} col={col}: {} vs {}",
+                    shared_out[idx],
+                    dev_out[idx],
+                );
+                if col < 64 {
+                    assert_eq!(
+                        shared_out[idx], 0.0,
+                        "opposing-order [2^24, 1, -2^24] must fold in global slot order to 0.0 at row={r} col={col}, got {}",
+                        shared_out[idx],
+                    );
+                } else {
+                    assert_eq!(
+                        shared_out[idx], 1792.0,
+                        "multi-window nonzero output must equal 1792.0 at row={r} col={col}, got {}",
+                        shared_out[idx],
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "pass_experts_shared_multi_window_opposing_order_parity: CUDA exercised on {:?} ({ROWS}x{HIDDEN}, 3 windows including empty middle window, [2^24, 1, -2^24] == 0.0, nonzero == 1792.0)",
+            device.backend(),
+        );
+    }
+
+    /// Regression test for #359: on CPU, `readout_features_rows` declares no
+    /// `PT` static, so `qualify_exit` and `qualify_readout` must reshape by
+    /// `InputForm` for multi-stream hyper-connection exits (`parts = 4`,
+    /// `NM = 0`) as well as single-stream normed exits.
+    #[test]
+    fn cpu_multi_stream_exit_and_readout_qualify() {
+        let _placement = crate::test_support::process_placement();
+        let device = crate::test_support::open_backend(
+            &seismic::Devices::discover(&[]).unwrap(),
+            BackendName::Cpu,
+        )
+        .unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let bf16 = Element::bf16();
+        const HIDDEN: u64 = 256;
+        const VOCABULARY: u64 = 256;
+
+        let features_kernel = prepare(
+            &device,
+            readout_features_rows::native_entry_with(readout_features_rows::Elements {
+                NW: bf16,
+                A: bf16,
+            }),
+            &[],
+            &[],
+        );
+        assert!(
+            features_kernel.specialization().statics().is_empty(),
+            "CPU readout_features_rows must remain shape-polymorphic (no PT static)"
+        );
+        let head_kernel = every_row(prepare(
+            &device,
+            readout_head_rows::native_entry_with(readout_head_rows::Elements {
+                NW: bf16,
+                OW: bf16,
+                A: bf16,
+            }),
+            &[("WS", 0)],
+            &[],
+        ));
+        let selected_kernel = every_row(prepare(
+            &device,
+            readout_selected_rows::native_entry_with(readout_selected_rows::Elements {
+                NW: bf16,
+                OW: bf16,
+                A: bf16,
+            }),
+            &[],
+            &[],
+        ));
+
+        let readout_kernels = ReadoutKernels {
+            features: features_kernel.clone(),
+            head: ReadoutHeadKernels::Packed {
+                head: head_kernel,
+                selected: selected_kernel,
+            },
+        };
+        let readout_binding = ReadoutBinding {
+            norm: bf16,
+            head: ReadoutHead::Packed {
+                weight: bf16,
+                weight_scale: 0,
+            },
+            activation: bf16,
+        };
+        let features_binding = FeaturesBinding {
+            norm: bf16,
+            activation: bf16,
+        };
+        let fixture = TargetFixture::new(&charges, HIDDEN).unwrap();
+
+        for exit in [
+            crate::operators::InputForm {
+                parts: 4,
+                normalized: false,
+            },
+            crate::operators::InputForm::SINGLE,
+        ] {
+            qualify_exit_kernels(
+                &charges,
+                exit,
+                readout_binding,
+                &readout_kernels,
+                Some((features_binding, &features_kernel)),
+                VOCABULARY,
+                &fixture,
+            )
+            .unwrap_or_else(|error| panic!("qualify_exit failed for {exit:?}: {error:?}"));
+
+            // Confirm the reshaped features output matches `[1, HIDDEN]` rather
+            // than `[1, exit.parts * HIDDEN]`.
+            let exit_rows = semantic_ones(
+                &charges,
+                Element::f32(),
+                &[1, exit.parts * HIDDEN],
+                "test",
+                "exit_rows",
+            )
+            .unwrap();
+            let norm = semantic_ones(
+                &charges,
+                bf16,
+                &[exit.norm_extent(HIDDEN)],
+                "test",
+                "norm",
+            )
+            .unwrap();
+            let parts = readout_parts(&exit_rows, exit, HIDDEN, "test", "parts").unwrap();
+            let features = features_kernel
+                .call(&charges, readout_features_rows::Args {
+                    hidden: &parts,
+                    norm: &norm,
+                    out_rows: &fixture.out_rows,
+                    epsilon: 1.0e-5,
+                })
+                .unwrap()
+                .value;
+            assert_eq!(features.extents(), &[1, HIDDEN]);
+        }
     }
 }

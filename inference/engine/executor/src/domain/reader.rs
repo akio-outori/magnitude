@@ -140,8 +140,9 @@ impl crate::TuningRoom for LoadRoom<'_> {
     fn now(&self, device: &Device) -> crate::RoomNow {
         self.ledgers.changes().back(|claiming| self.grant.hold_growth(&claiming));
         let at = self.reading.room_after(self.ledgers);
+        let continues = crate::memory::ledger::continues_into_host(device, seismic::Contract::DeviceOnly);
         crate::RoomNow {
-            device_bytes: at.device.room(),
+            device_bytes: at.device_storage(continues, crate::memory::ledger::Estimate::room),
             host_bytes: at.host.as_ref().unwrap_or(&at.device).room(),
             host_shared: crate::memory::ledger::shares_host(device),
         }

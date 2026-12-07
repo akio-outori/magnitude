@@ -30,9 +30,9 @@ const CONTEXT_LIMIT: u64 = 4096;
 #[derive(Clone, Copy)]
 enum Mode {
     Resident,
-    /// Unwindowed (`W = widest`, `P = 1`) bank at its floor (`WeightBound::Cap` at `W = widest` floor).
+    /// Unwindowed (`W = widest`, `P = 1`) bank at its floor (`WeightBound::Cap` at the least bound the planner holds `W = widest` under).
     UnwindowedFloor,
-    /// Windowed (`W = round_records`, `P >= 4`) bank at its floor (`WeightBound::Cap` at `W = round_records` floor).
+    /// Windowed (`W = round_records`, `P >= 4`) bank at its floor (`WeightBound::Cap` at the planner's need at its narrowest window's floor).
     WindowedFloor,
 }
 
@@ -59,6 +59,7 @@ fn fixture(test: &str, mut definition: ModelDefinition) -> (std::path::PathBuf, 
 fn limits(rows: usize, chain_capacity: usize) -> ResourceLimits {
     ResourceLimits {
         max_launch_rows: rows,
+        max_prefill_rows: rows,
         max_launch_slots: 2,
         max_selected_rows: 2,
         max_drafting_slots: 2,
@@ -122,29 +123,43 @@ fn open_domain(
                 .with_bank::<crate::AssessmentMemoryCharge>(definition, None, &prices)
                 .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
                 .into_draft();
-            let bank = whole.load().expert_bank().expect("whole bank");
-            let floor_load = whole
-                .load()
-                .clone()
-                .with_bank_slots(bank.floor(), bank.floor())
-                .unwrap();
-            let cap = floor_load.weight_bytes().unwrap();
+            // The least bound the planner holds the widest window under, its
+            // paths priced as it prices them: the widest window's floor. A
+            // bound holds a window from its floor's need on, and the planner
+            // tries the widest first, so the windows it holds are monotone
+            // in the bound.
+            let holds_widest = |cap: u64| {
+                draft
+                    .clone()
+                    .with_bank::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(cap)), &prices)
+                    .ok()
+                    .and_then(|planned| planned.into_draft().load().expert_bank().map(|bank| bank.window_slots() == bank.widest().get()))
+                    .unwrap_or(false)
+            };
+            let (mut short, mut holds) = (0, whole.load().weight_bytes().unwrap());
+            assert!(holds_widest(holds), "{backend:?}: the uncapped bank's weights hold its widest window");
+            while short + 1 < holds {
+                let cap = short + (holds - short) / 2;
+                match holds_widest(cap) {
+                    true => holds = cap,
+                    false => short = cap,
+                }
+            }
             draft
-                .with_bank::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(cap)), &prices)
+                .with_bank::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(holds)), &prices)
                 .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
                 .into_draft()
         }
         Mode::WindowedFloor => {
-            let whole = draft
-                .clone()
-                .with_bank::<crate::AssessmentMemoryCharge>(definition, None, &prices)
-                .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
-                .into_draft();
-            let bank = whole.load().expert_bank().expect("whole bank");
-            let windowed_load = whole.load().clone().banked_as(definition, bank, bank.round_records()).unwrap();
-            let floor = windowed_load.expert_bank().unwrap().floor();
-            let floor_load = windowed_load.with_bank_slots(floor, floor).unwrap();
-            let cap = floor_load.weight_bytes().unwrap();
+            // The weights the plan's bank needs at its floor at its narrowest
+            // window, its paths priced as the planner prices them: under a
+            // bound of one byte every window is short, and the refusal names
+            // the narrowest's need.
+            let cap = match draft.clone().with_bank::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(1)), &prices) {
+                Err(crate::PlanError::WeightBound { needed, .. }) => needed,
+                Err(other) => panic!("{backend:?}: a one-byte bound holds no window: {other}"),
+                Ok(_) => panic!("{backend:?}: a one-byte bound holds no window"),
+            };
             draft
                 .with_bank::<crate::AssessmentMemoryCharge>(definition, Some(crate::WeightBound::Cap(cap)), &prices)
                 .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
@@ -221,7 +236,7 @@ fn open_domain(
     let programs = Rc::new(programs);
     let ledgers = crate::domain::fixtures::fixture_ledgers(&device, &execution, &seismic::Devices::discover(&[]).unwrap());
     let mut recorded = crate::memory::ledger::Recorded::default();
-    let scratch = crate::memory::ClaimDemand { device: execution.resources().bytes().scratch, ..Default::default() };
+    let scratch = execution.resources().scratch_demand().unwrap();
     let resources = crate::domain::fixtures::fixture_charged(
         &device,
         &ledgers,

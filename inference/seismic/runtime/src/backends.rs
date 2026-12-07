@@ -664,15 +664,14 @@ impl DeviceInner {
     /// [`OpenedKind::allocate_block`] on this device.
     pub(crate) fn allocate_block(
         &self,
-        kinds: &[u32],
+        kinds: &[(u32, Arc<dyn crate::memory::Entry>)],
         bytes: u64,
-        entry: &Arc<dyn crate::memory::Entry>,
         access: Arc<driver::AccessGroup>,
         fill: seismic_memory::SlabFill,
-    ) -> Result<Arc<driver::Allocation>, ExecutionError> {
+    ) -> Result<(u32, Arc<driver::Allocation>), ExecutionError> {
         seismic_memory::assert_blocking_allocation_allowed("DeviceInner::allocate_block");
         self.ran_work();
-        self.kind.allocate_block(kinds, bytes, entry, access, fill)
+        self.kind.allocate_block(kinds, bytes, access, fill)
     }
 
     /// [`OpenedKind::map_read_only_host_region`] on this device.
@@ -866,36 +865,39 @@ impl OpenedKind {
         }
     }
 
-    /// One block of the granule pool of `contract`'s store: one native
-    /// allocation of `bytes` of the first of `contract`'s kinds that admits
-    /// it, in `kinds` (those of the pool's store, in placement order),
-    /// charged exactly to `entry`, in `access`'s hazard domain, lying along
-    /// the path of the kind it landed in (`driver::Opened::allocate_block`).
-    /// A refusal by `entry` is the last kind's refusal: every kind charges
-    /// the same store.
+    /// One block of a granule pool: one native allocation of `bytes` of
+    /// the first of `kinds` (the pool's, in placement order) that admits it,
+    /// charged exactly to that kind's entry (of the store it lies in), in
+    /// `access`'s hazard domain, lying along the path of the kind it landed
+    /// in (`driver::Opened::allocate_block`), beside that kind. A refusal by
+    /// an entry passes the block to the next kind as the kind's own does.
     fn allocate_block(
         &self,
-        kinds: &[u32],
+        kinds: &[(u32, Arc<dyn crate::memory::Entry>)],
         bytes: u64,
-        entry: &Arc<dyn crate::memory::Entry>,
         access: Arc<driver::AccessGroup>,
         fill: seismic_memory::SlabFill,
-    ) -> Result<Arc<driver::Allocation>, ExecutionError> {
+    ) -> Result<(u32, Arc<driver::Allocation>), ExecutionError> {
+        let entries = |kind: u32| &kinds.iter().find(|(of, _)| *of == kind).expect("a pool's kind has its entry").1;
+        let ids = kinds.iter().map(|(kind, _)| *kind).collect::<Vec<_>>();
         let allocate = |kind: u32| match self {
             Self::Cpu(device) => {
+                let entry = entries(kind);
                 device.allocate_block(kind, bytes, access.clone(), |service| service.allocate_block(kind, bytes, entry, fill))
             }
             #[cfg(target_os = "macos")]
             Self::Metal(device) => {
+                let entry = entries(kind);
                 device.allocate_block(kind, bytes, access.clone(), |service| service.allocate_block(kind, bytes, entry, fill))
             }
             Self::Cuda(device) => {
+                let entry = entries(kind);
                 device.allocate_block(kind, bytes, access.clone(), |service| service.allocate_block(kind, bytes, entry, fill))
             }
             #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(device) => device.allocate_block(kind, bytes, entry, access.clone(), fill),
+            Self::Vulkan(device) => device.allocate_block(&[kind], bytes, entries(kind), access.clone(), fill),
         };
-        allocate_across_kinds(kinds, allocate)
+        allocate_across_kinds(&ids, allocate)
     }
 
 
@@ -1108,21 +1110,22 @@ where
     }))
 }
 
-/// Allocate in the first kind of `kinds` that admits it: a kind short of room
-/// (any capacity refusal: [`ExecutionError::capacity_refusal`]) passes the
-/// block to the next; any other failure returns immediately.
+/// Allocate in the first kind of `kinds` that admits it, beside the kind it
+/// landed in: a kind short of room (any capacity refusal:
+/// [`ExecutionError::capacity_refusal`]) passes the block to the next; any
+/// other failure returns immediately.
 fn allocate_across_kinds<T>(
     kinds: &[u32],
     mut allocate: impl FnMut(u32) -> Result<T, ExecutionError>,
-) -> Result<T, ExecutionError> {
+) -> Result<(u32, T), ExecutionError> {
     let (last, earlier) = kinds.split_last().expect("a pool's store has a kind its contract places in");
     for &kind in earlier {
         match allocate(kind) {
             Err(ref error) if error.capacity_refusal().is_some() => continue,
-            done => return done,
+            done => return done.map(|made| (kind, made)),
         }
     }
-    allocate(*last)
+    allocate(*last).map(|made| (*last, made))
 }
 
 #[cfg(test)]
@@ -1144,8 +1147,10 @@ mod tests {
             }
         })
         .expect("third kind admits");
-        assert_eq!(landed, 3);
+        assert_eq!(landed, (3, 3), "reports the kind it landed in");
         assert_eq!(tried, vec![1, 2, 3]);
+        let first = allocate_across_kinds(&[7, 9], |kind| Ok::<_, ExecutionError>(kind * 10)).expect("first kind admits");
+        assert_eq!(first, (7, 70));
     }
 
     #[test]

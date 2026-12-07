@@ -1002,15 +1002,15 @@ pub(super) fn tensor_f32(
         .map_err(|error| qualification(entry, bindings, error))
 }
 
-/// `rows` (`[M, PT * D]`) as the `[M, PT, D]` parts a readout entry reads,
-/// PT the entry's static (1 when it declares none).
+/// `rows` (`[M, form.parts * hidden]`) as the `[M, form.parts, hidden]` parts a
+/// readout entry reads.
 pub(super) fn readout_parts(
     rows: &Tensor,
-    statics: &std::collections::BTreeMap<String, u64>,
+    form: crate::operators::InputForm,
+    hidden: u64,
     entry: &'static str,
     bindings: &str,
 ) -> Result<Tensor, CatalogFailure> {
-    let parts = statics.get("PT").copied().unwrap_or(1);
     let [m, width] = rows.extents()[..] else {
         return Err(qualification_dynamic(
             entry,
@@ -1018,7 +1018,20 @@ pub(super) fn readout_parts(
             "readout rows are not a matrix",
         ));
     };
-    rows.reshape(&[m, parts, width / parts])
+    let expected = form.parts.checked_mul(hidden).ok_or_else(|| {
+        qualification_dynamic(entry, bindings, "readout width overflow")
+    })?;
+    if width != expected {
+        return Err(qualification_dynamic(
+            entry,
+            bindings,
+            format!(
+                "readout rows width {width} does not match {} * {hidden}",
+                form.parts
+            ),
+        ));
+    }
+    rows.reshape(&[m, form.parts, hidden])
         .map_err(|error| qualification_dynamic(entry, bindings, error))
 }
 
@@ -1057,7 +1070,19 @@ pub(super) fn glu_limit(
     entry: &'static str,
     bindings: &str,
 ) -> Result<Tensor, CatalogFailure> {
-    semantic_i32(charges, &[0, magnitude_family_contracts::GluLimit::word(limit)], &[], entry, bindings)
+    semantic_i32(charges, &[0, crate::operators::glu_limit_word(limit)], &[], entry, bindings)
+}
+
+/// A grouped expert pass's host port `chunk_div` for `kernel`'s `CD` static
+/// (1 when absent): no values, at extents `[0, CD]`.
+pub(super) fn chunk_div<E: seismic::Entry>(
+    charges: &seismic::Charges,
+    kernel: &NativeKernel<E>,
+    entry: &'static str,
+    bindings: &str,
+) -> Result<Tensor, CatalogFailure> {
+    let div = kernel.specialization().static_value("CD").unwrap_or(1).max(1);
+    semantic_i32(charges, &[0, div], &[], entry, bindings)
 }
 
 /// A unit accumulator scale for `kernel`'s scale port whose static is
@@ -1576,5 +1601,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn readout_parts_reshapes_from_input_form_and_rejects_mismatches() {
+        let _placement = crate::test_support::process_placement();
+        let device = crate::test_support::open_backend(
+            &seismic::Devices::discover(&[]).unwrap(),
+            seismic::BackendName::Cpu,
+        )
+        .unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let hidden = 64u64;
+
+        let single_rows =
+            semantic_ones(&charges, Element::f32(), &[2, hidden], "test", "single").unwrap();
+        let single = readout_parts(
+            &single_rows,
+            crate::operators::InputForm::SINGLE,
+            hidden,
+            "test",
+            "single",
+        )
+        .unwrap();
+        assert_eq!(single.extents(), &[2, 1, hidden]);
+
+        let multi_form = crate::operators::InputForm {
+            parts: 4,
+            normalized: false,
+        };
+        let multi_rows =
+            semantic_ones(&charges, Element::f32(), &[2, 4 * hidden], "test", "multi").unwrap();
+        let multi = readout_parts(&multi_rows, multi_form, hidden, "test", "multi").unwrap();
+        assert_eq!(multi.extents(), &[2, 4, hidden]);
+
+        assert!(
+            readout_parts(&single_rows, multi_form, hidden, "test", "mismatch").is_err(),
+            "readout_parts must reject width != form.parts * hidden"
+        );
+        let vector = semantic_ones(&charges, Element::f32(), &[hidden], "test", "rank1").unwrap();
+        assert!(
+            readout_parts(&vector, crate::operators::InputForm::SINGLE, hidden, "test", "rank1")
+                .is_err(),
+            "readout_parts must reject non-matrix inputs"
+        );
     }
 }

@@ -70,12 +70,14 @@ impl ModelLoadPlan {
         flights: FlightDepth,
         substrate: BankSubstrate,
     ) -> Result<Self, PlanError> {
-        let BankSubstrate { backend, allocations, host, has_side_queue } = substrate;
+        let BankSubstrate { backend, allocations, host, has_side_queue, wddm } = substrate;
         if self.bank.is_some() {
             return Err(PlanError::Topology("the load plan already streams its experts"));
         }
         let mut layers: Vec<BankLayer> = Vec::new();
         let mut groups: Vec<BankGroup> = Vec::new();
+        // Distinct physical expert stacks in first-seen order: `(storage identity, is_draft, group)`.
+        let mut stack_identities: Vec<(super::RecordTensors<crate::planning::WeightStorageIdentity>, bool, usize)> = Vec::new();
         // Every streamed layer's selection order: a layer's hints rank the
         // next layer's choices by this layer's, reading the next layer's
         // weights as its own elements (`routed_select_streamed`,
@@ -139,19 +141,31 @@ impl ModelLoadPlan {
                 Err(PlanError::Unstreamed(_)) if is_draft => continue,
                 Err(error) => return Err(error),
             };
-            let group = match groups.iter().position(|group| {
-                group.record == record && layers[group.layers[0]].is_draft() == is_draft
-            }) {
-                Some(group) => {
-                    groups[group].layers.push(layers.len());
-                    group
-                }
+            let identity = resident.as_ref().map(|_, plan| plan.storage_identity());
+            let (physical_stack, group) = match stack_identities
+                .iter()
+                .position(|(known, known_draft, _)| *known == identity && *known_draft == is_draft)
+            {
+                Some(stack) => (stack, stack_identities[stack].2),
                 None => {
-                    groups.push(BankGroup {
-                        record,
-                        layers: NonEmpty::one(layers.len()),
-                    });
-                    groups.len() - 1
+                    let group = match groups.iter().position(|group| {
+                        group.record == record && layers[group.layers[0]].is_draft() == is_draft
+                    }) {
+                        Some(group) => {
+                            groups[group].layers.push(layers.len());
+                            group
+                        }
+                        None => {
+                            groups.push(BankGroup {
+                                record,
+                                layers: NonEmpty::one(layers.len()),
+                            });
+                            groups.len() - 1
+                        }
+                    };
+                    let stack = stack_identities.len();
+                    stack_identities.push((identity, is_draft, group));
+                    (stack, group)
                 }
             };
             let shared_down = is_fused(routed)
@@ -161,6 +175,7 @@ impl ModelLoadPlan {
             layers.push(BankLayer {
                 scope,
                 group,
+                physical_stack,
                 experts: routed.experts,
                 selected: routed.selected,
                 resident,
@@ -218,6 +233,7 @@ impl ModelLoadPlan {
             structured,
             backend,
             has_side_queue,
+            wddm,
             allocations,
             blocks,
             slots,
@@ -225,6 +241,7 @@ impl ModelLoadPlan {
             resident: false,
             host_slots: 0,
             host_cap: None,
+            decode_stage_cap: None,
             places,
             head_steps,
             pass: crate::PassLaunches::new(
@@ -233,10 +250,15 @@ impl ModelLoadPlan {
                     .and_then(std::num::NonZeroUsize::new)
                     .ok_or(PlanError::Arithmetic("a bank's places are one to usize::MAX"))?,
             ),
+            direct_prefill_once: false,
+            pass_chunk_div: 1,
+            pass_experts_shared: false,
+            prefill_idle_class_bytes: 0,
             flights,
             tables,
             sites: BankSites::Unadmitted,
             paths: BankPaths::Unpriced,
+            prefill_stage: None,
             recording: self.recorded_routes,
             residency,
         };
@@ -317,6 +339,14 @@ impl ModelLoadPlan {
         Ok(load)
     }
 
+    /// Return a clone of this load plan with its expert bank's physically
+    /// backed tail decode-stage scratch capped to at most `cap` slots/group.
+    pub fn with_decode_stage_cap(mut self, cap: u64) -> Result<Self, PlanError> {
+        let bank = self.bank.as_mut().ok_or(PlanError::Topology("a plan without a bank has no decode stage"))?;
+        bank.decode_stage_cap = Some(cap);
+        Ok(self)
+    }
+
     /// The plan with its expert bank's path `paths` (`ExpertBankPlan::paths`):
     /// its staging, its tier's reserve, and each banked stack's shape and
     /// committed records (clamped to at least the bank's floor) with them.
@@ -338,17 +368,24 @@ impl ModelLoadPlan {
         self.with_front_stagings().with_bank_slots(slots, ceiling)
     }
 
-    /// Update the bank's 1D marginal-value residency schedule from measured
-    /// per-layer miss costs (seconds per byte) before `settle_bank` / `open`.
+    /// Update the whole-bank candidate's 1D marginal-value residency schedule
+    /// from measured per-layer miss costs (seconds per byte) before
+    /// `ceiling_of` / `settle_bank` / `open`, resetting `(slots, ceiling)` to
+    /// the new schedule's `max_slots` so the repriced candidate remains whole
+    /// in the updated coordinate space.
     pub(crate) fn with_bank_residency(mut self, miss_s_per_byte: &[f64]) -> Result<Self, PlanError> {
         let Some(mut bank) = self.bank.take() else {
             return Ok(self);
         };
+        if !bank.whole() {
+            return Err(PlanError::Topology(
+                "with_bank_residency reprices a whole expert bank candidate before sizing",
+            ));
+        }
         bank.set_residency_costs(miss_s_per_byte);
-        let ceiling = bank.ceiling.min(bank.max_slots());
-        let slots = bank.slots.max(bank.floor()).min(ceiling);
+        let max_slots = bank.max_slots();
         self.bank = Some(bank);
-        self.with_bank_slots(slots, ceiling)
+        self.with_bank_slots(max_slots, max_slots)
     }
 
     /// The plan with its experts banked as `bank` holds them, at its path,
@@ -359,14 +396,29 @@ impl ModelLoadPlan {
     pub(crate) fn banked_as(self, definition: &ModelDefinition, bank: &ExpertBankPlan, window_slots: u64) -> Result<Self, PlanError> {
         let mut load = self
             .unbanked()
-            .with_expert_bank(definition, bank.slots, Some(window_slots), bank.places, bank.flights, bank.substrate())?;
-        load.bank.as_mut().expect("the load was just banked").residency = bank.residency.clone();
+            .with_whole_expert_bank(definition, Some(window_slots), bank.places, bank.flights, bank.substrate())?;
+        load.bank.as_mut().expect("the load was just banked").set_residency(bank.residency().clone());
         let mut load = load
-            .with_bank_paths(bank.paths)?
-            .with_bank_slots(bank.slots, bank.ceiling)?;
+            .with_bank_slots(bank.slots, bank.ceiling)?
+            .with_bank_paths(bank.paths)?;
         let built = load.bank.as_mut().expect("the load was just banked");
-        (built.host_slots, built.pass, built.resident, built.head_steps) =
-            (bank.host_slots, bank.pass, bank.resident, bank.head_steps);
+        (
+            built.host_slots,
+            built.pass,
+            built.direct_prefill_once,
+            built.pass_chunk_div,
+            built.pass_experts_shared,
+            built.resident,
+            built.head_steps,
+        ) = (
+            bank.host_slots,
+            bank.pass,
+            bank.direct_prefill_once,
+            bank.pass_chunk_div,
+            bank.pass_experts_shared,
+            bank.resident,
+            bank.head_steps,
+        );
         Ok(load)
     }
 

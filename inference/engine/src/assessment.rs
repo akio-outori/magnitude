@@ -18,7 +18,7 @@
 //! read, nothing is decoded and nothing is measured.
 
 use crate::error::{
-    classify_catalog, classify_graph, classify_plan, PlanOutcome, UnsupportedModel,
+    classify_catalog, classify_graph, classify_plan, classify_plan_on, PlanOutcome, UnsupportedModel,
     UnsupportedReason, WeightTypeCount,
 };
 use crate::fingerprint::ModelFingerprint;
@@ -660,13 +660,25 @@ pub fn finish_model_assessment(
         Ok(match fit.streamed_bank() {
             Some(bank) => {
                 let shares = ExpertShares::of(bank);
+                let floor_held = bank.held_slots_runtime(bank.floor(), bank.host_slots);
                 let (performance, floor_performance) = streamed_performance_pair(
                     &setup.measurements,
                     execution,
                     bank,
                     &request,
-                    bank.held_slots(bank.slots, bank.host_slots),
-                    bank.held_slots_runtime(bank.floor(), bank.host_slots),
+                    |depth| {
+                        let Some(projected) = execution.projected_held_slots_at_depth(
+                            bank,
+                            u64::from(depth),
+                            request.sequences,
+                            pricing,
+                            &structure.topology,
+                            &structure.status,
+                        )? else {
+                            return Ok(None);
+                        };
+                        Ok(Some([projected, floor_held.clone()]))
+                    },
                     priced_bank.as_ref(),
                 )?;
                 ModelResidency::Streamed {
@@ -747,17 +759,18 @@ fn resident_performance(
     })
 }
 
-/// Evaluate streamed decode performance for `N` slot holdings (`holdings`),
-/// sharing `streamed_layers`, `costs.figures`, and the `held`-independent
-/// compute step time across all holdings, and evaluating independent depths
-/// concurrently on the assessment pool.
+/// Evaluate streamed decode performance for `N` depth-dependent slot holding
+/// series (`holdings_for_depth`), sharing `streamed_layers`, `costs.figures`,
+/// per-holding `StreamedPeriod`s, and the `held`-independent compute step time
+/// across all holdings, and evaluating independent depths concurrently on the
+/// assessment pool.
 fn streamed_estimates<const N: usize>(
     costs: &ExecutorCosts,
     figures: &StreamedFigures,
     preparation: &PreparedExecutionAssessment,
     bank: &ExpertBankPlan,
     request: &AssessmentRequest,
-    holdings: [magnitude_cost_model::HeldSlots; N],
+    mut holdings_for_depth: impl FnMut(u32) -> Result<Option<[magnitude_cost_model::HeldSlots; N]>, AssessmentError>,
     priced_bank: Option<&PricedBankContext>,
 ) -> Result<[Performance; N], AssessmentError> {
     let target = preparation.target_census();
@@ -792,50 +805,78 @@ fn streamed_estimates<const N: usize>(
     let seq_u64 = u64::from(request.sequences);
     let seq_f64 = f64::from(request.sequences);
     let read = figures.read;
-    let mut unique_holdings: Vec<&magnitude_cost_model::HeldSlots> = Vec::with_capacity(N);
-    let mut holding_index = [0usize; N];
-    for i in 0..N {
-        holding_index[i] = if let Some(prev) = holdings[..i].iter().position(|h| h == &holdings[i]) {
-            holding_index[prev]
-        } else {
-            let idx = unique_holdings.len();
-            unique_holdings.push(&holdings[i]);
-            idx
+    let mut unique_holdings: Vec<magnitude_cost_model::HeldSlots> = Vec::with_capacity(N);
+    let mut depth_holdings: Vec<(u32, [usize; N])> = Vec::with_capacity(depths.len());
+    for &depth in &depths {
+        let Some(per_series) = holdings_for_depth(depth)? else {
+            let reason = format!(
+                "depth {depth} with {} sequences exceeds available memory even at the minimum expert bank",
+                request.sequences
+            );
+            return Ok(std::array::from_fn(|_| Performance::Unavailable {
+                reason: reason.clone(),
+            }));
         };
+        let mut indices = [0usize; N];
+        for (dst, held) in indices.iter_mut().zip(per_series) {
+            *dst = if let Some(pos) = unique_holdings.iter().position(|h| h == &held) {
+                pos
+            } else {
+                let pos = unique_holdings.len();
+                unique_holdings.push(held);
+                pos
+            };
+        }
+        depth_holdings.push((depth, indices));
     }
     let rows = if let Some(draft) = draft {
-        pool::par_for_results(&depths, |&depth| {
+        pool::par_for_results(&depth_holdings, |&(depth, indices)| {
             let mut tps = [0.0f64; N];
-            for (slot, &held) in tps.iter_mut().zip(&unique_holdings) {
-                *slot = magnitude_cost_model::SpeculativePrice::streamed(
-                    target, draft, &pricing, layers, read, held, seq_u64, depth,
-                )?
-                .tokens_per_second;
+            for i in 0..N {
+                if let Some(prev) = indices[..i].iter().position(|&idx| idx == indices[i]) {
+                    tps[i] = tps[prev];
+                } else {
+                    tps[i] = magnitude_cost_model::SpeculativePrice::streamed(
+                        target,
+                        draft,
+                        &pricing,
+                        layers,
+                        read,
+                        &unique_holdings[indices[i]],
+                        seq_u64,
+                        depth,
+                    )?
+                    .tokens_per_second;
+                }
             }
             Ok::<_, seismic::measure::pricing::PriceError>(std::array::from_fn::<_, N, _>(|i| {
                 PerformanceEstimate {
                     context_tokens: depth,
-                    tokens_per_second: tps[holding_index[i]],
+                    tokens_per_second: tps[i],
                 }
             }))
         })?
     } else {
         let periods: Vec<_> = unique_holdings
             .iter()
-            .map(|&held| layers.prepare(None, held, seq_f64))
+            .map(|held| layers.prepare(None, held, seq_f64))
             .collect();
-        pool::par_for_results(&depths, |&depth| {
+        pool::par_for_results(&depth_holdings, |&(depth, indices)| {
             let compute = target.each(|census| {
                 magnitude_cost_model::step_seconds(census, &pricing, seq_u64, depth)
             })?;
             let mut tps = [0.0f64; N];
-            for (slot, period) in tps.iter_mut().zip(&periods) {
-                *slot = 1. / period.step_seconds(read, compute).total_seconds;
+            for i in 0..N {
+                if let Some(prev) = indices[..i].iter().position(|&idx| idx == indices[i]) {
+                    tps[i] = tps[prev];
+                } else {
+                    tps[i] = 1. / periods[indices[i]].step_seconds(read, compute).total_seconds;
+                }
             }
             Ok::<_, seismic::measure::pricing::PriceError>(std::array::from_fn::<_, N, _>(|i| {
                 PerformanceEstimate {
                     context_tokens: depth,
-                    tokens_per_second: tps[holding_index[i]],
+                    tokens_per_second: tps[i],
                 }
             }))
         })?
@@ -850,17 +891,16 @@ fn streamed_estimates<const N: usize>(
     Ok(estimates.map(Performance::Estimated))
 }
 
-/// A streamed fit's decode speeds at two slot holdings (`held_a`, `held_b`),
+/// A streamed fit's decode speeds at two depth-dependent slot holding series,
 /// sharing `streamed_layers`, `costs.figures`, and the `held`-independent
 /// compute step time across both evaluations, and evaluating independent
-/// depths and slot holdings concurrently on the assessment pool.
+/// depths concurrently on the assessment pool.
 fn streamed_performance_pair(
     measurements: &Measurements,
     preparation: &PreparedExecutionAssessment,
     bank: &ExpertBankPlan,
     request: &AssessmentRequest,
-    held_a: magnitude_cost_model::HeldSlots,
-    held_b: magnitude_cost_model::HeldSlots,
+    holdings_for_depth: impl FnMut(u32) -> Result<Option<[magnitude_cost_model::HeldSlots; 2]>, AssessmentError>,
     priced_bank: Option<&PricedBankContext>,
 ) -> Result<(Performance, Performance), AssessmentError> {
     match measurements {
@@ -882,7 +922,7 @@ fn streamed_performance_pair(
                     preparation,
                     bank,
                     request,
-                    [held_a, held_b],
+                    holdings_for_depth,
                     priced_bank,
                 )?;
                 Ok((a, b))
@@ -908,8 +948,9 @@ pub fn streamed_estimate(
     request: &AssessmentRequest,
     held: magnitude_cost_model::HeldSlots,
 ) -> Result<Performance, ModelAssessmentError> {
-    let [performance] = streamed_estimates(costs, figures, preparation, bank, request, [held], None)
-        .map_err(ModelAssessmentError::Assessment)?;
+    let [performance] =
+        streamed_estimates(costs, figures, preparation, bank, request, |_| Ok(Some([held.clone()])), None)
+            .map_err(ModelAssessmentError::Assessment)?;
     Ok(performance)
 }
 
@@ -1091,8 +1132,13 @@ fn prepare_model_assessment_with(
                             });
                         }
                     };
-                    let planned_res =
-                        plan_package(&pkg_headers, definition, drafter, structure, preplanned);
+                    let planned_res = plan_package(
+                        &pkg_headers,
+                        Box::new(definition),
+                        drafter,
+                        structure,
+                        preplanned,
+                    );
                     (Ok(chat), fingerprint, planned_res)
                 }
                 DeferredChat::Pending(bundle) => {
@@ -1100,7 +1146,7 @@ fn prepare_model_assessment_with(
                     let target_dir = pkg_headers.target();
                     let (((chat_res, chat_ns), (fingerprint, fp_ns)), planned_res) = pool::join(
                         move || inspect_chat_and_fingerprint(bundle, target_dir, recording),
-                        || plan_package(&pkg_headers, definition, drafter, structure, preplanned),
+                        || plan_package(&pkg_headers, Box::new(definition), drafter, structure, preplanned),
                     );
                     if recording {
                         stage_timer::record_stage(|t| {
@@ -1174,7 +1220,7 @@ fn prepare_model_assessment_with(
             // each other and with `plan_package`.
             let (((chat_res, chat_ns), (fingerprint, fp_ns)), planned_res) = pool::join(
                 move || inspect_chat_and_fingerprint(bundle, target_dir, recording),
-                || plan_package(&pkg_headers, definition, drafter, structure, None),
+                || plan_package(&pkg_headers, Box::new(definition), drafter, structure, None),
             );
             if recording {
                 stage_timer::record_stage(|t| {
@@ -1369,7 +1415,7 @@ fn apply_served_context(
 /// target's alone otherwise; or the target's refusal.
 fn plan_package(
     headers: &PackageHeaders,
-    plain_definition: ModelDefinition,
+    plain_definition: Box<ModelDefinition>,
     drafter: DrafterAdmission,
     structure: &AssessmentStructure,
     mut preplanned_plain: Option<Result<FloorForms<()>, Refusal>>,
@@ -1457,7 +1503,7 @@ fn plan_package(
                 None => {
                     package.draft = None;
                     let plain = environment
-                        .plain_with_package(package, plain_definition)
+                        .plain_with_package(package, *plain_definition)
                         .map_err(ModelAssessmentError::Configuration)?;
                     let outline = |definition: &ModelDefinition, draft: &ExecutionPlanDraft| {
                         StructuralCharge::of(definition, draft).map(|charge| (charge, ()))
@@ -1479,7 +1525,7 @@ fn plan_package(
                         Ok(planned) => planned,
                         Err(refusal) => return refused(refusal),
                     };
-                    (plain.definition, forms, demands_res, dd_ns)
+                    (Box::new(plain.definition), forms, demands_res, dd_ns)
                 }
             };
             if recording {
@@ -1491,7 +1537,7 @@ fn plan_package(
                 Err(error) => return Err(ModelAssessmentError::Assessment(error)),
             };
             let execution = PreparedExecutionAssessment::from_demands(
-                plain_definition,
+                *plain_definition,
                 forms,
                 demands,
             );
@@ -1634,10 +1680,9 @@ fn target_alone(
     drafted_primary: &ExecutionPlanDraft,
     undrafted: UndraftedBounds,
 ) -> Result<(ExecutionPlanDraft, StructuralCharge), Refusal> {
-    let backend = selected.info.backend();
     let draft = drafted_primary
         .without_drafter(plain_definition)
-        .map_err(|error| Refusal::of(classify_plan(error, backend)))?;
+        .map_err(|error| Refusal::of(classify_plan_on(error, &selected.reading.topology, &selected.info)))?;
     let structure = StructuralCharge::undrafted(plain_definition, &draft, undrafted).map_err(|error| match error {
         AssessmentError::Graph(error) => Refusal::of(classify_graph(error)),
         error => Refusal::Failed(ModelAssessmentError::Assessment(error)),
@@ -1706,7 +1751,9 @@ fn inventory(
 ) -> Result<Result<Vec<seismic::KernelRequest>, UnsupportedModel>, ModelAssessmentError> {
     let refused = |outcome: PlanOutcome| match outcome {
         PlanOutcome::Unsupported(unsupported) => Ok(Err(unsupported)),
-        PlanOutcome::InsufficientMemory(memory) => Err(ModelAssessmentError::Planning(memory.to_string())),
+        PlanOutcome::InsufficientMemory { store, memory } => {
+            Err(ModelAssessmentError::Planning(format!("{store}: {memory}")))
+        }
         PlanOutcome::WeightBound(error) => Err(ModelAssessmentError::WeightBound(error)),
         PlanOutcome::PricesPending(_) => unreachable!("assessment plans without banking"),
         PlanOutcome::Internal(reason) => Err(ModelAssessmentError::Planning(reason)),
@@ -1742,7 +1789,9 @@ impl Refusal {
     fn of(outcome: PlanOutcome) -> Self {
         match outcome {
             PlanOutcome::Unsupported(unsupported) => Self::Unsupported(unsupported),
-            PlanOutcome::InsufficientMemory(memory) => Self::Failed(ModelAssessmentError::Planning(memory.to_string())),
+            PlanOutcome::InsufficientMemory { store, memory } => {
+                Self::Failed(ModelAssessmentError::Planning(format!("{store}: {memory}")))
+            }
             PlanOutcome::WeightBound(error) => Self::Failed(ModelAssessmentError::WeightBound(error)),
             PlanOutcome::PricesPending(_) => unreachable!("assessment plans without banking"),
             PlanOutcome::Internal(reason) => Self::Failed(ModelAssessmentError::Planning(reason)),
@@ -1761,9 +1810,8 @@ fn prepare_forms<T: Sync, U: Send>(
     structure: impl Fn(&ModelDefinition, &ExecutionPlanDraft) -> Result<(StructuralCharge, T), AssessmentError>,
     after_primary: impl FnOnce(&HeldForm<T>) -> U + Send,
 ) -> Result<(FloorForms<T>, U), Refusal> {
-    let backend = selected.info.backend();
     let resident = stage_timer::time_stage(|t, ns| t.plan_resident_ns += ns, || plan_resident(manifest, selected))
-        .map_err(|error| planning_refusal(error, backend))?;
+        .map_err(|error| planning_refusal(error, selected))?;
     resident
         .floor_forms_with_primary(
             &manifest.definition,
@@ -1772,7 +1820,7 @@ fn prepare_forms<T: Sync, U: Send>(
             after_primary,
         )
         .map_err(|error| match error {
-            FormError::Plan(error) => Refusal::of(classify_plan(error, backend)),
+            FormError::Plan(error) => Refusal::of(classify_plan_on(error, &selected.reading.topology, &selected.info)),
             FormError::Assessment(AssessmentError::Graph(error)) => Refusal::of(classify_graph(error)),
             FormError::Assessment(error) => Refusal::Failed(ModelAssessmentError::Assessment(error)),
         })
@@ -1793,9 +1841,11 @@ impl From<magnitude_executor::PlanError> for FormError {
 
 /// A planning failure as a refusal: the planner's refusal classified as a
 /// load's, any other the engine's.
-fn planning_refusal(error: ExecutionPlanningError, backend: seismic::BackendName) -> Refusal {
+fn planning_refusal(error: ExecutionPlanningError, selected: &SelectedDevice) -> Refusal {
     match error {
-        ExecutionPlanningError::Plan(error) => Refusal::of(classify_plan(error, backend)),
+        ExecutionPlanningError::Plan(error) => {
+            Refusal::of(classify_plan_on(error, &selected.reading.topology, &selected.info))
+        }
         error => Refusal::Failed(ModelAssessmentError::Planning(error.to_string())),
     }
 }
@@ -2363,7 +2413,7 @@ fn assemble_header_bundle(
 ) -> HeaderBundle {
     let mut refusals = Vec::new();
     if let (Ok((_, interpreted)), Ok(vocabulary)) = (&interpreted, &vocabulary) {
-        if u64::try_from(*vocabulary).ok() != Some(interpreted.definition.decoder.vocabulary) {
+        if u64::try_from(*vocabulary).ok() != Some(interpreted.definition.decoder.active_vocabulary()) {
             refusals.push(vocabulary_mismatch(&tokenizer));
         }
     }

@@ -514,6 +514,27 @@ struct Grouped {
     }
 };
 
+} // namespace routed
+
+namespace projection {
+template <>
+struct gemm_row_access<routed::Grouped> {
+    typedef device const typename routed::Act::storage *handle;
+    static handle locate(thread const routed::Grouped &in, uint m) {
+        int row = in.source(m);
+        return row < 0 ? nullptr
+            : reinterpret_cast<device const typename routed::Act::storage *>(in.x) + ulong(row) * in.stride0;
+    }
+    static uint4 words8(thread const routed::Grouped &in, handle row, uint k) {
+        return row ? words8_storage<routed::Act>(row, in.stride1, k, in.columns,
+                         in.stride1 == 1 && (in.stride0 & 7u) == 0)
+                   : uint4(0);
+    }
+};
+} // namespace projection
+
+namespace routed {
+
 // The products of the grouped rows (`product`, a row a position) as the down
 // GEMM's forms over every block read them: padding positions (`order` -1)
 // read zeros, as dense pads its rows, whatever the expansion left there.
@@ -560,18 +581,23 @@ constexpr constant uint ORDINAL_PAIR_MASK = ORDINAL_PAIR_EVEN | ORDINAL_PAIR_ODD
 inline device int *ordinals(device uchar *tables) {
     return reinterpret_cast<device int *>(tables);
 }
-// Coalesced 64-row tall-tile descriptors for T == 32: each entry encodes
-// `(first_block << 1) | (paired ? 1 : 0)`, stored in the second 16-byte-aligned
+// Coalesced multi-block tile descriptors for T == 32 (up to `max_blocks` in
+// 1..=4 consecutive blocks of the same expert): each entry encodes
+// `(first_block << 2) | (span - 1)`, stored in the second 16-byte-aligned
 // region of `tables` so it never collides with `ordinals` or `weight_table`.
 inline device uint *tall_tiles(device uchar *tables, uint blocks) {
     return reinterpret_cast<device uint *>(tables + ulong((blocks + 3u) / 4u) * 16u);
 }
-inline uint write_tall_tiles(device const int *blocks, ulong stride, uint used, device uint *tiles) {
+inline uint write_tall_tiles(device const int *blocks, ulong stride, uint used, device uint *tiles,
+    uint max_blocks = 2u) {
     uint count = 0u;
     for (uint b = 0u; b < used;) {
-        const bool paired = (b + 1u < used) && (blocks[ulong(b + 1u) * stride] == blocks[ulong(b) * stride]);
-        tiles[count++] = (b << 1u) | (paired ? 1u : 0u);
-        b += paired ? 2u : 1u;
+        const int expert = blocks[ulong(b) * stride];
+        uint span = 1u;
+        while (span < max_blocks && b + span < used && blocks[ulong(b + span) * stride] == expert)
+            ++span;
+        tiles[count++] = (b << 2u) | (span - 1u);
+        b += span;
     }
     return count;
 }
@@ -736,10 +762,12 @@ inline void expert_paired(thread const In &in, thread const Out &out, thread con
     thread const projection::Weights<U> &up, uint live, uint m_rows, uint rows, uint k, uint tm, uint tn,
     threadgroup uchar *shared, uint sg, uint lane) {
 #if !SEISMIC_HAS_TENSOR_OPS
-    if (live <= projection::gemm_row_rows) {
-        if (tm == 0)
-            projection::gemm_row_paired<G, U, TM, TN>(in, out, gate, up, live, rows, k, tn, shared, sg, lane);
-        return;
+    if constexpr (projection::gemm_tile<TM, TN>::one_row) {
+        if (live <= projection::gemm_row_rows) {
+            if (tm == 0)
+                projection::gemm_row_paired<G, U, TM, TN>(in, out, gate, up, live, rows, k, tn, shared, sg, lane);
+            return;
+        }
     }
 #endif
     projection::gemm_paired<G, U, TM, TN>(in, out, gate, up, m_rows, rows, k, tm, tn, shared, sg, lane, live);
@@ -749,10 +777,12 @@ template <typename W, uint TM, uint TN, typename In, typename Out>
 inline void expert_plain(thread const In &in, thread const Out &out, thread const projection::Weights<W> &w,
     uint live, uint m_rows, uint rows, uint k, uint tm, uint tn, threadgroup uchar *shared, uint sg, uint lane) {
 #if !SEISMIC_HAS_TENSOR_OPS
-    if (live <= projection::gemm_row_rows) {
-        if (tm == 0)
-            projection::gemm_row<W, TM, TN>(in, out, w, live, rows, k, tn, shared, sg, lane);
-        return;
+    if constexpr (projection::gemm_tile<TM, TN>::one_row) {
+        if (live <= projection::gemm_row_rows) {
+            if (tm == 0)
+                projection::gemm_row<W, TM, TN>(in, out, w, live, rows, k, tn, shared, sg, lane);
+            return;
+        }
     }
 #endif
     projection::gemm<W, TM, TN>(in, out, w, m_rows, rows, k, tm, tn, shared, sg, lane, live);
@@ -774,3 +804,27 @@ struct TileProjections {
 };
 
 } // namespace routed
+
+namespace projection {
+template <typename A>
+struct gemm_coalesce<gemm_store<routed::BlockOutput<A>>> {
+    static constant constexpr bool enabled = (A::bytes == 2u);
+    static bool contiguous(thread const gemm_store<routed::BlockOutput<A>> &f) { return f.out.stride2 == 1ul; }
+    static uint tile_rows(thread const gemm_store<routed::BlockOutput<A>> &f) {
+        return f.m0 < f.m_rows ? (f.m_rows - f.m0) : 0u;
+    }
+    static uint tile_cols(thread const gemm_store<routed::BlockOutput<A>> &f) {
+        return f.first < f.rows ? (f.rows - f.first) : 0u;
+    }
+    static ushort encode(thread const gemm_store<routed::BlockOutput<A>> &, float value, float) {
+        return as_type<ushort>(A::store(value));
+    }
+    static void flush8(thread const gemm_store<routed::BlockOutput<A>> &f, uint m, uint c, uint valid_cols,
+        threadgroup const ushort *slm_row) {
+        const uint row = f.m0 + m;
+        const ulong base = ulong(row / f.out.tile_rows) * f.out.stride0
+            + ulong(row % f.out.tile_rows) * f.out.stride1 + ulong(f.first + c);
+        gemm_flush8(f.out.y, base, c, valid_cols, slm_row);
+    }
+};
+} // namespace projection

@@ -13,7 +13,7 @@ mod tuning;
 mod vision;
 
 pub(crate) use attestation::{AttestedImport, AttestedLanding};
-pub use attestation::AttestedPrograms;
+pub use attestation::{AttestedPrograms, ReloadableComponents};
 pub(crate) use attestation::QualificationPeakModel;
 pub(crate) use attestation::{
     AttestedDraft, AttestedDrafter, AttestedFeedForward, AttestedHead, AttestedHeadBlock,
@@ -22,8 +22,9 @@ pub(crate) use attestation::{
 };
 use draft::DraftKernels;
 pub(crate) use draft::{
-    AttestedConvolved, AttestedCorrector, AttestedSelector, ConvolvedKernels, CorrectorKernels,
-    DraftBlockKernels, MarkovKernels, SelectorKernels,
+    AttestedConvolved, AttestedCorrector, AttestedSelector, ConvolvedGateUpKernels,
+    ConvolvedKernels, ConvolvedQkvKernels, CorrectorKernels, DraftBlockKernels, MarkovKernels,
+    SelectorKernels,
 };
 use glue::GlueKernels;
 use head::HeadKernels;
@@ -46,7 +47,7 @@ pub(crate) use target::{
     PostNormKernels, ProgressiveReadoutKernels, ReadoutHeadKernels, ReadoutKernels,
     KimiKernels, RecurrentFormKernels, RecurrentKernels, RecurrentStepKernels, RoutedDecodeKernels,
     RoutedKernels,
-    CandidateKernels, IndexerKernels, LowRankQueryKernels, PickedKernels, PoolKernel, PooledKernels, RangedKernels,
+    CandidateKernels, IndexerKernels, LowRankQueryKernels, PickedKernels, PoolKernel, PooledKernels, ProjectRowsKey, ProjectSegmentsKey, RangedKernels,
     SelectedPrefillKernel, SelectionKernels, SelectionKeyKernels,
     MixingKernels, ShortConvKernels, SinkhornKernels, StateSpaceKernels, StreamsEntryKernels,
     StreamsKernels,

@@ -153,10 +153,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         })
     }
 
-    /// Whether no request is open: only then may the optional
-    /// components, which its steps draft and encode with, be released.
+    /// Whether no request is open: only then may the drafter head component,
+    /// which open requests' steps draft with, be released.
     pub(super) fn optional_idle(&self) -> bool {
         self.requests.is_empty()
+    }
+
+    /// Whether no open request carries images: vision weights are only needed
+    /// to encode image inputs, so text-only requests leave an imported vision
+    /// encoder idle as evictable `CacheKind::Vision` instead of pinning it in
+    /// VRAM while long-context text prefills or drafter imports need the room.
+    pub(super) fn vision_idle(&self) -> bool {
+        self.requests.values().all(|entry| entry.images.is_empty())
     }
 
     /// Value each resident request's reservation by what its replay costs
@@ -325,7 +333,26 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // which a group of its holder's that is not its queued chunk
         // (lowered at other rows than the chain planned) runs.
         self.conclude_chain()?;
-        self.open_group(operations)?;
+        // Bind any optional component (drafter head or vision projector) that
+        // this group needs BEFORE opening `group_class` or growing state, so
+        // transient component import staging (`head_upload_peak_bytes` /
+        // `vision_upload_peak_bytes`) never stacks on top of an active
+        // prompt-group prefill arena (`group_class`), and a parked drafter
+        // restore releases `IdleClass` before `open_group` opens the new class.
+        let Some(lane) = operations.first().map(ReservationLane::of) else {
+            return Ok(());
+        };
+        self.bind_component(lane)?;
+        // A primed chunk's drafter entry and a chained forward's front head launch both run on the head.
+        if operations.iter().any(|operation| {
+            matches!(
+                operation,
+                Operation::Forward { prime: Some(prime), .. } if !prime.tokens.is_empty()
+            ) || matches!(operation, Operation::Forward { chain: Some(_), .. })
+        }) {
+            self.bind_component(ReservationLane::Head)?;
+        }
+        self.open_group(bindings, operations)?;
         for operation in operations {
             if let Operation::Forward { request, .. } | Operation::Head { request, .. } = operation
             {
@@ -456,19 +483,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if head_banks != 0 && self.head_store.is_some() {
             self.grant_state_growth(bindings, true, &head, &head_queued, head_banks)?;
         }
-        let Some(lane) = operations.first().map(ReservationLane::of) else {
-            return Ok(());
-        };
-        self.bind_component(lane)?;
-        // A primed chunk's drafter entry and a chained forward's front head launch both run on the head.
-        if operations.iter().any(|operation| {
-            matches!(
-                operation,
-                Operation::Forward { prime: Some(prime), .. } if !prime.tokens.is_empty()
-            ) || matches!(operation, Operation::Forward { chain: Some(_), .. })
-        }) {
-            self.bind_component(ReservationLane::Head)?;
-        }
         let bounded = operations.iter().any(|operation| matches!(operation, Operation::Forward { prime: Some(Priming { boundary: true, .. }), .. }));
         match (bounded, self.boundary.is_some()) {
             (false, _) => self.boundary = None,
@@ -525,7 +539,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let activation = (pool.available_workspace(patch_rows) == 0)
             .then(|| {
                 let graphs = graph_demand(device.graph_cost(), device.graph_budget(), pool.activation_graphs(patch_rows)?).map_err(DomainError::invariant)?;
-                let demand = crate::memory::ClaimDemand { device: pool.activation_bytes(patch_rows)?, ..Default::default() }
+                let demand = pool
+                    .activation_demand(patch_rows)?
                     .checked_plus(graphs)
                     .expect("invariant violated: a vision activation's demand overflows");
                 Ok::<_, DomainError>(demand)
@@ -663,19 +678,38 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             self.change_state(|_, _| store.provision_with_growth(demands, queued, banks, GrowthChoice::Minimum))?;
             return Ok(());
         }
+        let granularity = self.domain.device().native_allocations().granularity.max(1);
+        let history_block_held = store
+            .pool()
+            .block_bytes()
+            .checked_next_multiple_of(granularity)
+            .expect("invariant violated: history pool block size overflows");
+        let recurrent_block_held = store
+            .recurrent_pool()
+            .map(|pool| {
+                pool.block_bytes()
+                    .checked_next_multiple_of(granularity)
+                    .expect("invariant violated: recurrent pool block size overflows")
+            })
+            .unwrap_or(0);
         for choice in [GrowthChoice::Preferred, GrowthChoice::Minimum] {
-            let claim = store.growth_claim(demands, queued, banks)?;
-            let required = match choice {
-                GrowthChoice::Preferred => claim.preferred_bytes,
-                GrowthChoice::Minimum => claim.minimum_bytes,
-            };
-            // What the slabs add past the rows the sequences claimed is held
-            // before the store performs its fallible physical operation;
-            // the preferred growth falls back to the minimum where it is
-            // not.
+            let (history_blocks, recurrent_blocks) =
+                store.growth_pool_blocks(demands, queued, banks, choice)?;
+            let alloc_bytes = history_blocks
+                .checked_mul(history_block_held)
+                .and_then(|history| {
+                    recurrent_blocks
+                        .checked_mul(recurrent_block_held)
+                        .and_then(|recurrent| history.checked_add(recurrent))
+                })
+                .expect("invariant violated: state pool block growth overflows");
+            // Ensure both logical pooled coverage (`lacks == 0`) and physical
+            // allocatable room (`allocatable >= alloc_bytes`) hold before the
+            // store allocates its new pool block(s); preferred growth falls
+            // back to minimum where it does not.
             let changes = self.resources.ledgers().changes().clone();
             let ledger = self.resources.ledgers().device();
-            if let Err(short) = changes.change(|keeping| self.state_slabs.reserve(&keeping.claims(), ledger, required)) {
+            if let Err(short) = changes.change(|keeping| self.state_slabs.reserve(&keeping.claims(), ledger, alloc_bytes)) {
                 if choice == GrowthChoice::Preferred {
                     continue;
                 }
@@ -743,7 +777,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
         };
         let device = self.domain.device().clone();
-        let on_device = self.resources.ledgers().placed(&device, demand).0;
+        let on_device = self.resources.ledgers().placed(None, &device, demand).0;
         let bound = held.allocate(&device, |charges| self.family.hold_bound_head(charges, places));
         if let Err(error) = bound {
             self.unbind(super::OptionalComponent::Drafter);
@@ -864,6 +898,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         bindings: &mut StateBindings,
         wake: crate::CompletionWake,
     ) -> Result<StateShrink, DomainError> {
+        self.conclude_chain()?;
         let mut unchained = self.unchained(bindings).expect("invariant violated: a test shrinks the state beside a chain");
         let state = self.yield_state(&mut unchained)?;
         let slots = self.release_idle_graph_slots(wake);
@@ -885,10 +920,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// ([`Self::shrink_store`]), moving no row or bank, and return what
     /// they freed to the OS through each state pool, which empties its
     /// emptiest blocks where whole blocks fall short of it
-    /// (`seismic::Pool::return_freed`): the one copy. The queued steps are
-    /// orphaned first: their launch bindings pin slab placement.
+    /// (`seismic::Pool::return_freed`): the one copy. Any queued steps are
+    /// orphaned first so their launch bindings do not pin slab placement,
+    /// without closing an active prompt group's class into `IdleClass`
+    /// (which during `owner.provision() -> relieve()` would turn the current
+    /// group's own mandatory `GroupClass` into evictable `CacheKind::GraphSlots`
+    /// and livelock allocate -> close -> async-free -> retry).
     pub(super) fn yield_state(&mut self, unchained: &mut Unchained<'_>) -> Result<StateYield, DomainError> {
-        self.conclude_chain()?;
+        let experts = self.measures.as_ref().and_then(|measures| measures.experts.as_ref());
+        self.queue.conclude(&mut self.requests, experts, self.family.expert_bank())?;
         let bindings = unchained.bindings();
         let history_pool = self.target_store.pool().clone();
         let recurrent_pool = self.target_store.recurrent_pool().cloned();
@@ -998,7 +1038,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// close waiting for a gap, serves the group as it stands. Nothing is claimed
     /// while the measurement job's claim stands, nor while a step of the
     /// bank runs (it takes a group's places only between flights).
-    pub(super) fn open_group(&mut self, operations: &[Operation]) -> Result<(), DomainError> {
+    pub(super) fn open_group(&mut self, bindings: &mut StateBindings, operations: &[Operation]) -> Result<(), DomainError> {
         // A class whose close waited for a gap between flights serves this
         // group as it stands.
         if self.group_class.is_some() {
@@ -1008,8 +1048,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             .chain_capacity()
             .get()
             .min(self.execution.load().pass(self.execution.policy().limits()).get());
-        let chunks = match (operations, self.behind_within(operations, capacity)) {
-            ([_], super::queue::Behind::Chain { chunks }) => chunks.len() + 1,
+        let needs_prefill_arena = operations.iter().any(|op| {
+            matches!(op, Operation::Forward { .. })
+                && u64::try_from(op.row_count()).unwrap_or(u64::MAX)
+                    > magnitude_kernels::constants::VERIFY_ROWS
+        }) && self.family.group_demand(1).map_or(false, |d| d.device > 0);
+        let (chunks, min_places) = match (operations, self.behind_within(operations, capacity)) {
+            ([_], super::queue::Behind::Chain { chunks }) => (chunks.len() + 1, if needs_prefill_arena { 1 } else { 2 }),
+            _ if needs_prefill_arena => (1, 1),
             _ => return Ok(()),
         };
         if self.measurement_claim.is_some() {
@@ -1018,6 +1064,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(quiet) = self.quiet() else {
             return Ok(());
         };
+        // If this group cannot reuse `IdleClass` in place and finished requests
+        // left idle `CacheKind::Spare` slabs allocated in the state pool(s),
+        // return those empty slabs to the OS before `claim_group_class` runs
+        // `admit_units`; otherwise `estimate.allocatable()` excludes those
+        // physically-held spare blocks and can needlessly step `places` down.
+        if self.idle_class.held_places().is_none_or(|held| held.get() < chunks)
+            && self.resources.ledgers().device().estimate().cache_of(crate::memory::ledger::CacheKind::Spare) > 0
+        {
+            if let Some(mut unchained) = self.unchained(bindings) {
+                let _ = self.yield_state(&mut unchained)?;
+            }
+        }
         // A closed group's idle slots, which this group's class takes up
         // again, are kept in the change's keep phase, their allocation kept
         // (`IdleClass::reclaim`): the class's claims then hold only what it
@@ -1029,9 +1087,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let changes = self.resources.ledgers().changes().clone();
         changes.change(|keeping| {
             let Some((idle_places, idle)) = self.idle_class.reclaim(&keeping) else {
+                if min_places == 1 {
+                    let need = self.family.group_demand(1).map_or(0, |d| d.device);
+                    return Err(DomainError::Capacity(CapacityError::new(
+                        ResourceKind::DeviceMemory,
+                        need,
+                        0,
+                    )));
+                }
                 return Ok(());
             };
-            let opened = self.claim_group_class(&keeping.claims(), chunks, idle_places, quiet);
+            let allow_park_drafter = self.can_park_drafter_for_prefill(operations);
+            let opened = self.claim_group_class(&keeping.claims(), chunks, min_places, idle_places, quiet, allow_park_drafter);
             match &mut self.group_class {
                 Some(class) => class.idle.extend(idle),
                 None => self.idle_class.idle(idle_places, idle),
@@ -1040,129 +1107,252 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         })
     }
 
+    /// Whether the drafter head can safely be parked in host RAM to free device
+    /// VRAM for wide single-stream target prefill: requires the settled plan to
+    /// authorize parking (`parks_drafter_for_prefill`), exclusive single-request
+    /// occupancy, an imported `Bound`/`Idle` drafter, a separate host store
+    /// (discrete GPU), and no operation in `operations` that runs on the head.
+    fn can_park_drafter_for_prefill(&self, operations: &[Operation]) -> bool {
+        if !self.parks_drafter_for_prefill()
+            || !self.head_component.is_bound_or_idle()
+            || self.requests.len() > 1
+        {
+            return false;
+        }
+        let ledgers = self.resources.ledgers();
+        if ledgers.host().store() == ledgers.device().store() {
+            return false;
+        }
+        !operations.iter().any(|op| match op {
+            Operation::Head { .. } => true,
+            Operation::Forward { prime: Some(prime), .. } if !prime.tokens.is_empty() => true,
+            Operation::Forward { chain: Some(_), .. } => true,
+            _ => false,
+        })
+    }
+
+    /// Park the drafter head's own `ResidentTable::Whole` weights into host RAM
+    /// under a `CommittedKind::Component` host claim, unbinding its device
+    /// replays and freeing its device VRAM atomically. Returns `Ok(true)` if
+    /// device VRAM was freed, `Ok(false)` if host RAM could not admit the park
+    /// or the drafter was not parkable.
+    fn park_drafter_for_prefill(
+        &mut self,
+        claiming: &crate::memory::ledger::Claiming,
+    ) -> Result<bool, DomainError> {
+        let own_bytes = self.head_component.own_bytes()?;
+        let Some(unit) = std::num::NonZeroU64::new(own_bytes) else {
+            return Ok(false);
+        };
+        let (host_claim, units) = self.resources.ledgers().host().claim_units(
+            claiming,
+            crate::memory::ledger::CommittedKind::Component,
+            unit,
+            1,
+        );
+        if units != 1 {
+            return Ok(false);
+        }
+        let began = std::time::Instant::now();
+        self.family.unbind_optional(super::OptionalComponent::Drafter);
+        match self.head_component.park_to_host(Some(host_claim)) {
+            Ok(Some(bytes)) => {
+                tracing::info!(
+                    bytes,
+                    park_ms = began.elapsed().as_secs_f64() * 1000.0,
+                    "parked drafter head to host RAM for target prefill"
+                );
+                Ok(true)
+            }
+            Ok(None) => {
+                self.head_component.clear_binding();
+                Ok(false)
+            }
+            Err(error) => {
+                self.head_component.clear_binding();
+                Err(self.import_error(&error))
+            }
+        }
+    }
+
     /// The class of `chunks` places or fewer, the most whose claims yield
     /// at once ([`Self::open_group`]): reuses any warm `idle_places` class
     /// already held in `IdleClass` without re-allocating, claims incremental
-    /// growth on the device's and host RAM's ledgers apart, and on a physical
-    /// device capacity refusal synchronously reclaims backed bank cache and
-    /// retries before stepping down `places`.
+    /// growth on the device's and host RAM's ledgers apart, parks an idle/unused
+    /// drafter to host RAM on discrete GPUs when wide single-stream prefill
+    /// needs the VRAM, and on a physical device capacity refusal synchronously
+    /// reclaims backed bank cache and retries before stepping down `places`.
     fn claim_group_class(
         &mut self,
         claiming: &crate::memory::ledger::Claiming,
         chunks: usize,
+        min_places: usize,
         idle_places: Option<std::num::NonZeroUsize>,
         quiet: super::Quiet,
+        allow_park_drafter: bool,
     ) -> Result<(), DomainError> {
         let device = self.domain.device().clone();
         let limits = self.execution.policy().limits();
         let fronts = self.execution.load().chains_front();
         let mut reclaimed_on_capacity = false;
+        let mut parked_drafter = false;
         let mut places = chunks;
-        while places >= 2 {
-            let grown = std::num::NonZeroUsize::new(places).expect("a class of two places or more");
-            // Reuse the warm class already allocated in `IdleClass` with zero
-            // allocations and zero frees when its held buffers and graph pools
-            // already cover `places`.
-            if let Some(held_places) = idle_places.filter(|held| held.get() >= places) {
-                if self.resources.rehold_class(limits.class_slots(places, fronts)) {
-                    self.served.prompt_groups += 1;
-                    self.group_class = Some(GroupClass {
-                        places: grown,
-                        buffer_places: held_places,
-                        claims: Vec::new(),
-                        idle: Vec::new(),
-                    });
-                    return Ok(());
+        let mut last_refused_bytes: u64 = 0;
+        let mut partial_idle: Vec<crate::memory::ledger::Claim> = Vec::new();
+        let outcome = 'try_places: {
+            while places >= min_places {
+                let grown = std::num::NonZeroUsize::new(places).expect("a class of one place or more");
+                // Reuse the warm class already allocated in `IdleClass` with zero
+                // allocations and zero frees when its held buffers and graph pools
+                // already cover `places`.
+                if let Some(held_places) = idle_places.filter(|held| held.get() >= places) {
+                    if self.resources.rehold_class(limits.class_slots(places, fronts)) {
+                        self.served.prompt_groups += 1;
+                        self.group_class = Some(GroupClass {
+                            places: grown,
+                            buffer_places: held_places,
+                            claims: Vec::new(),
+                            idle: std::mem::take(&mut partial_idle),
+                            record_seconds_at_open: self.domain.device().graph_record_seconds(),
+                        });
+                        break 'try_places Ok(());
+                    }
                 }
-            }
-            let demand = class_demand(&self.execution, &mut self.resources, &self.family, &device, places)?;
-            let ledgers = self.resources.ledgers();
-            // Each store's part of the class, as its allocations lie: a
-            // discrete GPU's slots hold their upload regions in host RAM.
-            // Short-circuit so a device refusal never reclaims host cache.
-            let (on_device, on_host) = ledgers.placed(&device, demand);
-            let mut yielded = true;
-            let mut claims = Vec::with_capacity(2);
-            for (ledger, bytes) in [(ledgers.device(), on_device), (ledgers.host(), on_host)] {
-                let Some(unit) = std::num::NonZeroU64::new(bytes) else {
-                    continue;
+                let demand = match class_demand(&self.execution, &mut self.resources, &self.family, &device, places) {
+                    Ok(demand) => demand,
+                    Err(error) => break 'try_places Err(error),
                 };
-                let (claim, units) = ledger.claim_units(claiming, crate::memory::ledger::CommittedKind::GroupClass, unit, 1);
-                claims.push(claim);
-                if units != 1 {
-                    yielded = false;
-                    break;
+                let ledgers = self.resources.ledgers();
+                // Each store's part of the class, as its allocations lie: a
+                // discrete GPU's slots hold their upload regions in host RAM.
+                // Short-circuit so a device refusal never reclaims host cache.
+                let (on_device, on_host) = ledgers.placed(None, &device, demand);
+                let mut yielded = true;
+                let mut device_refused = false;
+                let mut claims = Vec::with_capacity(2);
+                for (index, (ledger, bytes)) in [(ledgers.device(), on_device), (ledgers.host(), on_host)].into_iter().enumerate() {
+                    let Some(unit) = std::num::NonZeroU64::new(bytes) else {
+                        continue;
+                    };
+                    let (claim, units) = ledger.claim_units(claiming, crate::memory::ledger::CommittedKind::GroupClass, unit, 1);
+                    claims.push(claim);
+                    if units != 1 {
+                        yielded = false;
+                        device_refused = index == 0;
+                        break;
+                    }
                 }
-            }
-            if !yielded {
-                places -= 1;
-                continue;
-            }
-            // The class's allocations and their record are one change: the
-            // pools' slots and the group's buffers are made, each charged to
-            // the claim of its store.
-            let alloc_started = std::time::Instant::now();
-            let mut class = ledgers.holding(crate::memory::ledger::CommittedKind::GroupClass, claims);
-            let held = class.allocate(&device, |charges| {
-                self.resources
-                    .grow_class(charges, limits.class_slots(places, fronts))
-                    .and_then(|slots| self.family.hold_group(charges, grown, quiet).map(|()| slots))
-                    .map(|slots| self.resources.hold_class(slots))
-            });
-            match held {
-                Ok(()) => {
-                    self.idle_class.record_rebuild(alloc_started.elapsed().as_secs_f64(), idle_places.is_some());
-                    self.served.prompt_groups += 1;
-                    // Claimed at the class's priced demand: each claim now
-                    // holds what its allocations charged, so its graphs'
-                    // price, which CUDA charges to the device's own entry,
-                    // is not held twice, and the class turns cache whole
-                    // as it closes.
-                    let mut claims = class.into_claims();
-                    claims.iter_mut().for_each(crate::memory::ledger::Claim::fit_allocated);
-                    self.group_class = Some(GroupClass {
-                        places: grown,
-                        buffer_places: grown,
-                        claims,
-                        idle: Vec::new(),
-                    });
-                    return Ok(());
+                if !yielded {
+                    drop(claims);
+                    if device_refused && allow_park_drafter && !parked_drafter {
+                        parked_drafter = true;
+                        match self.park_drafter_for_prefill(claiming) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(error) => break 'try_places Err(error),
+                        }
+                    }
+                    let ledgers = self.resources.ledgers();
+                    let dev_est = ledgers.device().estimate();
+                    let host_est = ledgers.host().estimate();
+                    tracing::warn!(
+                        places,
+                        on_device,
+                        on_host,
+                        dev_free = dev_est.free(),
+                        dev_bank_cache = dev_est.cache_of(crate::memory::ledger::CacheKind::Bank),
+                        dev_spare_cache = dev_est.cache_of(crate::memory::ledger::CacheKind::Spare),
+                        dev_graph_cache = dev_est.cache_of(crate::memory::ledger::CacheKind::GraphSlots),
+                        dev_allocated = dev_est.allocated(),
+                        dev_budget = dev_est.budget(),
+                        host_free = host_est.free(),
+                        host_bank_cache = host_est.cache_of(crate::memory::ledger::CacheKind::Bank),
+                        "claim_group_class ledger admission refused"
+                    );
+                    last_refused_bytes = on_device;
+                    places -= 1;
+                    continue;
                 }
-                Err(
-                    crate::resources::AllocationError::Tensor(error)
-                    | crate::resources::AllocationError::Workflow(seismic::WorkflowError::TensorView(error)),
-                ) => match growth_failure(error, on_device, "a prompt group's class") {
-                    // The device refused the bytes: fit any partially allocated
-                    // claims and idle them as `CacheKind::GraphSlots`, then
-                    // synchronously reclaim backed bank cache once and retry
-                    // `places` before stepping down to `places - 1`.
-                    DomainError::Capacity(_) => {
+                // The class's allocations and their record are one change: the
+                // pools' slots and the group's buffers are made, each charged to
+                // the claim of its store.
+                let alloc_started = std::time::Instant::now();
+                let mut class = ledgers.holding(crate::memory::ledger::CommittedKind::GroupClass, claims);
+                let held = class.allocate(&device, |charges| {
+                    self.resources
+                        .grow_class(charges, limits.class_slots(places, fronts))
+                        .and_then(|slots| self.family.hold_group(charges, grown, quiet).map(|()| slots))
+                        .map(|slots| self.resources.hold_class(slots))
+                });
+                match held {
+                    Ok(()) => {
+                        self.idle_class.record_rebuild(alloc_started.elapsed().as_secs_f64(), idle_places.is_some());
+                        self.served.prompt_groups += 1;
+                        // Claimed at the class's priced demand: each claim now
+                        // holds what its allocations charged, so its graphs'
+                        // price, which CUDA charges to the device's own entry,
+                        // is not held twice, and the class turns cache whole
+                        // as it closes.
                         let mut claims = class.into_claims();
                         claims.iter_mut().for_each(crate::memory::ledger::Claim::fit_allocated);
-                        let allocated: Vec<_> = claims.into_iter().filter(|claim| claim.bytes() > 0).collect();
-                        if !allocated.is_empty() {
-                            self.idle_class.idle(None, allocated);
-                        }
-                        if !reclaimed_on_capacity && on_device > 0 {
-                            reclaimed_on_capacity = true;
-                            if self
-                                .resources
-                                .ledgers()
-                                .device()
-                                .reclaim_backed(on_device, crate::memory::ledger::ReliefBoundary::Idle)
-                                > 0
-                            {
-                                continue;
-                            }
-                        }
-                        places -= 1;
+                        self.group_class = Some(GroupClass {
+                            places: grown,
+                            buffer_places: grown,
+                            claims,
+                            idle: std::mem::take(&mut partial_idle),
+                            record_seconds_at_open: self.domain.device().graph_record_seconds(),
+                        });
+                        break 'try_places Ok(());
                     }
-                    error => return Err(error),
-                },
-                Err(error) => return Err(DomainError::invariant(error.to_string())),
+                    Err(
+                        crate::resources::AllocationError::Tensor(error)
+                        | crate::resources::AllocationError::Workflow(seismic::WorkflowError::TensorView(error)),
+                    ) => match growth_failure(error, on_device, "a prompt group's class") {
+                        // The device refused the bytes: keep any partially
+                        // allocated claims committed in `partial_idle` until
+                        // this open finishes (so a retry or smaller `places`
+                        // attaches them to `GroupClass.idle` instead of
+                        // stranding `CacheKind::GraphSlots` while a group is
+                        // active), synchronously reclaim backed bank cache
+                        // once, and retry `places` before stepping down.
+                        DomainError::Capacity(_) => {
+                            let mut claims = class.into_claims();
+                            claims.iter_mut().for_each(crate::memory::ledger::Claim::fit_allocated);
+                            partial_idle.extend(claims.into_iter().filter(|claim| claim.bytes() > 0));
+                            if !reclaimed_on_capacity && on_device > 0 {
+                                reclaimed_on_capacity = true;
+                                if self
+                                    .resources
+                                    .ledgers()
+                                    .device()
+                                    .reclaim_backed(on_device, crate::memory::ledger::ReliefBoundary::Idle)
+                                    > 0
+                                {
+                                    continue;
+                                }
+                            }
+                            last_refused_bytes = on_device;
+                            places -= 1;
+                        }
+                        error => break 'try_places Err(error),
+                    },
+                    Err(error) => break 'try_places Err(DomainError::invariant(error.to_string())),
+                }
             }
+            if min_places == 1 {
+                Err(DomainError::Capacity(CapacityError::new(
+                    ResourceKind::DeviceMemory,
+                    last_refused_bytes,
+                    0,
+                )))
+            } else {
+                Ok(())
+            }
+        };
+        if !partial_idle.is_empty() {
+            self.idle_class.idle(None, partial_idle);
         }
-        Ok(())
+        outcome
     }
 
     /// Close the group whose class is held, once no chain of it is under
@@ -1180,18 +1370,22 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // The held class, its claims with it, is the one record that a
         // group holds more than one place: the pools hold its places from
         // its open to its close alone.
-        let (GroupClass { buffer_places, claims, idle, .. }, _quiet) = match (self.group_class.take(), self.quiet()) {
+        let (GroupClass { buffer_places, claims, idle, record_seconds_at_open, .. }, _quiet) = match (self.group_class.take(), self.quiet()) {
             (Some(class), Some(quiet)) => (class, quiet),
             (class, _) => {
                 self.group_class = class;
                 return Ok(());
             }
         };
+        let graph_record_s = (self.domain.device().graph_record_seconds() - record_seconds_at_open).max(0.0);
         let changes = self.resources.ledgers().changes().clone();
         changes.change(|_| {
             self.resources.release_class();
             self.idle_class.idle(Some(buffer_places), claims);
             self.idle_class.idle(None, idle);
+            if graph_record_s > 0.0 {
+                self.idle_class.record_rebuild(graph_record_s, true);
+            }
             self.value_idle_class();
             Ok::<(), DomainError>(())
         })
@@ -1360,12 +1554,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         match &finished {
             super::BankResized::GrowthRefused { .. }
             | super::BankResized::Grown { refused: Some(_), .. } => {
-                let est = self.resources.ledgers().of(tier).estimate();
-                self.growth_refused[tier.index()] = Some(super::GrowthRefusal {
-                    allocated: est.allocated(),
-                    free: est.free(),
-                    budget: est.budget(),
+                let ledgers = self.resources.ledgers();
+                let beyond = bank.targets()?.into_iter().find(|target| target.holding == holding).and_then(|target| target.continues.map(|(store, _)| store));
+                let beyond = beyond.map(|store| {
+                    let ledger = ledgers.keeping(&store).unwrap_or_else(|| panic!("invariant violated: a bank continuing into {store:?}, a store its device's ledgers do not keep"));
+                    super::StoreFigures::of(&ledger.estimate())
                 });
+                self.growth_refused[tier.index()] = Some(super::GrowthRefusal { tier: super::StoreFigures::of(&ledgers.of(tier).estimate()), beyond });
             }
             super::BankResized::Shrunk { .. }
             | super::BankResized::Grown { refused: None, .. } => {
@@ -1397,13 +1592,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if self.resources.releasing_slots() {
             return SlotRelease::Running;
         }
-        if self.idle_class.held_places().is_some() {
+        let retired = if self.idle_class.held_places().is_some() {
             if let Some(quiet) = self.quiet() {
                 let changes = self.resources.ledgers().changes().clone();
-                let _ = changes.change(|_| self.family.release_group(quiet));
+                changes.change(|_| self.family.release_group(quiet)).ok().flatten()
+            } else {
+                None
             }
-        }
-        match self.resources.release_idle_slots(self.idle_class.release(), wake) {
+        } else {
+            None
+        };
+        match self.resources.release_idle_slots(self.idle_class.release(), retired, wake) {
             true => SlotRelease::Began,
             false => SlotRelease::None,
         }
@@ -1599,6 +1798,10 @@ pub(super) struct GroupClass {
     /// The idle slots of a closed group the class took up again, committed
     /// in place.
     pub(super) idle: Vec<crate::memory::ledger::Claim>,
+    /// Device cumulative graph recording time (seconds) when this group class
+    /// opened, so `close_group` folds lazy CUDA graph instantiation cost into
+    /// `IdleClass::rebuild_seconds`.
+    pub(super) record_seconds_at_open: f64,
 }
 
 impl<F: ProgramFamily> ExecutorDomain<F> {
@@ -1716,24 +1919,23 @@ impl Default for StateSlabs {
 }
 
 impl StateSlabs {
-    /// Hold, before the stores allocate a growth of `bytes`, what the state
-    /// pool actually lacks in pooled holdings (`Ledger::pool_shortfall`), as a
-    /// pooled claim in `claiming` ([`Self::settle`] makes it spare). Refused,
-    /// as its store refuses it, where free room and reclaimable cache lack it;
-    /// nothing is held then. A request's rows within its reservation add
-    /// nothing.
+    /// Prepare the state pool before the stores allocate `alloc_bytes` of new
+    /// physical pool blocks: ensures both logical pooled coverage (holding any
+    /// shortfall as a pooled `Backing` claim in `claiming`, which
+    /// [`Self::settle`] turns spare) and physical `allocatable >= alloc_bytes`
+    /// via synchronous cache reclaim. Refused where free room and reclaimable
+    /// cache lack it; nothing is held then.
     pub(super) fn reserve(
         &mut self,
         claiming: &crate::memory::ledger::Claiming,
         ledger: &crate::memory::ledger::Ledger,
-        bytes: u64,
+        alloc_bytes: u64,
     ) -> Result<(), crate::memory::ledger::Short> {
-        let required = ledger.pool_shortfall(crate::memory::ledger::PoolClass::State, bytes);
-        if required == 0 {
+        if alloc_bytes == 0 {
             return Ok(());
         }
         assert!(self.pending.is_none(), "invariant violated: a state growth is reserved while another waits to settle");
-        self.pending = Some(ledger.backing(claiming, crate::memory::ledger::PoolClass::State, required)?);
+        self.pending = ledger.reserve_pool_backing(claiming, crate::memory::ledger::PoolClass::State, alloc_bytes)?;
         Ok(())
     }
 
@@ -1792,13 +1994,13 @@ fn class_demand<F: ProgramFamily>(
     places: usize,
 ) -> Result<crate::memory::ClaimDemand, DomainError> {
     let slots = execution.policy().limits().class_slots(places, execution.load().chains_front());
-    let pools = resources.class_bytes(slots).map_err(DomainError::invariant)?;
+    let pools = resources.class_demand(slots).map_err(DomainError::invariant)?;
     let graphs = resources.class_graphs(slots).map_err(DomainError::invariant)?;
     let graphs = graph_demand(device.graph_cost(), device.graph_budget(), graphs).map_err(DomainError::invariant)?;
     let demand = family
         .group_demand(places)
         .map_err(DomainError::Input)?
-        .checked_plus(crate::memory::ClaimDemand { device: pools, ..Default::default() })
+        .checked_plus(pools)
         .and_then(|demand| demand.checked_plus(graphs))
         .expect("invariant violated: a group's demand overflows");
     Ok(demand)

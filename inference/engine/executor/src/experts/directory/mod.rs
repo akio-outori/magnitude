@@ -39,7 +39,7 @@ mod stack;
 use super::host_records::{admitted, Admit, Claim, Demand, Grant, HostRecords, InboundTable, Kept, Located, Resolution, Taking};
 use super::map::{LandingMap, StampedMap};
 use super::records::{Back, BankRecords, Record};
-use super::horizon::{Horizon, Reader, Tier, Time};
+use super::horizon::{Horizon, Reader, Tally, Tier, Time, Window};
 use super::reuse::{Rank, Ranker, Ranking, Reuse, Unlogged};
 use super::staging::Staged;
 use super::watcher::{ParkFrom, ScratchGroup, Step, Steps, Unbegun, UnmapStep};
@@ -388,9 +388,27 @@ pub(in crate::experts) enum DemandSlotClaim {
     Overflow { staged: Option<Staged> },
 }
 
+/// Turnover-windowed demand miss tally for one group's empirical VRAM miss
+/// fraction (`misses / active`), rolled on the group's tier-0 turnover epoch
+/// ([`horizon::Window`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MissTally {
+    misses: u64,
+    active: u64,
+}
+
+impl Tally for MissTally {
+    fn is_empty(&self) -> bool {
+        self.active == 0
+    }
+}
+
 pub(super) struct Directory {
     /// The bank's records: what each holds, and the maps naming them.
     bank: BankRecords,
+    /// For each physical stack `s`, its last logical visit index in execution
+    /// order (for unmap safety, publication, and future-read checks).
+    last_visits: Vec<usize>,
     /// Per group, each member layer's map word of its expert 0 and the
     /// layer (`ExpertBankPlan::home`), in map order.
     homes: Vec<Vec<(usize, usize)>>,
@@ -404,11 +422,15 @@ pub(super) struct Directory {
     /// demand claim, or shrink may evict its records.
     whole_layers: Arc<[AtomicBool]>,
     /// The running prompt group's reads the ranking has not logged yet:
-    /// every expert its steps routed, each at its last step
-    /// ([`Self::read_pending`]), which every taking ranks beside, a use at
-    /// that step, so the store's landings and seeds follow the prompt's use
-    /// of each expert as its passes resolve.
-    prompt_reads: HashMap<Staged, Unlogged>,
+    /// every expert its steps routed, each at its last step and accumulated
+    /// prompt routing count ([`Self::read_pending_count`]), so host-tier
+    /// eviction and landings rank experts by their actual prompt routing
+    /// frequency rather than a flat `p = 1.0` tie.
+    prompt_reads: HashMap<Staged, PromptRead>,
+    /// Per-layer `(raw_choices, pe128_weight)` sum of pending prompt routing
+    /// in `prompt_reads`, cleared with `prompt_reads` in
+    /// [`Self::end_prompt_group`].
+    prompt_layer_total: Vec<(u64, f64)>,
     /// High-confidence `Source::Token` predictions (`p >= 0.70`) for the
     /// upcoming drafted/active burst, keyed by `(layer, expert) -> (step, p)`:
     /// protects residents needed by the upcoming drafted tokens from eviction
@@ -453,11 +475,12 @@ pub(super) struct Directory {
     /// and updated live via [`Self::set_decode_rows`] so [`Self::resize_pool`]
     /// keeps `decode_budget` coherent across resizes.
     decode_params: Option<(usize, usize, usize)>,
-    /// Per group, EWMA of live empirical decode miss fraction
-    /// (`misses / min(E, rows * K)`) observed in `claim_demand_slots`. Used by
-    /// [`DecodeTransientBudget::compute`] instead of uniform-random
+    /// Per group, turnover-windowed live empirical decode miss fraction
+    /// (`misses / min(E, rows * K)`) observed in `observe_demand_misses`,
+    /// rolled on the group's tier-0 turnover epoch ([`horizon::Window`]). Used
+    /// by [`DecodeTransientBudget::compute`] instead of uniform-random
     /// `1 - present / total_experts` once live decode misses are observed.
-    observed_p_miss: Vec<Option<f64>>,
+    observed_p_miss: Vec<Window<MissTally>>,
     /// The reads a promotion must expect beyond what it displaces to earn
     /// its copy, each layer's (`ExpertLines::copy_hits`): none where a hit
     /// saves nothing, so no promotion of the layer earns; zero, a copy
@@ -499,35 +522,51 @@ pub struct WriteBack {
     pub terms: magnitude_cost_model::Terms,
     pub drive: f64,
     pub link: f64,
+    /// Measured exposed synchronous stall per avoided drive miss
+    /// (`parked / misses`, `0.0` when no misses parked).
+    pub demand_stall: f64,
 }
 
 impl WriteBack {
     /// Whether a write-back of an expert expected `uses` times over a stay
     /// of `stay` steps in the tier shortens the step: with its copy's link
-    /// time and the drive reads it saves spread over the stay, the
-    /// slowest term falls, `T(terms + Δ) < T(terms)` (`Terms::time`). It
-    /// pays only where the drive binds and the link stays below it: where
-    /// the link or another term binds, the copy shortens nothing.
+    /// time and the drive reads it saves spread over the stay, either the
+    /// slowest overlapped term falls (`T(terms + Δ) < T(terms)`), or when
+    /// exposed synchronous drive misses park decode (`demand_stall > 0`),
+    /// full-duplex D2H (`LINK_D2H`, independent of H2D `terms.link`) pays
+    /// whenever the expected saved critical-path stall (`uses * demand_stall`)
+    /// strictly exceeds the D2H transfer time (`self.link`).
     pub fn pays(&self, uses: f64, stay: f64) -> bool {
         assert!(stay > 0. && uses >= 0., "a stay of {stay} steps, {uses} uses");
         let mut after = self.terms;
         after.link += self.link / stay;
         after.drive = (after.drive - uses * self.drive / stay).max(0.);
-        after.time() < self.terms.time()
+        let t = self.terms.time();
+        if after.time() < t {
+            return true;
+        }
+        if self.demand_stall > 0. && uses > 0. && self.drive > 0. {
+            return uses * self.demand_stall > self.link;
+        }
+        false
     }
 
     /// Whether any positive expected reuse can make a write-back pay:
-    /// reducing `terms.drive` can shorten `terms.time()` only when the drive
-    /// is the sole binding term (strictly above every other term) and
-    /// `self.drive > 0`.
+    /// either the drive is the sole binding overlapped term (`self.drive > 0`
+    /// and `terms.drive` strictly above every other term), or exposed
+    /// synchronous drive misses are parking decode (`demand_stall > 0`), where
+    /// full-duplex D2H write-back (`LINK_D2H`) saves critical-path NVMe stalls
+    /// without blocking H2D (`terms.link`).
     pub fn can_pay(&self) -> bool {
         let t = self.terms.time();
-        self.drive > 0.
+        let drive_binds = self.drive > 0.
             && self.terms.drive >= t
             && self.terms.compute < t
             && self.terms.link < t
             && self.terms.cpu < t
-            && self.terms.memory < t
+            && self.terms.memory < t;
+        let exposed_stall_pays = self.demand_stall > 0. && self.drive > 0.;
+        drive_binds || exposed_stall_pays
     }
 }
 
@@ -639,7 +678,7 @@ impl Exits<'_> {
             let ranker = reuse.ranker(group, Tier::HOST, Reader::Move);
             let read = beside(&directory.prompt_reads, staged, reuse.last(layer, expert));
             let at = host.progress().map(|p| (p.sequence, p.layer));
-            let admit = outranking(ranker, &directory.prompt_reads, &directory.token_reads, at, ranker.rank(layer, expert, read));
+            let admit = outranking(ranker, &directory.prompt_reads, &directory.prompt_layer_total, &directory.token_reads, &directory.last_visits, at, ranker.rank(layer, expert, read));
             let displaced = *self.displaced.get_or_init(|| host.displaced(|staged, read| admit.rank(staged, read), host.reserve()));
             admitted(displaced, |kept, victim| admit.admits(kept, victim)).then_some(read_step)
         })();
@@ -670,57 +709,85 @@ impl BankRecord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HostRecord(pub u32);
 
-/// Whether a landing recorded for `(layer, read_step)` is still a *future*
-/// unconsumed read-ahead relative to the device's current position
-/// `at = Some((current_step, current_layer))`.
+/// Whether a landing recorded for `(last_visit, read_step)` is still a *future*
+/// unconsumed read-ahead relative to the device's current logical visit
+/// `at = Some((current_step, current_visit))`.
 ///
-/// A demand landing at `(S, L)` is already consumed once the device is at
-/// `(S, L)` or any later layer `(S, L')` (`L' >= L`), or any later step
-/// `S' > S`. Only landings strictly ahead of the device (`read_step > current_step`
-/// or `read_step == current_step && layer > current_layer`) are unconsumed
+/// A demand landing for a physical stack whose final visit is `last_visit` at
+/// step `S` is already consumed once the device is at `(S, V)` with
+/// `V >= last_visit`, or any later step `S' > S`. Only landings strictly ahead
+/// of the device (`read_step > current_step` or
+/// `read_step == current_step && last_visit > current_visit`) are unconsumed
 /// read-aheads eligible for the `+1.0` [`Unlogged`] override.
 #[inline]
-fn is_future_read(layer: usize, read_step: Step, at: Option<(Step, usize)>) -> bool {
+fn is_future_read(last_visit: usize, read_step: Step, at: Option<(Step, usize)>) -> bool {
     match at {
-        Some((current_step, current_layer)) => {
-            read_step > current_step || (read_step == current_step && layer > current_layer)
+        Some((current_step, current_visit)) => {
+            read_step > current_step || (read_step == current_step && last_visit > current_visit)
         }
         None => true,
     }
 }
 
+/// One expert's pending prompt routing summary while a prompt group is in
+/// flight: its latest routing step and `pe128` recency-weighted routing mass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PromptRead {
+    step: Step,
+    weight: f64,
+}
+
 /// The later of `read`, a read of `staged` at a step the log may not have
 /// brought yet (a landing's), and the running prompt group's read of it
-/// ([`Directory::read_pending`]): what every taking ranks it beside.
-fn beside(prompt_reads: &HashMap<Staged, Unlogged>, staged: Staged, read: Option<Step>) -> Option<Unlogged> {
-    read.map(Unlogged::at).max(prompt_reads.get(&staged).copied())
+/// ([`Directory::read_pending_count`]): what every taking ranks it beside.
+fn beside(prompt_reads: &HashMap<Staged, PromptRead>, staged: Staged, read: Option<Step>) -> Option<Unlogged> {
+    read.map(Unlogged::at)
+        .max(prompt_reads.get(&staged).map(|p| Unlogged::at(p.step)))
 }
 
 /// How the host records rank what they keep, by a lock-free `ranker`
 /// snapshotted once for the group at its tier's τ for `reader`, scoped at
-/// device position `at = Some((current_step, current_layer))`: only future
-/// unconsumed read-aheads (`is_future_read`) and active prompt reads receive
-/// the `+1.0` `Unlogged` override, while `last` still records `read` so
-/// recency tie-breaks are preserved without making already-served demand
-/// misses immune to eviction.
+/// device position `at = Some((current_step, current_visit))`:
+/// - For layers with active prompt routing (`prompt_layer_total[layer] > 0`),
+///   ranks by the Bayesian prompt frequency blend (`Ranker::prompt_expected`)
+///   so prefill keeps the top-`H` most frequent prompt experts instead of
+///   tying every prompt expert at `p = 1.0`.
+/// - Otherwise, only future unconsumed read-aheads (`is_future_read` using
+///   `last_visits[layer]`) and high-confidence `token_reads` receive an
+///   override, while `last` preserves recency tie-breaks.
+/// Always normalized by the stack's record footprint (`ranker.footprint(layer)`)
+/// so candidates and victims are compared in identical hits-per-byte units.
 fn store_rank<'a>(
     ranker: Ranker<'a>,
-    prompt_reads: &'a HashMap<Staged, Unlogged>,
+    prompt_reads: &'a HashMap<Staged, PromptRead>,
+    prompt_layer_total: &'a [(u64, f64)],
     token_reads: &'a HashMap<Staged, (Step, f64)>,
+    last_visits: &'a [usize],
     at: Option<(Step, usize)>,
 ) -> impl Fn(Staged, Option<Step>) -> Rank + Copy + 'a {
     move |staged @ (layer, expert): Staged, read: Option<Step>| {
         let prompt = prompt_reads.get(&staged).copied();
-        let future_read = read.filter(|&step| is_future_read(layer, step, at)).map(Unlogged::at);
-        let certain = future_read.max(prompt).map(|u| (u.step, 1.0));
+        let (layer_total, layer_weight) = prompt_layer_total.get(layer).copied().unwrap_or((0, 0.0));
+        let last_visit = last_visits[layer];
         let token = token_reads
             .get(&staged)
             .copied()
-            .filter(|&(step, _)| is_future_read(layer, step, at));
-        let override_read = certain.or(token);
-        let expected = ranker.expected_with_override(layer, expert, override_read);
-        let last = ranker.last(layer, expert).max(read).max(prompt.map(|u| u.step));
-        Rank::new(expected, last)
+            .filter(|&(step, _)| is_future_read(last_visit, step, at));
+        let expected = if layer_total > 0 {
+            let weight = prompt.map_or(0.0, |p| p.weight);
+            ranker.prompt_expected(layer, expert, weight, layer_weight, layer_total as f64)
+        } else {
+            let future_read = read.filter(|&step| is_future_read(last_visit, step, at)).map(Unlogged::at);
+            let certain = future_read.map(|u| (u.step, 1.0));
+            let override_read = certain.or(token);
+            ranker.expected_with_floor(layer, expert, override_read)
+        };
+        let last = ranker
+            .last(layer, expert)
+            .max(read)
+            .max(prompt.map(|p| p.step))
+            .max(token.map(|(step, _)| step));
+        Rank::new(expected.normalized(ranker.footprint(layer)), last)
     }
 }
 
@@ -732,7 +799,7 @@ fn store_rank<'a>(
 fn seed_rank<'a>(
     reuse: &'a Reuse,
     ranker: Ranker<'a>,
-    prompt_reads: &'a HashMap<Staged, Unlogged>,
+    prompt_reads: &'a HashMap<Staged, PromptRead>,
     seed_layer: usize,
     routed: &'a [(usize, u32, Step)],
     routed_total: f64,
@@ -751,12 +818,14 @@ fn seed_rank<'a>(
 /// uses), or a kept expert the candidate outranks.
 fn outranking<'a>(
     ranker: Ranker<'a>,
-    prompt_reads: &'a HashMap<Staged, Unlogged>,
+    prompt_reads: &'a HashMap<Staged, PromptRead>,
+    prompt_layer_total: &'a [(u64, f64)],
     token_reads: &'a HashMap<Staged, (Step, f64)>,
+    last_visits: &'a [usize],
     at: Option<(Step, usize)>,
     candidate: Rank,
 ) -> impl Admit<Key = Rank> + 'a {
-    (store_rank(ranker, prompt_reads, token_reads, at), move |kept: Kept, victim: Rank| kept == Kept::Banked || victim < candidate)
+    (store_rank(ranker, prompt_reads, prompt_layer_total, token_reads, last_visits, at), move |kept: Kept, victim: Rank| kept == Kept::Banked || victim < candidate)
 }
 
 /// A group's wanted experts as their copies price them
@@ -872,8 +941,42 @@ impl Directory {
         host: HostTier,
         max_depths: usize,
     ) -> Self {
+        let last_visits = (0..layers.len()).collect::<Vec<_>>();
+        let footprints = vec![1u64; layers.len()];
+        Self::new_with_stacks_and_depths(records, layers, experts, &last_visits, &footprints, host, max_depths)
+    }
+
+    /// [`Self::new`] for decoupled physical stacks: `layers` and `experts` are
+    /// indexed by `physical_stack` (`0..P-1`), `last_visits[s]` is the last
+    /// `visit_layer` in execution order for physical stack `s` (for unmap
+    /// safety), and `footprints[s]` is the record byte footprint / granule
+    /// count for hits-per-byte normalized eviction ranking.
+    pub fn new_with_stacks(
+        records: &[usize],
+        layers: &[usize],
+        experts: &[usize],
+        last_visits: &[usize],
+        footprints: &[u64],
+        host: HostTier,
+    ) -> Self {
+        Self::new_with_stacks_and_depths(records, layers, experts, last_visits, footprints, host, super::DEPTHS)
+    }
+
+    /// [`Self::new_with_stacks`] sized to the load's actual maximum decode
+    /// depth (`max_depths`, clamped to `1..=DEPTHS`).
+    pub fn new_with_stacks_and_depths(
+        records: &[usize],
+        layers: &[usize],
+        experts: &[usize],
+        last_visits: &[usize],
+        footprints: &[u64],
+        host: HostTier,
+        max_depths: usize,
+    ) -> Self {
         assert_eq!(host.records.len(), records.len(), "each group has its host tier");
         assert_eq!(host.lent.len(), records.len(), "each group's host tier lends");
+        assert_eq!(last_visits.len(), layers.len(), "each physical stack has its last visit");
+        assert_eq!(footprints.len(), layers.len(), "each physical stack has its footprint");
         // The plan's homes (`layer_homes`), which the device reads too.
         let mut homes = vec![Vec::<(usize, usize)>::new(); records.len()];
         let placed = crate::planning::layer_homes(layers.iter().zip(experts).map(|(&group, &experts)| (group, experts as u64)));
@@ -882,7 +985,7 @@ impl Directory {
         }
         let placer = host.placement.placer();
         let HostTier { records: host_records, lent: host_lent, reserve: host_reserve, placement } = host;
-        // The maps the host records write, one per layer, where the
+        // The maps the host records write, one per physical stack, where the
         // placement writes any.
         let (bank_maps, maps) = match placement {
             Placement::Tier { bank_maps, tier_maps, lent, stage_slots } => {
@@ -892,13 +995,13 @@ impl Directory {
             Placement::Replay => (None, None),
         };
         if let Some(maps) = &maps {
-            assert_eq!(maps.len(), layers.len(), "each layer has its map");
+            assert_eq!(maps.len(), layers.len(), "each physical stack has its map");
         }
-        // Each group's members, each layer with its map.
+        // Each group's members, each physical stack with its map.
         let mut members = (0..records.len()).map(|_| Vec::new()).collect::<Vec<_>>();
         let mut maps = maps.map(Vec::into_iter);
         for (layer, (&group, &experts)) in layers.iter().zip(experts).enumerate() {
-            members[group].push((layer, experts, maps.as_mut().map(|maps| maps.next().expect("each layer has its map"))));
+            members[group].push((layer, experts, maps.as_mut().map(|maps| maps.next().expect("each physical stack has its map"))));
         }
         let inbound = Arc::new(InboundTable::new(experts));
         let resolution = match placer {
@@ -909,9 +1012,13 @@ impl Directory {
             .iter()
             .zip(members)
             .zip(host_lent)
-            .map(|((&count, members), lent)| HostRecords::new(count, layers.len(), members, resolution, (lent, host_reserve), inbound.clone()))
+            .map(|((&count, members), lent)| {
+                HostRecords::new(count, layers.len(), members, resolution, (lent, host_reserve), inbound.clone())
+                    .with_last_visits(last_visits.to_vec())
+            })
             .collect::<Vec<_>>();
-        let bank = BankRecords::new(records, &layers.iter().copied().zip(experts.iter().copied()).collect::<Vec<_>>(), bank_maps);
+        let bank = BankRecords::new(records, &layers.iter().copied().zip(experts.iter().copied()).collect::<Vec<_>>(), bank_maps)
+            .with_last_visits(last_visits.to_vec());
         // The ranking's pools: each group's decode capacity
         // ([`Self::capacity`]).
         let kept: Vec<usize> = match placer {
@@ -922,18 +1029,40 @@ impl Directory {
             let directory = (&bank, &host[..], placer);
             let tiers = (0..records.len()).map(|group| Self::tiers_of(placer).iter().map(|&tier| Self::records_of(directory, group, tier)).collect::<Vec<_>>()).collect::<Vec<_>>();
             let behind = crate::planning::FlightDepth::PIPELINED.steps(super::DEPTHS as u64) as usize + super::DEPTHS;
-            Time::new(&tiers, behind)
+            let time = Time::new(&tiers, behind);
+            {
+                let mut times = time.lock();
+                for (group, group_homes) in homes.iter().enumerate() {
+                    let group_layers = group_homes.len().max(1) as u64;
+                    let max_experts = group_homes.iter().map(|&(_, layer)| bank.experts(layer) as u64).max().unwrap_or(0);
+                    times.set_group_geometry(group, group_layers, max_experts);
+                }
+            }
+            time
         };
+        let observed_p_miss = {
+            let times = time.lock();
+            (0..records.len()).map(|group| Window::new(times.group_epoch(group))).collect()
+        };
+        let ranking = Reuse::ranking_with_footprints_and_depth(experts, layers, &kept, footprints, time.clone(), max_depths);
+        if placer == crate::planning::Placer::Tier {
+            let mut reuse = Reuse::of(&ranking);
+            for (group, tier) in host.iter().enumerate() {
+                reuse.set_host_records(group, tier.records() as usize);
+            }
+        }
         Self {
             bank,
+            last_visits: last_visits.to_vec(),
             homes,
             placer,
             host,
             inbound,
             whole_layers: Arc::from([]),
             prompt_reads: HashMap::new(),
+            prompt_layer_total: vec![(0, 0.0); layers.len()],
             token_reads: HashMap::new(),
-            ranking: Reuse::ranking_with_depth(experts, layers, &kept, time.clone(), max_depths),
+            ranking,
             wanted: vec![BTreeSet::new(); layers.len()],
             unwanted: vec![BTreeSet::new(); layers.len()],
             stirred: false,
@@ -942,7 +1071,7 @@ impl Directory {
             decode_budget: vec![DecodeTransientBudget::default(); records.len()],
             group_splits: vec![true; records.len()],
             decode_params: None,
-            observed_p_miss: vec![None; records.len()],
+            observed_p_miss,
             copy_hits: vec![None; layers.len()],
             asked: 0,
             time,
@@ -1034,6 +1163,14 @@ impl Directory {
         Reuse::of(&self.ranking)
     }
 
+    /// Configure each physical stack's logical visit frequency per decode step
+    /// (`>= 1`) in [`Reuse`] so pooled demand weights looped stacks
+    /// proportionally to their marginal expected uses per charged byte.
+    pub fn set_visit_counts(&mut self, visit_counts: &[usize]) {
+        self.reuse_now().set_visit_counts(visit_counts);
+        self.stirred = true;
+    }
+
     /// Decode's capacity in group `group`, the one count of the records
     /// that keep the bank's experts: where the host places (the one
     /// store), its host records' ([`HostRecords::capacity`]: present less
@@ -1077,7 +1214,11 @@ impl Directory {
             .filter(|record| matches!(record, crate::experts::records::Record::DemandLanding { .. }))
             .count()
             .min(max_floor);
-        if !self.group_splits[group] {
+        let total_experts: usize = self.homes[group]
+            .iter()
+            .map(|&(_, layer)| self.bank.experts(layer))
+            .sum();
+        if !self.group_splits[group] || present >= total_experts {
             return DecodeTransientBudget {
                 demand_floor: outstanding_demand,
                 promote_headroom: 0,
@@ -1089,12 +1230,8 @@ impl Directory {
             .map(|&(_, layer)| self.bank.experts(layer))
             .max()
             .unwrap_or(0);
-        let total_experts: usize = self.homes[group]
-            .iter()
-            .map(|&(_, layer)| self.bank.experts(layer))
-            .sum();
         let uniform_p_miss = (1.0 - (present as f64 / total_experts.max(1) as f64)).clamp(0.0, 1.0);
-        let p_miss = self.observed_p_miss[group].unwrap_or(uniform_p_miss);
+        let p_miss = self.group_observed_p_miss(group).unwrap_or(uniform_p_miss);
         let mut budget = DecodeTransientBudget::compute(
             m_active,
             k,
@@ -1125,7 +1262,13 @@ impl Directory {
             self.reserve[group] = budget.demand_floor;
         }
         self.reserve[group] = self.reserve[group].min(most_reserved(capacity, members));
-        Reuse::of(&self.ranking).resize(group, capacity - self.reserve[group]);
+        {
+            let mut reuse = Reuse::of(&self.ranking);
+            if self.placer == crate::planning::Placer::Tier {
+                reuse.set_host_records(group, self.host[group].records() as usize);
+            }
+            reuse.resize(group, capacity - self.reserve[group]);
+        }
         // The group's victims were prepared for the pool before.
         self.host[group].unprepare();
     }
@@ -1148,6 +1291,18 @@ impl Directory {
             self.decode_budget[group] = budget;
             self.reserve(group, budget.demand_floor);
         }
+    }
+
+    /// Whether `group`'s current backed bank record count is large enough to
+    /// hold every expert of all its member stacks (`present >= total_experts`).
+    /// When true, `free >= unheld` holds by pigeonhole principle so no static
+    /// `demand_floor` reserve is needed.
+    pub(in crate::experts) fn group_fits_all_experts(&self, group: usize) -> bool {
+        let total_experts: usize = self.homes[group]
+            .iter()
+            .map(|&(_, layer)| self.bank.experts(layer))
+            .sum();
+        self.bank.counts()[group] >= total_experts
     }
 
     /// Member layer indices belonging to `group`.
@@ -1187,10 +1342,19 @@ impl Directory {
         }
     }
 
+    /// Group `group`'s turnover-windowed empirical miss fraction, if observed.
+    fn group_observed_p_miss(&self, group: usize) -> Option<f64> {
+        let epoch = self.time.lock().group_epoch(group);
+        let (prev, curr) = self.observed_p_miss[group].snapshot(epoch)?;
+        let misses = prev.misses + curr.map_or(0, |c| c.misses);
+        let active = prev.active + curr.map_or(0, |c| c.active);
+        (active > 0).then(|| (misses as f64 / active as f64).clamp(0.0, 1.0))
+    }
+
     /// Record one deduplicated single-layer demand miss count (`misses` out of
-    /// `min(E, rows * K)`) for `group`, updating the group's live empirical
-    /// `p_miss` EWMA and refreshing `demand_floor` without resizing unless the
-    /// integer floor changes.
+    /// `min(E, rows * K)`) for `group`, updating the group's turnover-windowed
+    /// empirical `p_miss` (`horizon::Window` on `group_epoch`) and refreshing
+    /// `demand_floor` without resizing unless the integer floor changes.
     ///
     /// Must be called strictly once per `(step, layer)` (including true all-hit
     /// `0`, excluding maintenance replenish calls, and aggregated across Phase A
@@ -1209,12 +1373,11 @@ impl Directory {
         if w_active == 0 {
             return;
         }
-        let sample = (misses as f64 / w_active as f64).clamp(0.0, 1.0);
-        let next = match self.observed_p_miss[group] {
-            Some(prev) => prev * 0.875 + sample * 0.125,
-            None => sample,
-        };
-        self.observed_p_miss[group] = Some(next);
+        let epoch = self.time.lock().group_epoch(group);
+        let tally = self.observed_p_miss[group].count(epoch);
+        tally.misses = tally.misses.saturating_add(misses.min(w_active) as u64);
+        tally.active = tally.active.saturating_add(w_active as u64);
+        let next = self.group_observed_p_miss(group).unwrap_or(0.0);
         // Compute steady-state budget without letting transient in-flight
         // `outstanding_demand` bounce `self.reserve[group]` (which triggers
         // `Reuse::resize` + `HostRecords::unprepare`) on every layer.
@@ -1225,7 +1388,7 @@ impl Directory {
         let present = self.bank.counts()[group];
         let lent = self.bank.seeded_from(group);
         let avail = present.saturating_sub(lent);
-        let steady_floor = if self.group_splits[group] {
+        let steady_floor = if self.group_splits[group] && !self.group_fits_all_experts(group) {
             DecodeTransientBudget::compute(
                 m_active,
                 k,
@@ -1248,10 +1411,10 @@ impl Directory {
         }
     }
 
-    /// Group `group`'s empirical miss-rate EWMA, if observed.
+    /// Group `group`'s turnover-windowed empirical miss fraction, if observed.
     #[cfg(test)]
     pub(in crate::experts) fn observed_p_miss(&self, group: usize) -> Option<f64> {
-        self.observed_p_miss[group]
+        self.group_observed_p_miss(group)
     }
 
     /// Group `group`'s configured [`DecodeTransientBudget`].
@@ -1328,6 +1491,21 @@ impl Directory {
         self.tier(layer).claim((layer, expert), keep, taking, admit)
     }
 
+    /// Unconditional `O(1)` landing claim into `layer`'s group host tier
+    /// without scanning victims or touching `HostRecords::refill_cache`.
+    pub fn claim_landing_unconditional(&mut self, layer: usize, expert: usize, taking: Taking) -> Claim {
+        self.tier(layer).claim_unconditional((layer, expert), taking)
+    }
+
+    /// Transient `O(1)` landing claim into `layer`'s group host tier for a
+    /// rejected `tier_copy_dma` prefill read: never mapped in `tier_map`,
+    /// counted in `reserved()` so `refill_tier()` never evicts hotter
+    /// `Host::Kept` residents, and recycled directly to `Host::Ready` once its
+    /// `PrefillFill` copy unholds it.
+    pub fn claim_landing_transient(&mut self, layer: usize, expert: usize, taking: Taking) -> Claim {
+        self.tier(layer).claim_transient((layer, expert), taking)
+    }
+
     /// Whether `(layer, expert)` is held in or being placed into the bank
     /// (`VRAM`, including `0..lent` decode slots) on `Placer::Tier`, so a
     /// non-covering host tier must not duplicate it (`VRAM ∩ HostTier = ∅`).
@@ -1342,11 +1520,11 @@ impl Directory {
     /// `step`'s lead term by `p`, never mixing) tested against the victim
     /// at the host records' move τ ([`outranking`]).
     ///
-    /// When `stall_credit > 0.0` (non-drive-bound free drive slack hides the
-    /// read), credits the avoided exposed synchronous stall against the
-    /// victim's long-horizon turnover margin while preserving `token_reads`
-    /// eviction protection so a prefetch never evicts another expert needed
-    /// in the same upcoming burst.
+    /// When `path_cost_uses > 0.0` (unhidden wire cost plus expected
+    /// replacement miss cost `1 - p`), evicting a non-banked resident requires
+    /// `candidate.expected().uses() > victim.expected().uses() + path_cost_uses / footprint`,
+    /// preventing low-probability speculative guesses from churning warm
+    /// residents on a full tier.
     #[allow(clippy::too_many_arguments)]
     pub fn claim_ahead(
         &mut self,
@@ -1356,7 +1534,7 @@ impl Directory {
         taking: Taking,
         step: Step,
         p: f64,
-        stall_credit: f64,
+        path_cost_uses: f64,
     ) -> Claim {
         let (group, tier) = (self.bank.group(layer), self.host_tier());
         if !self.host[group].covers() && self.in_bank(layer, expert) {
@@ -1366,25 +1544,32 @@ impl Directory {
         let candidate = reuse.rank_of(layer, expert, reuse.expected_with(layer, expert, tier, step, p));
         let ranker = reuse.ranker(group, tier, Reader::Move);
         let at = self.host[group].progress().map(|p| (p.sequence, p.layer));
-        let credit = if stall_credit.is_finite() && stall_credit > 0.0 { stall_credit } else { 0.0 };
-        if credit > 0.0 {
-            let effective_uses = candidate.expected().uses() + credit;
-            let admit = (store_rank(ranker, &self.prompt_reads, &self.token_reads, at), move |kept: Kept, victim: Rank| {
-                kept == Kept::Banked || victim < candidate || effective_uses > victim.expected().uses()
+        let path_cost = if path_cost_uses.is_finite() && path_cost_uses > 0.0 {
+            path_cost_uses / ranker.footprint(layer) as f64
+        } else {
+            0.0
+        };
+        if path_cost > 0.0 {
+            let cand_uses = candidate.expected().uses();
+            let admit = (store_rank(ranker, &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at), move |kept: Kept, victim: Rank| {
+                kept == Kept::Banked || cand_uses > victim.expected().uses() + path_cost
             });
             self.host[group].claim((layer, expert), keep, taking, admit)
         } else {
-            self.host[group].claim((layer, expert), keep, taking, outranking(ranker, &self.prompt_reads, &self.token_reads, at, candidate))
+            self.host[group].claim((layer, expert), keep, taking, outranking(ranker, &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at, candidate))
         }
     }
 
-    /// Replace the active high-confidence `Source::Token` eviction-protection
-    /// set (`p >= 0.70`) for the upcoming drafted/active burst, invalidating
-    /// any stale prepared demand victims if the set changed.
+    /// Replace the active `Source::Token` predicted-use set (`p > 0.0`) for
+    /// the upcoming drafted/active burst, invalidating any stale prepared
+    /// demand victims if the set changed. Each prediction's probability `p` is
+    /// priced directly into the expert's expected future uses in [`store_rank`]
+    /// (`Ranker::expected_with_override`) against every victim's reuse rank.
     pub fn set_token_reads(&mut self, reads: impl IntoIterator<Item = (Staged, Step, f64)>) {
         let mut next = HashMap::new();
         for (staged, step, p) in reads {
-            if p.is_finite() && p >= 0.70 {
+            if p.is_finite() && p > 0.0 {
+                let p = p.min(1.0);
                 next.entry(staged)
                     .and_modify(|entry: &mut (Step, f64)| {
                         if step < entry.0 || (step == entry.0 && p > entry.1) {
@@ -1428,7 +1613,7 @@ impl Directory {
     pub fn claim_conveyed(&mut self, layer: usize, expert: usize, read: Option<Step>) -> Claim {
         let group = self.bank.group(layer);
         if self.host[group].covers() {
-            return self.host[group].claim((layer, expert), 0, Taking::Out, (|_, _| (), |_, _| true));
+            return self.host[group].claim_unconditional((layer, expert), Taking::Out);
         }
         if self.in_bank(layer, expert) {
             return Claim::Short;
@@ -1437,8 +1622,8 @@ impl Directory {
         let reuse = Reuse::of(&self.ranking);
         let ranker = reuse.ranker(group, tier, Reader::Move);
         let at = self.host[group].progress().map(|p| (p.sequence, p.layer));
-        let candidate = store_rank(ranker, &self.prompt_reads, &self.token_reads, at)((layer, expert), read);
-        self.host[group].claim((layer, expert), 0, Taking::Out, outranking(ranker, &self.prompt_reads, &self.token_reads, at, candidate))
+        let candidate = store_rank(ranker, &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at)((layer, expert), read);
+        self.host[group].claim((layer, expert), 0, Taking::Out, outranking(ranker, &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at, candidate))
     }
 
     /// Where `layer`'s `expert` is in its group's host tier: lacked
@@ -1453,25 +1638,39 @@ impl Directory {
         self.host(self.bank.group(layer)).lands((layer, expert))
     }
 
+    /// Whether background covering of 100%-resident groups is enabled.
+    ///
+    /// On `Placer::Tier` (discrete GPU + host tier), the host tier's backing
+    /// is separate from VRAM slots and is always covered. On `Placer::Bank`
+    /// (unified memory), macOS Metal `MTLBuffer`s are demand-paged into
+    /// `phys_footprint` only on write: eagerly faulting never-routed experts
+    /// of a 100%-resident group (e.g. a draft group) while another group in
+    /// the same bank is partial increases `phys_footprint` and steals hot
+    /// target slots from the partial group. Cover on `Placer::Bank` when the
+    /// OS commits bank backing upfront (Linux) or when every group fits whole.
+    fn should_cover(&self) -> bool {
+        self.placer == crate::planning::Placer::Tier
+            || !cfg!(target_os = "macos")
+            || self.all_groups_whole()
+    }
+
     /// The experts the tier's cover reads next, at most `count`: of each
-    /// group whose host tier covers its experts ([`HostRecords::covers`]),
-    /// those it lacks that `skip` does not pass over (another read carries
-    /// them), by group, layer, then expert: the order the steps need them.
-    /// None where no tier covers its experts, or where the host places.
+    /// group whose store covers its experts outside lent records
+    /// ([`HostRecords::covers`]), those it lacks that `skip` does not pass
+    /// over (another read carries them), by group, layer, then expert: the
+    /// order the steps need them. None where covering is disabled or no group
+    /// covers its experts.
     pub fn cover_order(&self, count: usize, skip: impl Fn(Staged) -> bool) -> Vec<Staged> {
-        // Where the host places (the one store) its records are the bank's:
-        // the store is the bank, and nothing is read ahead of use.
-        if self.placer != crate::planning::Placer::Tier {
+        if !self.should_cover() {
             return Vec::new();
         }
         self.host.iter().filter(|tier| tier.covers()).flat_map(|tier| tier.lacking_unskipped(&skip)).take(count).collect()
     }
 
-    /// Whether a group's host tier that covers its experts lacks one, which
-    /// the cover reads ([`Self::cover_order`]); never where the host
-    /// places.
+    /// Whether a group whose store covers its experts outside lent records
+    /// lacks one, which the cover reads ([`Self::cover_order`]).
     pub fn cover_pending(&self) -> bool {
-        self.placer == crate::planning::Placer::Tier && self.host.iter().any(|tier| tier.covers() && tier.lacked() > 0)
+        self.should_cover() && self.host.iter().any(|tier| tier.covers() && tier.lacked() > 0)
     }
 
     /// The lender's bank group and its lent records `[0, count)`, beside a host
@@ -1483,6 +1682,25 @@ impl Directory {
     /// Whether bank record `record` of group `group` is currently `Record::Free`.
     pub fn bank_record_free(&self, group: usize, record: usize) -> bool {
         self.bank.is_free(group, record)
+    }
+
+    /// Total number of bank record slots in `group`.
+    pub fn bank_record_count(&self, group: usize) -> usize {
+        self.bank.records(group).len()
+    }
+
+    /// The `(layer, expert)` currently held in `Record::Held` at `(group, record)`,
+    /// if any.
+    pub fn bank_held_at(&self, group: usize, record: usize) -> Option<Staged> {
+        match self.bank.records(group).get(record).copied() {
+            Some(Record::Held(staged)) => Some(staged),
+            _ => None,
+        }
+    }
+
+    /// The `StampedMap` `FROM` step currently stored for `(layer, expert)`.
+    pub fn bank_map_from(&self, layer: usize, expert: usize) -> Step {
+        self.bank.map_from(layer, expert)
     }
 
     /// Inspect bank record `record` of group `group`.
@@ -1512,10 +1730,10 @@ impl Directory {
         self.whole_layers = whole;
     }
 
-    /// Whether `layer` currently has `POLICY_WHOLE` published on the device.
+    /// Whether physical stack `layer` currently has `POLICY_WHOLE` published on the device.
     fn is_layer_whole_published(&self, layer: usize) -> bool {
         self.whole_layers
-            .get(layer)
+            .get(self.bank.last_visit(layer))
             .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
@@ -1592,18 +1810,12 @@ impl Directory {
         let group = self.bank.group(layer);
         let read = |record| read.contains(&(group, record));
         let at = Some((park.point.sequence, park.point.layer));
-        let token_protected = |kept: Staged| {
-            self.token_reads
-                .get(&kept)
-                .is_some_and(|&(step, _)| is_future_read(kept.0, step, at))
-        };
-        if let Some(claim) = self.host[group].claim_prepared((layer, expert), demand, read, token_protected, park) {
+        if let Some(claim) = self.host[group].claim_prepared((layer, expert), demand, read, |_| false, park) {
             return claim;
         }
         let reuse = Reuse::of(&self.ranking);
-        let rank = store_rank(reuse.ranker(group, self.host_tier(), Reader::Move), &self.prompt_reads, &self.token_reads, at);
-        let protected = |staged: Staged, read: Option<Step>| (token_protected(staged), rank(staged, read));
-        self.host[group].claim_demand((layer, expert), demand, protected, read, park)
+        let rank = store_rank(reuse.ranker(group, self.host_tier(), Reader::Move), &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at);
+        self.host[group].claim_demand((layer, expert), demand, rank, read, park)
     }
 
     /// The posted read of `layer`'s `expert`, which no record took, ended
@@ -1627,16 +1839,13 @@ impl Directory {
         let layers = self.layer_groups().iter().filter(|&&of| of == group).count().max(1);
         let depth = (needed * layers).min(self.host[group].records() as usize);
         let reuse = Reuse::of(&self.ranking);
-        let at = Some((sequence, layer));
-        let rank = store_rank(reuse.ranker(group, self.host_tier(), Reader::Move), &self.prompt_reads, &self.token_reads, at);
-        let protected = |staged: Staged, read: Option<Step>| {
-            let token = self
-                .token_reads
-                .get(&staged)
-                .is_some_and(|&(step, _)| is_future_read(staged.0, step, at));
-            (token, rank(staged, read))
-        };
-        self.host[group].prepare_demand(protected, depth, sequence);
+        let at = self.host[group]
+            .progress()
+            .filter(|p| p.sequence >= sequence)
+            .map(|p| (p.sequence, p.layer))
+            .or(Some((sequence, self.last_visits[layer])));
+        let rank = store_rank(reuse.ranker(group, self.host_tier(), Reader::Move), &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at);
+        self.host[group].prepare_demand(rank, depth, sequence);
     }
 
     /// `layer`'s `expert` landed whole into tier record `record`, read at
@@ -1647,15 +1856,29 @@ impl Directory {
     /// lacks. The one move of the host records' tier (design §3.2: a landing
     /// fills the record its claim took), a written write-back's among them
     /// ([`Self::written_back`]).
-    pub fn landed(&mut self, layer: usize, HostRecord(record): HostRecord, expert: usize, read: Option<Step>) {
+    pub fn landed(&mut self, layer: usize, record: HostRecord, expert: usize, read: Option<Step>) {
+        self.landed_inner(layer, record, expert, read, true);
+    }
+
+    /// Like [`Self::landed`], for prompt-group conveyor landings: does not
+    /// count a decode turnover move on [`Time`] because prompt chunks do not
+    /// advance the decode token clock (counting thousands of zero-token
+    /// prefill landings would collapse `τ_1` and zero out `p_∞`).
+    pub fn landed_prompt(&mut self, layer: usize, record: HostRecord, expert: usize, read: Option<Step>) {
+        self.landed_inner(layer, record, expert, read, false);
+    }
+
+    fn landed_inner(&mut self, layer: usize, HostRecord(record): HostRecord, expert: usize, read: Option<Step>, count_move: bool) {
         let kept = if self.in_bank(layer, expert) {
             Kept::Banked
         } else {
             Kept::Alone
         };
         self.tier(layer).landed(record, (layer, expert), read, kept);
-        let (group, tier) = (self.bank.group(layer), self.host_tier());
-        self.time.lock().moved(group, tier);
+        if count_move {
+            let (group, tier) = (self.bank.group(layer), self.host_tier());
+            self.time.lock().moved(group, tier);
+        }
         // A want its tier lacked is promotable from now.
         self.stirred |= self.wanted[layer].contains(&expert);
     }
@@ -1702,16 +1925,14 @@ impl Directory {
             .enumerate()
             .map(|(group, records)| {
                 let at = records.progress().map(|p| (p.sequence, p.layer));
-                let rank = store_rank(reuse.ranker(group, tier, Reader::Move), &self.prompt_reads, &self.token_reads, at);
+                let rank = store_rank(reuse.ranker(group, tier, Reader::Move), &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at);
                 // Protect strictly future unconsumed read-aheads from immediate
                 // eviction before their step/layer runs; already-served demand
-                // landings at or behind `at` are not protected.
+                // landings at or behind `at` are not protected, and `token_reads`
+                // are priced continuously via `store_rank` (`expected_with_floor`).
                 let protected = |staged @ (layer, _): Staged, read: Option<Step>| {
-                    let unconsumed = read.is_some_and(|step| is_future_read(layer, step, at) && reuse.lead_of(layer, step).is_some())
-                        || self
-                            .token_reads
-                            .get(&staged)
-                            .is_some_and(|&(step, _)| is_future_read(layer, step, at));
+                    let last_visit = self.last_visits[layer];
+                    let unconsumed = read.is_some_and(|step| is_future_read(last_visit, step, at) && reuse.lead_of(layer, step).is_some());
                     (unconsumed, rank(staged, read))
                 };
                 let file_lacked = records.lacked().saturating_sub(self.vram_lacked_in_group(group));
@@ -1728,7 +1949,9 @@ impl Directory {
         let tier = self.host_tier();
         let reuse = Reuse::of(&self.ranking);
         let prompt_reads = &self.prompt_reads;
+        let prompt_layer_total = &self.prompt_layer_total;
         let token_reads = &self.token_reads;
+        let last_visits = &self.last_visits;
         let placer = self.placer;
         let bank = &self.bank;
         self.host
@@ -1736,12 +1959,10 @@ impl Directory {
             .enumerate()
             .map(|(group, records)| {
                 let at = records.progress().map(|p| (p.sequence, p.layer));
-                let rank = store_rank(reuse.ranker(group, tier, Reader::Move), prompt_reads, token_reads, at);
-                let is_protected = |staged @ (layer, _): Staged, read: Option<Step>| {
-                    read.is_some_and(|step| is_future_read(layer, step, at) && reuse.lead_of(layer, step).is_some())
-                        || token_reads
-                            .get(&staged)
-                            .is_some_and(|&(step, _)| is_future_read(layer, step, at))
+                let rank = store_rank(reuse.ranker(group, tier, Reader::Move), prompt_reads, prompt_layer_total, token_reads, last_visits, at);
+                let is_protected = |(layer, _): Staged, read: Option<Step>| {
+                    let last_visit = last_visits[layer];
+                    read.is_some_and(|step| is_future_read(last_visit, step, at) && reuse.lead_of(layer, step).is_some())
                 };
                 let protected = |staged: Staged, read: Option<Step>| (is_protected(staged, read), rank(staged, read));
                 let vram_lacked = if placer != crate::planning::Placer::Tier {
@@ -1770,6 +1991,39 @@ impl Directory {
             .iter_mut()
             .zip(victims)
             .fold(false, |unmapped, (records, victims)| unmapped | records.refill_with(victims, at, immediate))
+    }
+
+    /// Whether any host tier lacks a ready record beyond its cut-in pool for an
+    /// active `tier_copy_dma` prefill demand landing.
+    pub fn needs_scratch_dma_reclaim(&self) -> bool {
+        self.host.iter().any(|records| !records.has_ready_beyond_pool())
+    }
+
+    /// Immediately release all `Host::Graced` records across every host tier
+    /// (valid strictly under `tier_copy_dma && at.all_scratch()`).
+    pub fn retire_graces_immediate(&mut self) -> bool {
+        self.host.iter_mut().fold(false, |freed, records| freed | records.retire_immediate())
+    }
+
+    /// Victims to evict immediately into `Host::Ready` for active
+    /// `tier_copy_dma` prefill demand that is blocked on `ready.len() <= pool`.
+    pub fn scratch_dma_victims(&self, lending: bool) -> Vec<Vec<(u32, Staged)>> {
+        let reuse = self.reuse_now();
+        let tier = self.host_tier();
+        self.host
+            .iter()
+            .enumerate()
+            .map(|(group, records)| {
+                let at = records.progress().map(|p| (p.sequence, p.layer));
+                let rank = store_rank(reuse.ranker(group, tier, Reader::Move), &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at);
+                records.reclaim_victims_for_scratch_dma(rank, lending)
+            })
+            .collect()
+    }
+
+    /// Concise per-group host-tier state for watchdog / SIGUSR1 reports.
+    pub fn describe_host(&self) -> Vec<String> {
+        self.host.iter().map(HostRecords::describe).collect()
     }
 
     /// Group `group`'s host tier sets `records` ready records aside for
@@ -2138,7 +2392,7 @@ impl Directory {
         };
         let ranker = reuse.ranker(group, Tier::COMPUTE, Reader::Move);
         let mut released = held.iter().map(|&((layer, expert), record)| (self.ranked(ranker, layer, expert, None), record)).collect::<Vec<_>>();
-        let mut floor = held.iter().map(|&(staged, _)| self.uses(ranker, staged)).collect::<Vec<_>>();
+        let mut floor = held.iter().map(|&(staged, _)| self.uses(ranker, staged) / ranker.footprint(staged.0) as f64).collect::<Vec<_>>();
         if held.len() > most {
             released.select_nth_unstable(most);
             released.truncate(most);
@@ -2176,8 +2430,9 @@ impl Directory {
             .into_iter()
             .filter_map(|staged| {
                 self.copy_hits[staged.0].map(|hits| {
+                    let inv = 1.0 / ranker.footprint(staged.0) as f64;
                     let uses = self.uses(ranker, staged);
-                    (uses - hits, uses, staged)
+                    ((uses - hits) * inv, uses * inv, staged)
                 })
             })
             .collect::<Vec<_>>();
@@ -2243,7 +2498,7 @@ impl Directory {
             let candidate = ranker.rank(staged.0, staged.1, beside(&self.prompt_reads, staged, read));
             let keep = self.host[group].reserve();
             let at = self.host[group].progress().map(|p| (p.sequence, p.layer));
-            match self.host[group].claim_back(staged, keep, outranking(ranker, &self.prompt_reads, &self.token_reads, at, candidate)) {
+            match self.host[group].claim_back(staged, keep, outranking(ranker, &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at, candidate)) {
                 Some(grant) => {
                     let tier = HostRecord(grant.record());
                     self.backs.insert((group, record), (grant, read));
@@ -2293,22 +2548,28 @@ impl Directory {
         if self.host[group].located(victim) != Located::Lacked {
             return (Exit { staged: victim, back: None }, None);
         }
-        let pays_read = {
+        let (pays_read, fallback_read) = {
             let reuse = self.reuse_now();
-            self.exits(&reuse, group).pays_read(victim)
+            (self.exits(&reuse, group).pays_read(victim), reuse.last(victim.0, victim.1))
         };
-        let Some(read) = pays_read else {
-            return (Exit { staged: victim, back: None }, None);
-        };
+        // In a 3-tier exclusive bank (`group_write_back_pays`), always preserve a
+        // VRAM-only victim into `vacating`'s freed HostTier slot (`slot_a`) via
+        // full-duplex `LINK_D2H` (zero extra HostTier capacity, zero NVMe drop),
+        // even when `pays_read` is `None` (e.g. a shared `req 1` expert during
+        // `req 2`'s prompt blend). Only fall back to a `Host::Ready` slot when
+        // `pays_read` is `Some`.
         if let Some(slot_a) = self.host[group].kept_record(vacating) {
             if let Some(grant) = self.host[group].claim_back_into_slot(
                 victim, vacating, slot_a, at, progress, is_served, immediate,
             ) {
                 let tier = HostRecord(grant.record());
-                self.backs.insert((group, victim_record), (grant, read));
+                self.backs.insert((group, victim_record), (grant, pays_read.unwrap_or(fallback_read)));
                 return (Exit { staged: victim, back: Some(tier) }, Some(slot_a));
             }
         }
+        let Some(_read) = pays_read else {
+            return (Exit { staged: victim, back: None }, None);
+        };
         let leaving = {
             let reuse = self.reuse_now();
             self.exits(&reuse, group).leaving(victim)
@@ -2442,15 +2703,40 @@ impl Directory {
         self.bank.free_stage_slot_with(group, target_step, can_reuse)
     }
 
-    /// Number of slots in each parity half (`even` or `odd`) of `group`'s
-    /// dedicated DMA staging ring (`0` when disabled).
-    pub fn stage_ring_half(&self, group: usize) -> usize {
-        self.bank.stage_ring_half(group)
+    /// [`Self::free_stage_slot_with`], falling back to borrowing an unpinned,
+    /// usable `Record::Free` slot from `group` so active-step NVMe-wait
+    /// staging scales to the full idle PCIe window at zero `Held` VRAM cost.
+    pub fn free_stage_slot_or_free_with(
+        &self,
+        group: usize,
+        target_step: Step,
+        can_reuse: impl FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        let lending = self.bank.lent().is_some();
+        self.bank
+            .free_stage_slot_or_free_with(group, target_step, lending, can_reuse)
     }
 
-    /// Whether `record` of `group` lies in its dedicated DMA staging ring.
-    pub fn is_stage_slot(&self, group: usize, record: usize) -> bool {
-        self.bank.is_stage_slot(group, record)
+    /// Number of currently `Record::Free` slots in `group`.
+    pub fn free_count(&self, group: usize) -> usize {
+        self.bank.free(group).count()
+    }
+
+    /// Read-only access to the single-owner [`BankPool`](super::pool::BankPool).
+    pub(crate) fn pool(&self) -> &super::pool::BankPool {
+        self.bank.pool()
+    }
+
+    /// Monotonic generation of `(group, record)` in [`BankPool`](super::pool::BankPool).
+    pub(crate) fn slot_generation(&self, group: usize, record: usize) -> u64 {
+        self.bank.slot_generation(group, record)
+    }
+
+    /// Per-parity-half opportunistic staging concurrency cap in `group`
+    /// (zero static VRAM carved out; slots claim dynamically from unified
+    /// `Record::Free` slots in [`BankPool`](super::pool::BankPool)).
+    pub fn stage_ring_half(&self, group: usize) -> usize {
+        self.bank.stage_ring_half(group)
     }
 
     /// Record an opportunistic DMA staging copy into `slot` of `group`
@@ -2496,6 +2782,17 @@ impl Directory {
         self.bank.drain_staging_with(progress, steps, can_release)
     }
 
+    /// Drain landed speculative staging slots inside the bank's lent scratch
+    /// range `0..lent`, detaching `ExpertTransport` hint ownership via
+    /// `can_release(group, slot)` before `lease_bank_records` snapshots
+    /// `with_slot_reuse`.
+    pub fn drain_lent_staging_with(
+        &mut self,
+        can_release: impl FnMut(usize, usize) -> bool,
+    ) -> bool {
+        self.bank.drain_lent_staging_with(can_release)
+    }
+
     /// Number of active staging slots currently held in `group` for `target_step`.
     pub fn staged_for_step(&self, group: usize, target_step: Step) -> usize {
         self.bank.staged_for_step(group, target_step)
@@ -2538,7 +2835,8 @@ impl Directory {
         // Only the records' change and its mapping under the steps' lock;
         // what the tier and the ranking learn of it after, outside it.
         let bank = &mut self.bank;
-        let promoted = steps.unresolved(progress, |unresolved| bank.promoted(completed, |layer| unresolved.from(layer)));
+        let last_visits = &self.last_visits;
+        let promoted = steps.unresolved(progress, |unresolved| bank.promoted(completed, |stack| unresolved.from(last_visits[stack])));
         promoted
             .into_iter()
             .map(|((layer, expert), record, tier)| {
@@ -2651,9 +2949,10 @@ impl Directory {
                     continue;
                 }
                 let from = self.bank.map_from(v_layer, v_expert);
-                let unmap_until = UnmapStep::from(park.unresolved(v_layer));
-                if !park.frees(v_layer, from, until.step())
-                    || !is_served(from, unmap_until.step(), v_layer, progress)
+                let v_last_visit = self.last_visits[v_layer];
+                let unmap_until = UnmapStep::from(park.unresolved(v_last_visit));
+                if !park.frees(v_last_visit, from, until.step())
+                    || !is_served(from, unmap_until.step(), v_last_visit, progress)
                 {
                     continue;
                 }
@@ -2675,7 +2974,8 @@ impl Directory {
                 if self.is_layer_whole_published(v_layer) {
                     continue;
                 }
-                let unmap_until = UnmapStep::from(park.unresolved(v_layer));
+                let v_last_visit = self.last_visits[v_layer];
+                let unmap_until = UnmapStep::from(park.unresolved(v_last_visit));
                 for v_expert in 0..self.bank.experts(v_layer) {
                     let Some(record) = self.bank.held(v_layer, v_expert) else {
                         continue;
@@ -2687,8 +2987,8 @@ impl Directory {
                         continue;
                     }
                     let from = self.bank.map_from(v_layer, v_expert);
-                    if !park.frees(v_layer, from, until.step())
-                        || !is_served(from, unmap_until.step(), v_layer, progress)
+                    if !park.frees(v_last_visit, from, until.step())
+                        || !is_served(from, unmap_until.step(), v_last_visit, progress)
                     {
                         continue;
                     }
@@ -3004,9 +3304,6 @@ impl Directory {
             batch
                 .iter()
                 .map(|&(group, record, staged, _can_reuse)| {
-                    if self.bank.is_borrowed_stage_demand(group, record) {
-                        return Decision::Release;
-                    }
                     let Some(staged @ (layer, expert)) = staged else {
                         return Decision::Release;
                     };
@@ -3030,7 +3327,7 @@ impl Directory {
                     let tier_complete = self.host[group].complete();
                     let in_top = reuse.in_top(layer, expert);
                     let ranker = reuse.ranker(group, Tier::COMPUTE, Reader::Move);
-                    let staged_uses = self.uses(ranker, staged);
+                    let staged_uses = self.uses(ranker, staged) / ranker.footprint(layer) as f64;
 
                     if *free_now >= free_floor && *held_total + replenish_target < cap {
                         // On 3-tier (`!tier_complete`) groups, only promote
@@ -3055,7 +3352,7 @@ impl Directory {
                     // Collect up to `batch_len` coldest victims ONCE per group
                     // instead of rescanning `top_order(group)` for every slot.
                     let victims = cached_victims.get_or_insert_with(|| {
-                        let exits = (!tier_complete).then(|| self.exits(&reuse, group));
+                        let group_wb_pays = self.group_write_back_pays(group);
                         if self.prompt_reads.is_empty() {
                             // 1. Check `self.unwanted` directly (typically 0..20
                             //    experts, NOT all 24,576 entries of `top_order`).
@@ -3075,11 +3372,11 @@ impl Directory {
                                     }
                                     let v_evictable = tier_complete
                                         || matches!(self.host[group].located((v_layer, v_expert)), Located::Kept(_))
-                                        || exits.as_ref().is_some_and(|e| e.pays_read((v_layer, v_expert)).is_some());
+                                        || group_wb_pays;
                                     if !v_evictable {
                                         continue;
                                     }
-                                    let v_uses = self.uses(ranker, (v_layer, v_expert));
+                                    let v_uses = self.uses(ranker, (v_layer, v_expert)) / ranker.footprint(v_layer) as f64;
                                     unwanted.push(((v_layer, v_expert), v_record, v_uses, true));
                                 }
                             }
@@ -3101,7 +3398,10 @@ impl Directory {
                                 let max_staged_uses = batch
                                     .iter()
                                     .filter_map(|&(g, _, st, _)| {
-                                        (g == group).then_some(st).flatten().map(|s| self.uses(ranker, s))
+                                        (g == group)
+                                            .then_some(st)
+                                            .flatten()
+                                            .map(|s| self.uses(ranker, s) / ranker.footprint(s.0) as f64)
                                     })
                                     .fold(f64::NEG_INFINITY, f64::max);
                                 let order = reuse.top_order(group);
@@ -3131,7 +3431,7 @@ impl Directory {
                                     }
                                     let v_evictable = tier_complete
                                         || matches!(self.host[group].located((v_layer, v_expert)), Located::Kept(_))
-                                        || exits.as_ref().is_some_and(|e| e.pays_read((v_layer, v_expert)).is_some());
+                                        || group_wb_pays;
                                     if !v_evictable {
                                         continue;
                                     }
@@ -3159,11 +3459,11 @@ impl Directory {
                                     }
                                     let v_evictable = tier_complete
                                         || matches!(self.host[group].located((v_layer, v_expert)), Located::Kept(_))
-                                        || exits.as_ref().is_some_and(|e| e.pays_read((v_layer, v_expert)).is_some());
+                                        || group_wb_pays;
                                     if !v_evictable {
                                         continue;
                                     }
-                                    let v_uses = self.uses(ranker, (v_layer, v_expert));
+                                    let v_uses = self.uses(ranker, (v_layer, v_expert)) / ranker.footprint(v_layer) as f64;
                                     let v_wanted = !self.unwanted[v_layer].contains(&v_expert);
                                     all.push((v_wanted, v_uses, (v_layer, v_expert), v_record));
                                 }
@@ -3202,8 +3502,9 @@ impl Directory {
                     // Re-check duplicate promotion within the same batch.
                     if self.bank.held(layer, expert).is_none() && !self.bank.placing_contains(staged) {
                         let bank = &mut self.bank;
+                        let last_visits = &self.last_visits;
                         let promoted = steps.unresolved(progress, |unresolved| {
-                            bank.promote_demand_landing(group, record, staged, |l| unresolved.from(l))
+                            bank.promote_demand_landing(group, record, staged, |stack| unresolved.from(last_visits[stack]))
                         });
                         if promoted {
                             self.time.lock().moved(group, Tier::COMPUTE);
@@ -3223,14 +3524,16 @@ impl Directory {
                     {
                         let victim_lacked = !self.host[group].complete()
                             && self.host[group].located(victim) == Located::Lacked;
-                        if victim_lacked {
-                            // 3-record lifetime-safe swap: acquire a Host write-back
-                            // slot (paired into `staged`'s reader-free Host slot `A`
-                            // or fallback `Host::Ready`) and release `C` with
-                            // `back: Some(..)` BEFORE promoting `B`. If no write-back
-                            // slot is safely available, abort without touching `A`/`B`/`C`
-                            // so a VRAM-only victim is never dropped to NVMe.
-                            let swapped = steps.unbegun_with_served(progress, self.bank.layers(), |at, _park, is_served| {
+                        let write_back_pays = self.group_write_back_pays(group);
+                        if victim_lacked && write_back_pays {
+                            // 3-record lifetime-safe exclusive swap: acquire a Host
+                            // write-back slot (paired into `staged`'s reader-free Host
+                            // slot `A` — even for cold/unseen-in-prompt victims so
+                            // `VRAM ∪ HostTier = V + H` never drops shared experts to
+                            // NVMe — or fallback `Host::Ready` when `pays_read` holds)
+                            // and release `C` with `back: Some(..)` BEFORE promoting `B`.
+                            let total_visits = self.last_visits.iter().copied().max().map_or(self.bank.layers(), |v| v + 1);
+                            let swapped = steps.unbegun_with_served(progress, total_visits, |at, _park, is_served| {
                                 let immediate = tier_copy_dma && at.all_scratch();
                                 let (exit, reclaimed_slot) = self.exit_into_slot(
                                     group,
@@ -3251,8 +3554,9 @@ impl Directory {
                             });
                             if let Some(reclaimed_slot) = swapped {
                                 let bank = &mut self.bank;
+                                let last_visits = &self.last_visits;
                                 let promoted = steps.unresolved(progress, |unresolved| {
-                                    bank.promote_demand_landing(group, record, staged, |l| unresolved.from(l))
+                                    bank.promote_demand_landing(group, record, staged, |stack| unresolved.from(last_visits[stack]))
                                 });
                                 assert!(promoted, "pre-validated demand landing promotion must succeed");
                                 self.left_bank(victim.0, victim.1, None);
@@ -3265,10 +3569,36 @@ impl Directory {
                                 promoted_any = true;
                                 continue;
                             }
+                            // If `staged` came from NVMe (not in HostTier), `V + H + 1`
+                            // experts compete for `V + H` slots. When `exit_into_slot`
+                            // could not place `victim` in HostTier, `victim` is the
+                            // coldest of the `V + H + 1` experts: evict it directly so
+                            // hot NVMe misses can still enter VRAM. When `staged` IS in
+                            // HostTier (its `slot_a` was temporarily reader-busy), abort
+                            // cleanly so `V + H` never loses an expert to NVMe.
+                            if self.host[group].kept_record(staged).is_none() {
+                                let bank = &mut self.bank;
+                                let promoted = steps.unresolved(progress, |unresolved| {
+                                    bank.promote_demand_landing(group, record, staged, |l| unresolved.from(l))
+                                });
+                                if promoted {
+                                    let exit = Exit { staged: victim, back: None };
+                                    steps.unbegun(|at| {
+                                        self.bank.release(group, BankRecord(victim_record as u32), at.into(), exit);
+                                    });
+                                    self.left_bank(victim.0, victim.1, None);
+                                    self.time.lock().moved(group, Tier::COMPUTE);
+                                    self.tier(layer).banked(staged);
+                                    self.resettle(layer, expert);
+                                    promoted_any = true;
+                                    continue;
+                                }
+                            }
                         } else {
                             let bank = &mut self.bank;
+                            let last_visits = &self.last_visits;
                             let promoted = steps.unresolved(progress, |unresolved| {
-                                bank.promote_demand_landing(group, record, staged, |l| unresolved.from(l))
+                                bank.promote_demand_landing(group, record, staged, |stack| unresolved.from(last_visits[stack]))
                             });
                             if promoted {
                                 let exit = self.exit_now(group, victim_record, victim);
@@ -3350,7 +3680,7 @@ impl Directory {
         let excess = self.host[group].records().saturating_sub(target) as usize;
         let reuse = Reuse::of(&self.ranking);
         let at = self.host[group].progress().map(|p| (p.sequence, p.layer));
-        let rank = store_rank(reuse.ranker(group, self.host_tier(), Reader::Observe), &self.prompt_reads, &self.token_reads, at);
+        let rank = store_rank(reuse.ranker(group, self.host_tier(), Reader::Observe), &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at);
         let mut evicted = self.host[group].evictable_filtered(rank, skip_protected);
         evicted.truncate(excess);
         evicted
@@ -3514,7 +3844,7 @@ impl Directory {
             if copy.is_some() && self.host[lender].capacity() > 0 {
                 let reuse = Reuse::of(&self.ranking);
                 let at = self.host[lender].progress().map(|p| (p.sequence, p.layer));
-                let rank = store_rank(reuse.ranker(lender, tier, Reader::Move), &self.prompt_reads, &self.token_reads, at);
+                let rank = store_rank(reuse.ranker(lender, tier, Reader::Move), &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at);
                 self.host[lender].lease_records(scratch_group, target_records, rank, may_evict, copy).1
             } else {
                 self.host[lender].lease_records(scratch_group, target_records, |_, _| 0u64, false, None).1
@@ -3654,6 +3984,11 @@ impl Directory {
             self.stirred = true;
         }
         self.prompt_reads.clear();
+        self.prompt_layer_total.fill((0, 0.0));
+        for host in &mut self.host {
+            host.release_idle_transient();
+            host.unprepare();
+        }
     }
 
     /// Member layers of `group` from `layer` onwards (including `layer`), at
@@ -3745,11 +4080,21 @@ impl Directory {
                 })
                 .collect::<Vec<_>>();
             let backs = self.kept_by_exit(&reuse, group);
+            // A stale same-layer expert from a previous request (`has_stale_decode_pool`)
+            // that is not in `pinned` was never routed once in the current prompt:
+            // allow replacing it directly during prefill seeding without requiring
+            // a D2H write-back so `request 2+` starts decode with warm VRAM.
+            let stale_unrouted_same_layer = |record: usize| {
+                matches!(
+                    contents[record],
+                    Record::Held((owner, _)) if owner == layer && reuse.has_stale_decode_pool(owner)
+                ) && !pinned.contains(&record)
+            };
             let kept = |record: usize| {
                 !transport_reusable[record]
                     || pinned.contains(&record)
                     || pooled[record]
-                    || backs[record]
+                    || (backs[record] && !stale_unrouted_same_layer(record))
                     || matches!(contents[record], Record::Held((layer, _)) if self.is_layer_whole_published(layer))
             };
             let free_limit = self.bank.free(group).filter(|&record| !kept(record)).count().div_ceil(remaining);
@@ -3802,7 +4147,21 @@ impl Directory {
             .into_iter()
             .map(|(seed, record)| (seed.expert, record))
             .unzip();
-            (seeded, self.leaving_of(&reuse, layer, records))
+            let leaving = records
+                .into_iter()
+                .map(|(held, record)| {
+                    let leaving = held.map(|held| {
+                        let staged = (held.layer, held.expert);
+                        if stale_unrouted_same_layer(record.index()) {
+                            (held, Leaving { staged, back: None })
+                        } else {
+                            (held, self.exits(&reuse, group).leaving(staged))
+                        }
+                    });
+                    (leaving, record)
+                })
+                .collect();
+            (seeded, leaving)
         };
         let (seeded, records) = taken;
         let placed = self.place_into(point, scratch_group, layer, &seeded, records);
@@ -3890,11 +4249,48 @@ impl Directory {
     }
 
     /// A prompt group in flight routes `layer`'s `expert` at step `read`,
-    /// which the ranking logs when the group ends: until then every taking,
-    /// on either placer, ranks it beside that read, a use at its step.
+    /// which the ranking logs when the group ends.
     pub fn read_pending(&mut self, layer: usize, expert: usize, read: Step) {
-        let pending = self.prompt_reads.entry((layer, expert)).or_insert(Unlogged::at(read));
-        *pending = (*pending).max(Unlogged::at(read));
+        self.read_pending_count(layer, expert, read, 1);
+    }
+
+    /// Decay previously accumulated prompt-end recency weights at `layer` by
+    /// `decay` (`2^{-chunk_tokens / 128}`) before recording a subsequent chunk
+    /// of the same prompt group, keeping `prompt_layer_total[layer].0`
+    /// (unweighted total choices) intact for Bayesian sample sizing.
+    pub fn decay_prompt_layer(&mut self, layer: usize, decay: f64) {
+        if !(decay.is_finite() && (0.0..1.0).contains(&decay)) {
+            return;
+        }
+        if let Some((_, weight)) = self.prompt_layer_total.get_mut(layer) {
+            *weight *= decay;
+        }
+        for (&(l, _), pending) in &mut self.prompt_reads {
+            if l == layer {
+                pending.weight *= decay;
+            }
+        }
+        self.tier(layer).unprepare();
+    }
+
+    /// A prompt group in flight routes `layer`'s `expert` `count` times at
+    /// step `read`, which the ranking logs when the group ends: until then
+    /// every host-tier ranking uses the `pe128`-decayed per-layer prompt
+    /// routing distribution (`Ranker::prompt_expected`).
+    pub fn read_pending_count(&mut self, layer: usize, expert: usize, read: Step, count: u32) {
+        if count == 0 {
+            return;
+        }
+        let pending = self
+            .prompt_reads
+            .entry((layer, expert))
+            .or_insert(PromptRead { step: read, weight: 0.0 });
+        pending.step = pending.step.max(read);
+        pending.weight += f64::from(count);
+        let (raw, weight) = &mut self.prompt_layer_total[layer];
+        *raw = raw.saturating_add(u64::from(count));
+        *weight += f64::from(count);
+        self.tier(layer).unprepare();
     }
 
     /// The device is at `progress`: every seed placed before it whose step
@@ -4317,13 +4713,31 @@ impl Directory {
         true
     }
 
+    /// Set the first seed-addressable record for `group` (`<= host_lent`),
+    /// matching `ExpertBankPlan::seeded_from` on widened unified-memory banks.
+    pub fn set_host_seeded_from(&mut self, group: usize, seeded_from: u32) {
+        self.host[group].set_seeded_from(seeded_from);
+    }
+
+    /// Release drained bulk-extension records in `[seeded_from, lent)` back to
+    /// `Host::Ready` before `seed_with` runs.
+    pub fn release_extension_records(&mut self, lender: usize, records: &[u32]) {
+        self.host[lender].release_claimed_records(records);
+    }
+
+    /// Reclaim unused `Host::Ready` bulk-extension records after `seed_with`,
+    /// leaving seeded (`Host::Seeding` / `Host::Kept`) records protected.
+    pub fn reclaim_ready_extension(&mut self, lender: usize) {
+        self.host[lender].reclaim_ready_extension();
+    }
+
     /// The first record of group `group` a seed may take: what a seed list
-    /// names its records from, past the lent ones (the conveyor and the
-    /// scratch, [`HostRecords::lent`]) where the host places, else
-    /// [`BankRecords::seeded_from`].
+    /// names its records from, past the permanently lent ones (the scratch and
+    /// baseline conveyor, [`HostRecords::seeded_from`]) where the host places,
+    /// else [`BankRecords::seeded_from`].
     pub fn seeded_from(&self, group: usize) -> usize {
         match self.placer {
-            crate::planning::Placer::Bank => self.host[group].lent() as usize,
+            crate::planning::Placer::Bank => self.host[group].seeded_from() as usize,
             crate::planning::Placer::Tier => self.bank.seeded_from(group),
         }
     }
