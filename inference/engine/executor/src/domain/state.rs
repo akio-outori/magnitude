@@ -1885,7 +1885,11 @@ impl SlabCache {
     /// is owed first, and the pieces hold the rest, cut (the latest first)
     /// or held anew from the pool's spare granules.
     fn settle(&mut self, ledger: &crate::memory::ledger::Ledger, slabs: u64) {
-        self.owed = self.owed().min(slabs);
+        // The slabs held at the last settle: its pieces and what was owed
+        // beside them. Those gone since pay the debt; only the rest stays owed.
+        let before = self.settled + self.owed;
+        let gone = before.saturating_sub(slabs);
+        self.owed = self.owed().saturating_sub(gone).min(slabs);
         let bytes = slabs - self.owed;
         let mut held = self.held();
         while held > bytes {
