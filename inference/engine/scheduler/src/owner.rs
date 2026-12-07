@@ -4474,7 +4474,7 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
     }
 
     fn prefix_value(&self) -> Option<(u64, u64)> {
-        self.prefix_cache.least_value()
+        self.prefix_cache.value()
     }
 
     /// Those that can be evicted now ([`Self::can_evict`]); a chain's

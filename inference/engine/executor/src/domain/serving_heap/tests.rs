@@ -914,8 +914,8 @@ fn freshly_retained_zero_hit_prefix_is_valued_ahead_of_lower_value_bank_slot() {
         ledger.change(|_| domain.state_slabs.settle(&ledger, prefix_bytes, prefix_bytes, 0, 0));
         assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes, "{backend:?}");
 
-        // Value caches with a freshly retained prefix (`hits == 0`).
-        domain.value_cache(Some((10_000, 0))).unwrap();
+        // Value caches with one freshly retained prefix saving 10,000 tokens.
+        domain.value_cache(Some((10_000, 1))).unwrap();
 
         // Relief past cheaper cache (Spare/GraphSlots) by half a bank slot must
         // take from the lower-value Bank and leave the zero-hit Prefix untouched.
@@ -1673,7 +1673,7 @@ fn a_prefix_debt_is_paid_by_the_slabs_an_eviction_frees() {
         let entry = domain.retained_entry_bytes();
         assert!(entry > 1, "{backend:?}: a retained entry holds slabs");
         ledger.change(|_| domain.state_slabs.settle(&ledger, 2 * entry, 2 * entry, 0, 0));
-        domain.value_cache(Some((0, 0))).unwrap();
+        domain.value_cache(Some((0, 2))).unwrap();
         assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), 2 * entry, "{backend:?}");
 
         // Relief takes cheaper cache, then half an entry of the prefixes'.

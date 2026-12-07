@@ -1949,8 +1949,8 @@ impl StateSlabs {
         self.prefix.owed()
     }
 
-    /// Value the retained prefixes' cache (`Cached::value`): what the entry
-    /// their holder evicts first saves ([`ExecutorDomain::value_cache`]).
+    /// Value the retained prefixes' cache (`Cached::value`): what their
+    /// entries save together, per byte ([`ExecutorDomain::value_cache`]).
     pub(super) fn value_prefix(&mut self, value: crate::memory::ledger::Value) {
         self.prefix.held.iter().for_each(|cached| cached.value(value));
     }
