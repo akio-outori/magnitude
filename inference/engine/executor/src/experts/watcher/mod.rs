@@ -1046,6 +1046,11 @@ impl Watcher {
                     u32::try_from(seeded_from).expect("seeded_from fits u32"),
                 );
             }
+            let slots = layers.iter().map(|layer| layer.layer_window).max().unwrap_or(0);
+            directory.set_host_claimable_end(
+                carrier.lending.group,
+                u32::try_from(carrier.lending.claimable_end(slots)).expect("a lent record fits u32"),
+            );
         }
         // A bank imported whole: every expert at its home, as its maps name
         // them, held beside a host tier and kept as the landed records

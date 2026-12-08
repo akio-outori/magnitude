@@ -1275,12 +1275,13 @@ impl Residency {
             })
             .collect::<Vec<_>>();
         format!(
-            "{}; promotions {}; {}; {}; host {:?}; tier keeps every expert {}; retired through {}; records taken {}; resize asked {}; \
+            "{}; promotions {}; {}; {}; {}; host {:?}; tier keeps every expert {}; retired through {}; records taken {}; resize asked {}; \
              per layer (bank holds, tier holds alone) {layers:?}",
             self.prefetch.describe(),
             self.core.directory.describe_promotions(),
             self.scratch.describe(),
             self.scratch.describe_tables(&self.core),
+            self.scratch.describe_lease(&self.core),
             self.core.directory.describe_host(),
             self.complete,
             self.core.retired,
