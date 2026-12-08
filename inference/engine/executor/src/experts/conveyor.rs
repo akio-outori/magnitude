@@ -114,6 +114,17 @@ impl Lending {
         lent(start)..=lent(start + conveyor - 1)
     }
 
+    /// One past the last lent record a prompt group's lease may claim for
+    /// its scratch slots (`0..slots`) or its first conveyor records
+    /// (`Scratch::claim_scratch`), or 0 where it claims none of them.
+    pub fn claimable_end(&self, slots: usize) -> usize {
+        (0..slots)
+            .flat_map(|slot| self.scratch_records(slot))
+            .chain(self.conveyor_records(1))
+            .max()
+            .map_or(0, |last| last + 1)
+    }
+
     /// Whether unified-memory scratch geometry inside `0..lent` is known,
     /// enabling demand-derived partial leasing.
     pub fn has_scratch(&self) -> bool {

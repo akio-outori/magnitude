@@ -48,8 +48,9 @@ An identical 3K-token prompt repeated: 3030 of 3031 tokens cached, TTFT 0.14 s (
 
 ### Known issues
 
-- DeepSeek: in one of two runs the worker hung on its first decode step (device parked on a host
-  scratch answer; watchdog abort after 44 s) and the next load served. Not reproduced; cause open.
+- Fixed in #16: DeepSeek's worker hung on its first decode step on 7 of 8 cold loads on `07164565e`
+  (device parked on a host scratch answer; watchdog abort, `worker lost`). The step's own seeds sat in
+  records its lease waited to claim. See #16 for the cause; 5 of 5 cold loads serve after it.
 - Six Vulkan unit tests (`owner::claim_tests` x5, `a_group_opens_with_one_place_where_nothing_yields`)
   fail on this host on `main` before and after #14, ~33 MB short of device memory.
 
@@ -71,3 +72,4 @@ An identical 3K-token prompt repeated: 3030 of 3031 tokens cached, TTFT 0.14 s (
 | #12 | remove frequency read-ahead (carryover) from the drive path |
 | #13 | unified-device memory reclaim, bank-pressure wrap, carve-out reserve |
 | #14 | GLM prefix cache reuse: debt settle, prefix and bank valuation |
+| #16 | seeds never take lent records their own step's lease may claim (DeepSeek first-decode hang) |

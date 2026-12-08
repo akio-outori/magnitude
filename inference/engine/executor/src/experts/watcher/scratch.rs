@@ -1480,6 +1480,17 @@ impl Scratch {
         (place == taken).then_some((place, at))
     }
 
+    /// The prompt lease, for the exchange's watchdog: the lender and each
+    /// record of the lease not yet claimed, with what it holds.
+    pub(super) fn describe_lease(&self, core: &Core) -> String {
+        let lender = self.conveyor.lending().group;
+        format!(
+            "lease: serving {}, lender {lender}, {}",
+            self.conveyor.serving.is_some(),
+            core.directory.host(lender).describe_unclaimed(self.lease_records.as_deref()),
+        )
+    }
+
     /// The conveyor's group and each scratch tier, for the exchange's
     /// watchdog: its group and layer, the requests taken, whether open, the
     /// experts deferred and failed, and where each of its routed experts
@@ -4298,6 +4309,15 @@ impl Scratch {
                         .filter(|&&(_, rec)| rec.index() >= seeded_from && rec.index() < host_lent)
                         .count();
                     core.directory.reclaim_ready_extension(lender);
+                    // The extension records this seeding left unclaimed (seeds,
+                    // `Host::Seeding` until this step ends) are no longer the
+                    // lease's: a lease that still named them would wait on its
+                    // own step's seeds, which only the step's end retires.
+                    if let Some(target) = self.lease_records.as_mut() {
+                        target.retain(|&record| {
+                            (record as usize) < seeded_from || core.directory.lent_claimed(lender, HostRecord(record))
+                        });
+                    }
                     tracing::info!(
                         layer,
                         seeded_from,

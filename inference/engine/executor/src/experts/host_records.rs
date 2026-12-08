@@ -540,6 +540,10 @@ pub(super) struct HostRecords {
     /// `base_lent` (`scratch + base_conveyor`) when `[seeded_from, lent)` is
     /// a phase-aware bulk conveyor extension released before seeding.
     seeded_from: u32,
+    /// One past the last lent record a prompt group's own scratch slots or
+    /// first conveyor records lie in, which its lease may still claim while
+    /// its seeds are in flight ([`Self::seed_floor`]).
+    claimable_end: u32,
     /// How the steps resolving the records' map see an unmapping.
     resolution: Resolution,
     /// The device is past every point before this ([`Self::passed`]), none
@@ -641,6 +645,7 @@ impl HostRecords {
             claimed: 0,
             present: 0,
             seeded_from: lent,
+            claimable_end: 0,
             pool: 0,
             resolution,
             progress: None,
@@ -1109,10 +1114,10 @@ impl HostRecords {
     /// whatever its layer. An outstanding answer, a graced record, a
     /// landing, a seed and a claimed record are never taken.
     pub fn seed_order<K: Ord + Copy>(&self, rank: impl Rank<K>, pinned: impl Fn(Staged) -> bool) -> Vec<(Option<(Kept, K, Staged)>, u32)> {
-        let ext_ready = self.ready.range(self.seeded_from..self.lent).copied().map(|record| (None, record));
+        let ext_ready = self.ready.range(self.seed_floor()..self.lent).copied().map(|record| (None, record));
         let ready = self.ready_past_lent.min(self.reserved().saturating_sub(self.reserve + self.pool));
         let free = self.ready.range(self.lent..).take(ready).map(|&record| (None, record));
-        let mut kept = (self.seeded_from..self.extent())
+        let mut kept = (self.seed_floor()..self.extent())
             .filter(|&record| self.unheld(record) && !self.layer_protected(record))
             .filter_map(|record| Some((self.place(record, &rank)?, record)))
             .filter(|&((.., staged), _)| !pinned(staged))
@@ -1137,7 +1142,7 @@ impl HostRecords {
     /// it held one.
     pub fn seed(&mut self, staged: Staged, record: u32, scratch_group: ScratchGroup) -> Option<Staged> {
         assert_eq!(self.located(staged), Located::Lacked, "a seed of {staged:?}, which the records keep or land");
-        assert!(record >= self.seeded_from, "a seed of {staged:?} takes permanently lent record {record}");
+        assert!(record >= self.seed_floor(), "a seed of {staged:?} takes record {record}, below the seed floor {} its group's lease may claim", self.seed_floor());
         let evicted = match self.records[record as usize] {
             Host::Ready => None,
             Host::Kept(_) => {
@@ -1907,6 +1912,28 @@ impl HostRecords {
         order.into_iter().map(|(_, record, staged)| (record, staged)).collect()
     }
 
+    /// For watchdog reports: each record of a prompt lease (`target`, or the
+    /// permanent core `0..seeded_from`) not yet claimed, with what it holds.
+    pub fn describe_unclaimed(&self, target: Option<&[u32]>) -> String {
+        let records: Vec<u32> = match target {
+            Some(subset) => subset.iter().copied().filter(|&r| r < self.lent).collect(),
+            None => (0..self.seeded_from).collect(),
+        };
+        let unclaimed: Vec<String> = records
+            .iter()
+            .filter(|&&r| !self.is_claimed(r))
+            .map(|&r| format!("{r}: {:?}", self.records[r as usize]))
+            .collect();
+        format!(
+            "target {} (seeded_from {}, lent {}), unclaimed {}: [{}]",
+            target.map_or_else(|| "core".to_string(), |t| t.len().to_string()),
+            self.seeded_from,
+            self.lent,
+            unclaimed.len(),
+            unclaimed.join(", "),
+        )
+    }
+
     /// Concise diagnostic snapshot for watchdog / SIGUSR1 reports.
     pub fn describe(&self) -> String {
         format!(
@@ -2640,6 +2667,22 @@ impl HostRecords {
     pub fn set_seeded_from(&mut self, seeded_from: u32) {
         assert!(seeded_from <= self.lent, "seeded_from {seeded_from} exceeds lent {}", self.lent);
         self.seeded_from = seeded_from;
+    }
+
+    /// Record that the lease may claim every lent record below
+    /// `claimable_end`, those the prompt group's scratch slots and first conveyor
+    /// records lie in. A seed holds its record until the step that seeded it
+    /// ends ([`Self::seeded`]), and a later layer of that same step may claim
+    /// the record for its scratch ([`Self::lease_records`]): a seed there
+    /// leaves the step waiting on its own seed, which no transition frees.
+    pub fn set_claimable_end(&mut self, claimable_end: u32) {
+        self.claimable_end = claimable_end;
+    }
+
+    /// The first record a prompt group's seed may take: `seeded_from`, raised
+    /// past every record its lease may still claim, never past `lent`.
+    pub fn seed_floor(&self) -> u32 {
+        self.claimable_end.clamp(self.seeded_from, self.lent)
     }
 
     /// First record index a prompt group's seeds may address (`<= self.lent`).
@@ -4079,6 +4122,39 @@ mod tests {
             assert_eq!(tier.take_evicted().expect("evicted log"), vec![(0, 1)]);
             assert_eq!(tier.take_evicted().expect("empty after drain"), Vec::new());
         }
+    }
+
+    /// A seed never takes an extension record the group's lease may still
+    /// claim (its scratch slots, its first conveyor records): the seed holds
+    /// it until its step ends, and a later layer of that step claiming it
+    /// would wait on the step itself. Records past the claimable end stay
+    /// seedable.
+    #[test]
+    fn seeds_never_take_extension_records_the_lease_may_claim() {
+        let base_lent: u32 = 2; // [0, 2): permanently lent core
+        let wide_lent: u32 = 5; // [2, 5): bulk conveyor extension
+        let total: u32 = 7;
+        let mut host = HostRecords::new(
+            total,
+            2,
+            vec![(0, 8, None), (1, 8, None)],
+            Resolution::BeforeStamp,
+            (wide_lent, 0),
+            inbound(2),
+        );
+        host.set_seeded_from(base_lent);
+        assert_eq!(host.seed_floor(), base_lent, "no scratch geometry: seeds start at seeded_from");
+        // Scratch slots reach into record 3 of the extension.
+        host.set_claimable_end(4);
+        assert_eq!(host.seed_floor(), 4);
+        let group = ScratchGroup::at(10, 1);
+        assert!(host.lease(group, |_, _| 0u64, true, None));
+        host.release_claimed_records(&[2, 3, 4]);
+        let order: Vec<u32> = host.seed_order(|_, _| 0u64, |_| false).into_iter().map(|(_, r)| r).collect();
+        assert!(!order.contains(&2) && !order.contains(&3), "records the lease may claim are never seeded: {order:?}");
+        assert!(order.contains(&4), "an extension record past the claimable end is seedable: {order:?}");
+        host.set_claimable_end(u32::MAX);
+        assert_eq!(host.seed_floor(), wide_lent, "the floor never passes lent");
     }
 
     /// Phase-aware bulk conveyor extension `[seeded_from, lent)`:

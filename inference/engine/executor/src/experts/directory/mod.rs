@@ -4715,6 +4715,12 @@ impl Directory {
 
     /// Set the first seed-addressable record for `group` (`<= host_lent`),
     /// matching `ExpertBankPlan::seeded_from` on widened unified-memory banks.
+    pub fn set_host_claimable_end(&mut self, group: usize, claimable_end: u32) {
+        let host = &mut self.host[group];
+        host.set_claimable_end(claimable_end);
+        tracing::info!(group, seeded_from = host.seeded_from(), claimable_end, seed_floor = host.seed_floor(), lent = host.lent(), "seeds start past the records a lease may claim");
+    }
+
     pub fn set_host_seeded_from(&mut self, group: usize, seeded_from: u32) {
         self.host[group].set_seeded_from(seeded_from);
     }
