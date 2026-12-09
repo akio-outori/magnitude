@@ -1145,7 +1145,8 @@ pub fn engram_fixture_definition() -> ModelDefinition {
     let (context, heads_per_order) = (3, 2);
     let heads = context * heads_per_order;
     // Raw ids sharing hashed ids, as a compressed vocabulary's do.
-    let token_map = (0..decoder.vocabulary as u32).map(|token| (token * 7 + 2) % 61).collect();
+    let token_map: magnitude_family_contracts::TokenMap =
+        (0..decoder.vocabulary as u32).map(|token| (token * 7 + 2) % 61).collect();
     let ngram = Operator::NGramInput(Box::new(NGramInput {
         hash: NGramHash {
             context,

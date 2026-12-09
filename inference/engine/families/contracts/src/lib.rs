@@ -37,7 +37,7 @@ pub use decoder::{
     ResidualForm, RmsNorm, Rotary, RotaryDivisors, RotaryLayout, RotaryPair, RotaryPairing,
     RotaryPlacement, RouteNormalization, RoutedFfn, Router, RouterInput, RowProducer, RowRounding,
     ScoreFunction, Selection, SharedExpert, SharedExpertGate, ShortConv, SinkhornInput,
-    SinkhornSite, StateSpace, Sublayer, SublayerIndex, TokenDomain, UnweightedRms, ValueNorm,
+    SinkhornSite, StateSpace, Sublayer, SublayerIndex, TokenDomain, TokenMap, UnweightedRms, ValueNorm,
     ValueSource, grouped_output_columns,
 };
 pub use draft::{
@@ -2575,7 +2575,7 @@ mod tests {
             multipliers: vec![1_000_003, 999_983, 1_000_033, 1_000_037],
             sizes: (0..6).map(|head| 101 + 2 * head).collect(),
             offsets: (0..6).map(|head| head * 120).collect(),
-            token_map: Some(map.clone()),
+            token_map: Some(map.clone().into()),
             fill: 2,
             boundary: None,
             media: NGramMedia::Hashed,
@@ -2623,7 +2623,7 @@ mod tests {
         };
         let vocabulary = definition(vec![]).decoder.vocabulary as usize;
         let mapped = |input: &mut NGramInput| {
-            input.hash.token_map = Some(vec![3; vocabulary]);
+            input.hash.token_map = Some(vec![3; vocabulary].into());
             input.hash.boundary = None;
             input.hash.fill = 3;
         };
@@ -2631,7 +2631,7 @@ mod tests {
         for (label, edit) in [
             ("short map", &(|input: &mut NGramInput| {
                 mapped(input);
-                input.hash.token_map = Some(vec![3; vocabulary - 1]);
+                input.hash.token_map = Some(vec![3; vocabulary - 1].into());
             }) as &dyn Fn(&mut NGramInput)),
             ("fill past the hashed ids", &|input| {
                 mapped(input);

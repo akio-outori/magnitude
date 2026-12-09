@@ -276,7 +276,7 @@ pub(crate) fn split(
                 multipliers: bytes(&hash.multipliers, u64::to_le_bytes),
                 sizes: bytes(&hash.sizes, u64::to_le_bytes),
                 offsets: bytes(&hash.offsets, u64::to_le_bytes),
-                map: bytes(hash.token_map.as_deref().unwrap_or(&[]), u32::to_le_bytes),
+                map: hash.token_map.as_ref().map_or_else(|| Arc::from([]), |map| Arc::clone(map.bytes())),
                 boundary: bytes(boundary.as_slice(), i32::to_le_bytes),
             },
             epsilon: f64::from(epsilon),
