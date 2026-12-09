@@ -60,18 +60,15 @@ fn u64_tensor(
         .map_err(|error| qualification_dynamic(entry, bindings, error))
 }
 
-fn u32_tensor(
+/// The `ngram_rows` token map's table, empty without a map.
+fn map_tensor(
     charges: &seismic::Charges,
-    values: &[u32],
-    entry: &'static str,
+    map: Option<&magnitude_family_contracts::TokenMap>,
     bindings: &str,
 ) -> Result<Tensor, CatalogFailure> {
-    let bytes = values
-        .iter()
-        .flat_map(|value| value.to_le_bytes())
-        .collect::<Vec<_>>();
-    Tensor::from_host(charges, Element::u32(), &[values.len() as u64], &bytes)
-        .map_err(|error| qualification_dynamic(entry, bindings, error))
+    let (len, bytes) = map.map_or((0, &[][..]), |map| (map.len(), &map.bytes()[..]));
+    Tensor::from_host(charges, Element::u32(), &[len as u64], bytes)
+        .map_err(|error| qualification_dynamic("ngram_rows", bindings, error))
 }
 
 fn view(
@@ -267,7 +264,6 @@ impl<'a> QualificationView<'a> {
             .transpose()?
             .into_iter()
             .collect::<Vec<_>>();
-        let map = hash.token_map.as_deref().unwrap_or(&[]);
         let rows = kernels
             .rows
             .call(charges, ngram_rows::Args {
@@ -275,7 +271,7 @@ impl<'a> QualificationView<'a> {
                 multipliers: &u64_tensor(charges, &hash.multipliers, "ngram_rows", label)?,
                 sizes: &u64_tensor(charges, &hash.sizes, "ngram_rows", label)?,
                 offsets: &u64_tensor(charges, &hash.offsets, "ngram_rows", label)?,
-                map: &u32_tensor(charges, map, "ngram_rows", label)?,
+                map: &map_tensor(charges, hash.token_map.as_ref(), label)?,
                 boundary: &semantic_i32(charges, &[boundary.len() as u64], &boundary, "ngram_rows", label)?,
                 segments: &controls.segments,
                 stop: &controls.stop,

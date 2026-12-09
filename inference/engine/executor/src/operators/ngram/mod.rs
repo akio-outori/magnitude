@@ -87,11 +87,10 @@ pub(super) fn shape_key(sublayer: NGramSublayer<'_>) -> String {
         NGramGate::Product(_) => "product",
     };
     // A vocabulary-long map keys by its digest.
-    let map = hash.token_map.as_ref().map(|map| {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(map.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>());
-        digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
-    });
+    let map = hash
+        .token_map
+        .as_ref()
+        .map(|map| map.digest().iter().map(|byte| format!("{byte:02x}")).collect::<String>());
     format!(
         "n-gram {} {} {} {mixing:?} {gate} {} {:?} {:?} {:?} {:?} {} {:?} {:?}",
         hash.context,

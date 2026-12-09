@@ -73,7 +73,7 @@ use magnitude_family_contracts::{
     checked_product, ActivationDType, Attention, Block,
     BlockElement, BlockRounding, BlockScale, Candidates, Decoder, EmbeddingScale, HeadWeights, HistoryReads,
     Indexer, IndexerInput, IndexerKeys, IndexerQuery, Pool, PoolNorm, PooledRows, Selection, SublayerIndex, EntryForm, ExitForm, ExitNorm, ExitSite, FamilyError, FamilyId, GluLimit, HeadNorm, HistoryRows, HistorySource,
-    HyperConnectionExit, HyperConnectionMixing, SinkhornInput,
+    HyperConnectionExit, HyperConnectionMixing, SinkhornInput, TokenMap,
     HyperConnections, ImportTransform, InputNorm, InputSemantics,
     RowProducer, RowRounding,
     ModelDefinition, NGramGate, NGramHash, NGramInput, NGramMedia, Operator, OutputForm, OutputRotary, ResidualForm, RmsNorm,
@@ -343,7 +343,7 @@ impl Engram {
             .counts("engram.token_map")?
             .into_iter()
             .map(u32::try_from)
-            .collect::<Result<Vec<_>, _>>()
+            .collect::<Result<TokenMap, _>>()
             .map_err(|_| {
                 FamilyError::metadata(
                     m.key("engram.token_map"),
@@ -353,7 +353,7 @@ impl Engram {
         // A predecessor before the sequence reads the compressed pad: the
         // token map's entry for the pad token.
         let pad = m.integer("engram.pad_token_id")?;
-        let fill = token_map.get(pad as usize).copied().ok_or_else(|| {
+        let fill = token_map.get(pad as usize).ok_or_else(|| {
             FamilyError::metadata(
                 m.key("engram.pad_token_id"),
                 format!("{} is past the token map", m.key("engram.pad_token_id")),

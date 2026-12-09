@@ -2795,7 +2795,7 @@ fn host_rows_from_the_token_history_equal_the_device_rows() {
             &implementation.default_specialization(&statics).unwrap(),
         )
         .unwrap();
-        let map = hash.token_map.as_deref().unwrap_or(&[]);
+        let (map_len, map_bytes) = hash.token_map.as_ref().map_or((0, &[][..]), |map| (map.len(), &map.bytes()[..]));
         let boundary = hash.boundary.map(|token| token as i32).into_iter().collect::<Vec<_>>();
         let mut history = super::input::TokenHistory::default();
         for (position, fed, (source, taped), stop, target, accepted) in &steps {
@@ -2824,8 +2824,8 @@ fn host_rows_from_the_token_history_equal_the_device_rows() {
                     map: &Tensor::from_host(
                         &charges,
                         Element::u32(),
-                        &[map.len() as u64],
-                        &map.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>(),
+                        &[map_len as u64],
+                        map_bytes,
                     )
                     .unwrap(),
                     boundary: &ints(&charges, &[boundary.len() as u64], &boundary),

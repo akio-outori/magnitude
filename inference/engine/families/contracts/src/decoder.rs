@@ -16,6 +16,8 @@
 
 use crate::{DefinitionError, WeightDescriptor, checked_product, expect_shape};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 /// Root-mean-square normalization with a stored per-channel multiplier.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1736,6 +1738,95 @@ pub struct NGramConvolution {
     pub dilation: u64,
 }
 
+/// A vocabulary-long token map: the hashed id of each raw token. A model's
+/// layers share one table, held once in the little-endian `u32` form graphs
+/// and kernels bind; its digest, which keys graphs and shapes that read it,
+/// is taken once when it is made. It serializes as its ids.
+#[derive(Clone)]
+pub struct TokenMap {
+    bytes: Arc<[u8]>,
+    digest: [u8; 32],
+}
+
+impl TokenMap {
+    /// The number of tokens it maps.
+    pub fn len(&self) -> usize {
+        self.bytes.len() / 4
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// The hashed id of `token`, which must be below `len()`.
+    pub fn id(&self, token: usize) -> u32 {
+        let at = token * 4;
+        u32::from_le_bytes(self.bytes[at..at + 4].try_into().expect("four bytes"))
+    }
+
+    /// The hashed id of `token`, if it maps it.
+    pub fn get(&self, token: usize) -> Option<u32> {
+        (token < self.len()).then(|| self.id(token))
+    }
+
+    /// The ids in token order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = u32> + '_ {
+        self.bytes
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes(word.try_into().expect("four bytes")))
+    }
+
+    /// The table's little-endian `u32` bytes.
+    pub fn bytes(&self) -> &Arc<[u8]> {
+        &self.bytes
+    }
+
+    /// The SHA-256 of `bytes()`.
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+}
+
+impl FromIterator<u32> for TokenMap {
+    fn from_iter<I: IntoIterator<Item = u32>>(ids: I) -> Self {
+        let bytes: Arc<[u8]> = ids.into_iter().flat_map(u32::to_le_bytes).collect();
+        let digest = Sha256::digest(&bytes).into();
+        Self { bytes, digest }
+    }
+}
+
+impl From<Vec<u32>> for TokenMap {
+    fn from(ids: Vec<u32>) -> Self {
+        ids.into_iter().collect()
+    }
+}
+
+impl PartialEq for TokenMap {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.bytes, &other.bytes)
+            || (self.digest == other.digest && self.bytes == other.bytes)
+    }
+}
+
+impl std::fmt::Debug for TokenMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let digest = self.digest[..8].iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        f.debug_struct("TokenMap").field("len", &self.len()).field("digest", &digest).finish()
+    }
+}
+
+impl Serialize for TokenMap {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for TokenMap {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<u32>::deserialize(deserializer).map(Self::from)
+    }
+}
+
 /// The table rows of position `t`. A token hashes as `token_map[token]`, or
 /// as itself without a map. With `c[0]` the hashed `token(t)` and `c[d]` its
 /// `d`-th predecessor's, a predecessor that is missing or at or before the
@@ -1755,7 +1846,7 @@ pub struct NGramHash {
     pub sizes: Vec<u64>,
     pub offsets: Vec<u64>,
     /// `[vocabulary]`: the hashed id of each raw token.
-    pub token_map: Option<Vec<u32>>,
+    pub token_map: Option<TokenMap>,
     /// The hashed id a missing or cut predecessor reads.
     pub fill: u64,
     /// The raw token that cuts the lookback of the positions after it.
@@ -1781,7 +1872,7 @@ impl NGramHash {
     /// The ids tokens hash as: the map's, or a decoder `vocabulary`'s.
     pub fn hashed_vocabulary(&self, vocabulary: u64) -> u64 {
         match &self.token_map {
-            Some(map) => map.iter().max().map_or(0, |id| u64::from(*id) + 1),
+            Some(map) => map.iter().max().map_or(0, |id| u64::from(id) + 1),
             None => vocabulary,
         }
     }
@@ -1796,7 +1887,7 @@ impl NGramHash {
         let preceding = &preceding[preceding.len().saturating_sub(context)..];
         let history = preceding.iter().chain(tokens).copied().collect::<Vec<_>>();
         let hashed = |token: u64| match &self.token_map {
-            Some(map) => u64::from(map[token as usize]),
+            Some(map) => u64::from(map.id(token as usize)),
             None => token,
         };
         let mut rows = Vec::with_capacity(tokens.len() * context * heads_per_order);
