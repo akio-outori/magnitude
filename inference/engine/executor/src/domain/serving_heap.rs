@@ -110,11 +110,13 @@ pub struct StreamedVerifyPrior {
     pub vram_knee_rows: Option<usize>,
 }
 
-/// Whether `MAGNITUDE_DECODE_PLAIN` holds every decode pass plain: no
-/// guessed front or verify rows, whatever the regime prices. The regime
-/// prices a front pass as one token a pass, which a pipelined front pass on
-/// a streamed bank need not emit; where it does not, plain decode is faster.
-/// Off by default.
+/// Whether `MAGNITUDE_DECODE_PLAIN` holds decode passes plain: no guessed
+/// front or verify rows, whatever the regime prices. The regime prices a
+/// front pass as one token a pass, which a pipelined front pass on a
+/// streamed bank need not emit; where it does not, plain decode is faster.
+/// It holds only a partial bank's passes ([`TwoRowPricing::built`]): a
+/// whole bank streams nothing, so its draft rows are priced on resident
+/// compute alone and pay as the regime prices them. Off by default.
 fn decode_plain() -> bool {
     static PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *PLAIN.get_or_init(|| std::env::var_os("MAGNITUDE_DECODE_PLAIN").is_some_and(|value| value != "0"))
@@ -137,7 +139,7 @@ impl TwoRowPricing {
         requests: &[crate::RequestId],
         fronted: &[crate::RequestId],
     ) -> Result<crate::FrontPass, DomainError> {
-        if decode_plain() {
+        if decode_plain() && !self.whole {
             return Ok(crate::FrontPass::Built { form: crate::BuiltForm::Plain, depths: std::collections::BTreeMap::new() });
         }
         let Some(FrontRegime { running, pass, .. }) = self.regime(requests.len(), fronted.len())? else {
