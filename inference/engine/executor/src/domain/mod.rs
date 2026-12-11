@@ -2083,6 +2083,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.execution.load().parks_drafter_for_prefill()
     }
 
+    /// Whether the load streams routed experts: its bank plan holds fewer
+    /// than every expert ([`crate::ExpertBankPlan::whole`]). Such a load's
+    /// prompt groups each stream the experts once, so a prompt runs fastest
+    /// as one chain of chunks per group: anything else lowered between its
+    /// chunks concludes the chain and the next chunk streams them again.
+    pub fn streams_experts(&self) -> bool {
+        self.expert_bank_plan().is_some_and(|plan| !plan.whole())
+    }
+
     /// Whether the loaded target graph carries host-supplied front-row guesses
     /// (`routed_step`, `kept_guesses`), including banked separate drafters
     /// (DSpark / DFlash) as well as embedded fronting heads.
