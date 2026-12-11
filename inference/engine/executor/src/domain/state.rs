@@ -1863,11 +1863,17 @@ struct SlabCache {
     settled: u64,
     /// What yields took that the slabs still hold.
     owed: u64,
+    /// What its holder last valued its pieces at ([`StateSlabs::value_prefix`]),
+    /// which a piece held anew takes at once: the ledger holds a new entry
+    /// worth nothing, and growth that draws on worthless cache would take it
+    /// before the holder's next valuation, the debt then paid by evicting
+    /// the entry the slabs were retained for.
+    value: Option<crate::memory::ledger::Value>,
 }
 
 impl SlabCache {
     fn new(kind: crate::memory::ledger::CacheKind) -> Self {
-        Self { kind, held: Vec::new(), settled: 0, owed: 0 }
+        Self { kind, held: Vec::new(), settled: 0, owed: 0, value: None }
     }
 
     fn held(&self) -> u64 {
@@ -1908,7 +1914,11 @@ impl SlabCache {
                 crate::memory::ledger::CacheKind::Spare => crate::memory::ledger::Reclaim::Unbacked,
                 _ => crate::memory::ledger::Reclaim::Deferred,
             };
-            self.held.extend(ledger.cache(self.kind, bytes - held, reclaim).ok());
+            let cached = ledger.cache(self.kind, bytes - held, reclaim).ok();
+            if let (Some(cached), Some(value)) = (&cached, self.value) {
+                cached.value(value);
+            }
+            self.held.extend(cached);
         }
         self.held.retain(|cached| cached.bytes() > 0);
         self.settled = self.held();
@@ -1952,6 +1962,7 @@ impl StateSlabs {
     /// Value the retained prefixes' cache (`Cached::value`): what their
     /// entries save together, per byte ([`ExecutorDomain::value_cache`]).
     pub(super) fn value_prefix(&mut self, value: crate::memory::ledger::Value) {
+        self.prefix.value = Some(value);
         self.prefix.held.iter().for_each(|cached| cached.value(value));
     }
 
@@ -2038,6 +2049,64 @@ pub(super) struct MeasurementClaim {
 #[cfg(test)]
 #[path = "claims_tests.rs"]
 mod claims_tests;
+
+#[cfg(test)]
+mod slab_cache_tests {
+    use super::SlabCache;
+    use crate::memory::ledger::{CacheKind, Claim, CommittedKind, Frees, Ledger, Ledgers, PoolClass, Relief, ReliefBoundary, Value};
+    use crate::memory::supply::Reading;
+    use std::num::NonZeroU64;
+    use std::time::{Duration, Instant};
+
+    const GB: u64 = 1 << 30;
+    const NOW: seismic::Lag = seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO };
+
+    /// 64 GB of host RAM holding 40 GB of weights, a bank of 20 GB worth
+    /// 0.8 seconds a byte, and a prefix holding its 4 GB of slabs as it
+    /// settles them, valued at `prefix_value` first when given. Returns
+    /// whether relieving 2 GB of cache, which takes it in value order,
+    /// took prefix cache.
+    fn relief_takes_prefix(prefix_value: Option<Value>) -> bool {
+        let scope = Ledgers::new();
+        let ledger = scope.ledger(seismic::StoreIdentity::HostRam, crate::memory::ledger::tests::shape());
+        let _records = ledger.pool_block(PoolClass::Records, NonZeroU64::new(GB).unwrap()).blocks;
+        let _state = ledger.pool_block(PoolClass::State, NonZeroU64::new(GB).unwrap()).blocks;
+        ledger.read(ledger.sampled(Instant::now() + Duration::from_millis(100)), Reading::device(64 * GB, 64 * GB, NOW));
+        let _weights = commit(&ledger, 40 * GB);
+        let bank = ledger.cached(CacheKind::Bank, 20 * GB).expect("the bank fits");
+        bank.value(Value::per_byte(0.8, NonZeroU64::new(20 * GB).unwrap()));
+        let mut prefix = SlabCache::new(CacheKind::Prefix);
+        prefix.value = prefix_value;
+        prefix.settle(&ledger, 4 * GB);
+        assert_eq!(prefix.held(), 4 * GB, "the prefix holds its slabs as cache");
+        let plan = ledger.plan_relief(2 * GB, Relief::CacheOnly, Frees::Room).expect("cache covers it");
+        ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::InFlight));
+        prefix.held() < 4 * GB
+    }
+
+    fn commit(ledger: &Ledger, bytes: u64) -> Claim {
+        let claim = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, bytes))
+            .expect("the claim fits");
+        ledger
+            .change(|_| claim.entry().take(&claim.entry().change(), bytes, seismic::memory::Wiring::Pageable))
+            .expect("the claim's own bytes");
+        claim
+    }
+
+    /// A prefix piece held anew takes what its holder last valued the
+    /// prefixes at. The ledger holds a new entry worth nothing, and the
+    /// bank's growth draws on worthless cache: a piece the slabs held after
+    /// a prefix was retained, before the holder's next valuation, was taken
+    /// at once, and the debt then evicted the entry its request had just
+    /// retained, so the conversation's next request prefilled it again.
+    #[test]
+    fn a_prefix_piece_held_anew_takes_its_holders_value() {
+        assert!(relief_takes_prefix(None), "an unvalued piece is worthless: it yields first");
+        let hot = Value::per_byte(4.0, NonZeroU64::new(4 * GB).unwrap());
+        assert!(!relief_takes_prefix(Some(hot)), "a piece worth more than the bank stays");
+    }
+}
 
 #[cfg(test)]
 mod group_demand_tests {
