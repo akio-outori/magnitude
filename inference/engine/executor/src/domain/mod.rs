@@ -2245,8 +2245,24 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(bank) = self.family.expert_bank() else {
             return Ok(MemoryStanding::Settled);
         };
-        let unsaturated = self.derive_bank(bank, |derived| derived.iter().any(|(target, _)| target.at < target.shape.saturation_slots()))?;
-        Ok(match unsaturated {
+        // A holding still short of saturation reads on to grow; one holding
+        // host RAM above its floor reads on to yield, since its share there
+        // follows what other applications take (`Estimate::excess`), which
+        // no event of ours shows and the OS's pressure shows only once they
+        // stall.
+        let ledgers = self.resources.ledgers();
+        let follows = self.derive_bank(bank, |derived| {
+            derived.iter().any(|(target, _)| {
+                let floor = (target.charge)(target.shape.floor_slots());
+                let in_host = match &target.continues {
+                    Some((store, bytes)) if *store == seismic::StoreIdentity::HostRam => *bytes,
+                    _ if ledgers.of(target.tier).store() == seismic::StoreIdentity::HostRam => (target.charge)(target.at).saturating_sub(floor),
+                    _ => 0,
+                };
+                target.at < target.shape.saturation_slots() || in_host > 0
+            })
+        })?;
+        Ok(match follows {
             true => MemoryStanding::Opportunity,
             false => MemoryStanding::Settled,
         })

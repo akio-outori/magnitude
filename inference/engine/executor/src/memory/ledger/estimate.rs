@@ -448,17 +448,29 @@ impl Estimate {
         self.read.cap
     }
 
-    /// What the store's holdings exceed its limit by: the budget, or B
-    /// where it binds; `pinned` measures against the pinned budget a host
-    /// tier's unreclaimable memory sizes by, as does a store under a wired
-    /// limit, whose bank is unreclaimable wired memory. What presses the
-    /// bank's part in the store, and the store whose blocks a shrink then
-    /// returns.
+    /// What the store's holdings exceed its limit by: the budget less what
+    /// host RAM's bank leaves to other applications
+    /// ([`Self::left_to_others`]), or B where it binds; `pinned` measures
+    /// against the pinned budget a host tier's unreclaimable memory sizes
+    /// by, as does a store under a wired limit, whose bank is unreclaimable
+    /// wired memory. What presses the bank's part in the store, and the
+    /// store whose blocks a shrink then returns.
+    ///
+    /// The share bounds what the bank holds as it bounds what it grows
+    /// into: as others take host RAM the budget falls, what is left to them
+    /// with it, and the bank's holding past its share of the rest is excess
+    /// at the next reading, whatever the OS's pressure says. Without it the
+    /// share stopped growth alone, and a bank grown to its share yielded
+    /// nothing until the budget itself was spent (others' immediate supply
+    /// gone and the kernel already reclaiming), never the share of what they
+    /// took. None is left to others on device stores or under a wired
+    /// ceiling, whose limits are unchanged.
     pub fn excess(&self, pinned: bool) -> u64 {
         let budget = match pinned || self.wired_limit().is_some() {
             true => self.pinned_budget(),
             false => self.budget(),
         };
+        let budget = budget.saturating_sub(self.left_to_others(budget));
         let limit = self.cap().map_or(budget, |cap| budget.min(cap));
         self.held().saturating_sub(limit)
     }
@@ -674,9 +686,17 @@ impl Estimate {
     ///   `planned_prefill_reserve` (crediting `GraphSlots` only when retained
     ///   and excluded from bank room, i.e. `!graph_slots_yield_to_bank()`), and
     ///   any unclaimed `remaining_non_bank_load`;
-    /// - bounds by any standing `grant` and pressure `cap`.
+    /// - bounds by any standing `grant` and pressure `cap`;
+    /// - for optional growth (`share`), bounds by host RAM's bank share: the
+    ///   most the process may hold beside what it leaves to other
+    ///   applications ([`Self::left_to_others`]), the limit
+    ///   [`Self::excess`] holds it to, less one `unit` so a growth stops a
+    ///   block short of what would press it back. Mandatory settlement, like
+    ///   resident admission, is not bounded by the share.
+    #[allow(clippy::too_many_arguments)]
     fn unwired_uma_incremental_headroom(
         &self,
+        share: bool,
         immediate_supply: i64,
         pressure: Option<seismic::PressureLevel>,
         rise: u64,
@@ -720,6 +740,16 @@ impl Estimate {
             let cap_room = cap.saturating_sub(used_and_demand);
             live = live.min(cap_room);
         }
+        if share {
+            let budget = self.budget();
+            let limit = budget.saturating_sub(self.left_to_others(budget));
+            let share_room = limit
+                .saturating_sub(self.held_now().saturating_sub(self_reserved_unbacked))
+                .saturating_sub(unallocated_prefill.saturating_add(remaining_non_bank_load))
+                .saturating_sub(self.read.unit)
+                .saturating_sub(rise);
+            live = live.min(share_room);
+        }
         live
     }
 
@@ -735,6 +765,7 @@ impl Estimate {
     pub fn unwired_uma_settlement_room(&self) -> u64 {
         self.cache()
             .saturating_add(self.unwired_uma_incremental_headroom(
+                false,
                 self.read.immediate_supply,
                 None,
                 self.guarantee(),
@@ -753,6 +784,7 @@ impl Estimate {
     ) -> u64 {
         let bank = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
         bank.saturating_add(self.unwired_uma_incremental_headroom(
+            true,
             self.read.immediate_supply,
             self.read.pressure,
             self.guarantee(),
@@ -772,6 +804,7 @@ impl Estimate {
     ) -> u64 {
         let bank = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
         let room = bank.saturating_add(self.unwired_uma_incremental_headroom(
+            true,
             self.read.immediate_supply,
             self.read.pressure,
             self.peak_guarantee(),
@@ -801,6 +834,7 @@ impl Estimate {
             return 0;
         }
         self.unwired_uma_incremental_headroom(
+            true,
             Reading::host(sample).immediate_supply(),
             sample.pressure,
             self.guarantee(),

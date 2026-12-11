@@ -3692,6 +3692,44 @@ fn host_bank_takes_its_share_of_what_other_applications_leave() {
     assert_eq!(pressed.hold_room(), (spare - OTHER_APP) / 4 * 3, "the bank yields three quarters of what the other application took");
 }
 
+/// The share bounds what host RAM's bank holds, not only what it grows
+/// into (`Estimate::excess`): a bank grown to its whole share is within its
+/// limit, and when another application then takes host RAM, the bank's
+/// holding past its share of what is left is excess at the next reading,
+/// three quarters of what the application took under a 75 percent share,
+/// with immediate supply still far from scarce. Before, it was excess only
+/// once the budget itself was spent.
+#[test]
+fn host_bank_past_its_share_is_excess_as_others_take_memory() {
+    const TOTAL: u64 = 64 * GB;
+    const COMMITTED: u64 = 8 * GB;
+    const SHARE: u64 = (TOTAL - COMMITTED) / 4 * 3;
+    const OTHER_APP: u64 = 8 * GB;
+
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    let at = |available: u64| Reading::host_budget(&host_sample(TOTAL, available), TOTAL, TOTAL).with_bank_share(75);
+    ledger.read(ledger.sampled(clock.next()), at(TOTAL));
+    let _committed = commit(&ledger, COMMITTED);
+    let _bank = ledger.cached(CacheKind::Bank, SHARE).expect("free room");
+
+    ledger.read(ledger.sampled(clock.next()), at(TOTAL - COMMITTED - SHARE));
+    let grown = ledger.estimate();
+    assert_eq!(grown.others(), 0);
+    assert_eq!(grown.excess(false), 0, "a bank at its whole share is within its limit");
+    assert!(grown.is_unwired_unified_host(), "host RAM beside a unified grant sizes growth by its immediate supply");
+    assert!(
+        grown.unwired_uma_grow_room(0, 0) <= SHARE,
+        "growth stops at the share it would be pressed back to, never past it into a flap"
+    );
+
+    ledger.read(ledger.sampled(clock.next()), at(TOTAL - COMMITTED - SHARE - OTHER_APP));
+    let taken = ledger.estimate();
+    assert_eq!(taken.others(), OTHER_APP);
+    assert_eq!(taken.budget(), TOTAL - OTHER_APP, "the budget is still far from spent");
+    assert_eq!(taken.excess(false), OTHER_APP / 4 * 3, "the bank yields three quarters of what the other application took");
+}
+
 /// Executing a relief plan at `ReliefBoundary::InFlight` must NEVER invoke a
 /// synchronous `Reclaim::Backed` reclaimer (which would self-deadlock the
 /// owner thread waiting for active steps to go idle); instead it records a
