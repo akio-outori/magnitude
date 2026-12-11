@@ -389,9 +389,13 @@ fn load(
         };
         let prepared_method = built.domain.execution_method();
         let model = manifest.model.capped_to_execution_method(prepared_method);
-        let defer_prefill_priming = built
-            .domain
-            .parks_drafter_for_prefill()
+        // A drafter that primes each prompt chunk as it lands lowers a head
+        // transaction between chunks wherever the chunk cannot carry its
+        // entry (a history restored from a retained prefix), concluding the
+        // prompt group's chain. Deferred, it enters its pending rows at its
+        // first proposal instead: where the drafter is parked for prefill,
+        // and where every group streams the experts again.
+        let defer_prefill_priming = (built.domain.parks_drafter_for_prefill() || built.domain.streams_experts())
             .then_some(built.domain.execution_limits().max_launch_rows);
         let method = model
             .factory_for_domain(
