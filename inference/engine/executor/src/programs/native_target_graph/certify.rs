@@ -1820,6 +1820,10 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             .collect();
         let (prefill_tiles, combine_tasks) = collect_run_tasks(ctx, &group_entries, true)?;
         let mut missing_once: Vec<(u64, OnceKey, usize)> = Vec::new();
+        // `missing_once` indices by key hash: a pass sealed for every chain
+        // length lists thousands of once keys a shape, so a linear search
+        // of the pending keys for each would be quadratic in them.
+        let mut missing_once_index: FxHashMap<u64, Vec<usize>> = fx_map();
         let mut shape_once_keys: Vec<Vec<(OnceStage, u64, u64, OnceKey)>> =
             Vec::with_capacity(missing_groups.len());
         for entry in &missing_groups {
@@ -1840,10 +1844,11 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
                 };
                 let once_hash = once_key.fx_hash();
                 if self.find_once(once_hash, &once_key).is_none()
-                    && !missing_once
-                        .iter()
-                        .any(|(pending_hash, k, _)| *pending_hash == once_hash && *k == once_key)
+                    && !missing_once_index
+                        .get(&once_hash)
+                        .is_some_and(|bucket| bucket.iter().any(|&i| missing_once[i].1 == once_key))
                 {
+                    missing_once_index.entry(once_hash).or_default().push(missing_once.len());
                     missing_once.push((once_hash, once_key.clone(), entry.index));
                 }
                 keys_for_shape.push((stage, rows, once_hash, once_key));
