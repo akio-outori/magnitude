@@ -812,6 +812,22 @@ impl<S> PrefixCache<S> {
         }
     }
 
+    /// The ledger took the retained prefixes' cache: drop the entry worth
+    /// least that no live request's rows hold (`owned`). One they hold
+    /// releases no slab, so it pays nothing of the debt: the debt waits for
+    /// those rows to end instead of costing the prefix they resume from.
+    /// Returns whether an entry was eligible; the slabs settle with what
+    /// the drop released.
+    pub fn evict_unheld(&mut self, owned: &BTreeSet<u64>) -> bool {
+        match self.victim(|entry| !owned.contains(&entry.id)) {
+            Some(index) => {
+                self.remove_entry(index);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Hold cached prefixes within the state the memory plan charges: while
     /// `occupied` (the state every holder occupies, these entries included)
     /// exceeds it, drop the entry worth least without submitted uses,
@@ -1270,6 +1286,27 @@ mod tests {
         assert!(cache.holds(chat(100, 9, 130).path(), 100));
         assert!(cache.evict_one(&resumed));
         assert_eq!(cache.len(), 0);
+    }
+
+    /// Council burn-in 7, GLM: a request's prefill retained checkpoints along
+    /// its own path while a 14 MB debt of the prefixes' cache stood. Dropping
+    /// them released none of the slabs (they are the request's own rows), so
+    /// each was dropped in turn, the terminal one too, and the next turn
+    /// found nothing. A debt takes only entries no live request owns, and
+    /// with none it waits for those rows to end.
+    #[test]
+    fn a_debt_spares_entries_live_requests_own() {
+        let mut cache = PrefixCache::new(capacity(16));
+        let turn = chat(100, 1, 130);
+        assert!(retain(&mut cache, &turn, 100, rows(0..100)));
+        assert!(retain(&mut cache, &turn, 120, rows(0..120)));
+        let owned: BTreeSet<u64> = cache.entries.iter().map(|entry| entry.id).collect();
+        assert!(!cache.evict_unheld(&owned), "an entry a live request owns pays no debt");
+        assert_eq!(cache.len(), 2);
+        // Once the request ends, the debt takes the entry worth least: the
+        // deeper one, whose fallback the next turn still resumes from.
+        assert!(cache.evict_unheld(&BTreeSet::new()));
+        assert!(cache.holds(chat(100, 2, 130).path(), 100));
     }
 
     /// win-cuda run C: a conversation's live turn resumed from its previous
