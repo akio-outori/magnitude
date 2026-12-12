@@ -721,10 +721,7 @@ fn watch(
             gate: layer
                 .gate_rows
                 .as_ref()
-                .map(|rows| {
-                    let hidden = usize::try_from(rows.extents()[2]).map_err(|_| "gate rows exceed the host")?;
-                    crate::experts::gate::GateRows::new(words(rows, -1)?, hidden).map(Arc::new)
-                })
+                .map(|rows| crate::experts::gate::GateRows::new(rows.clone()).map(Arc::new))
                 .transpose()?,
             stored,
             slots,

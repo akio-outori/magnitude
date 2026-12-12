@@ -3,15 +3,16 @@
 //! step's slot `q mod slots`, stamped with `q mod 2^24` and the rows. The host
 //! reads a slot at the step's park, once its stamp names the step.
 
-use super::Words;
-
 /// The stamp's modulus: `q mod 2^24` is exact in f32.
 const STAMP_MODULUS: u64 = 1 << 24;
+
+/// The rows of a slot, the stamp's beside them.
+const SLOT_ROWS: usize = magnitude_kernels::constants::VERIFY_ROWS as usize + 1;
 
 /// One streamed layer's gate rows, host-shared: `slots` slots of
 /// `VERIFY_ROWS + 1` rows of `hidden` f32 each, the last row the stamp.
 pub(crate) struct GateRows {
-    words: Words,
+    tensor: seismic::Tensor,
     slots: usize,
     hidden: usize,
 }
@@ -19,41 +20,69 @@ pub(crate) struct GateRows {
 /// A slot's rows of one step, as the device published them.
 pub(crate) struct Published {
     pub step: u64,
-    /// `[rows, hidden]`, row-major.
+    /// `[count, hidden]`, row-major.
     pub rows: Vec<f32>,
     pub count: usize,
 }
 
 impl GateRows {
-    /// The gate rows `words` hold, of `hidden` columns: every stamp names
-    /// no step (the words begin NaN).
-    pub(crate) fn new(words: Words, hidden: usize) -> Result<Self, String> {
-        let row_words = (magnitude_kernels::constants::VERIFY_ROWS as usize + 1) * hidden;
-        if hidden == 0 || words.len() % row_words != 0 || words.len() == 0 {
-            return Err(format!("gate rows of {} words are not slots of {row_words}", words.len()));
+    /// The gate rows `tensor` holds (`[slots, VERIFY_ROWS + 1, hidden]`
+    /// f32, host-shared), every stamp set to name no step.
+    pub(crate) fn new(tensor: seismic::Tensor) -> Result<Self, String> {
+        let extents = tensor.extents().to_vec();
+        let [slots, rows, hidden] = extents[..] else {
+            return Err(format!("gate rows of extents {extents:?}"));
+        };
+        if rows as usize != SLOT_ROWS || slots == 0 || hidden < 2 {
+            return Err(format!("gate rows of extents {extents:?}"));
         }
-        Ok(Self { slots: words.len() / row_words, words, hidden })
+        tensor.shared_address().ok_or("gate rows the host does not address")?;
+        let rows = Self {
+            slots: usize::try_from(slots).map_err(|_| "gate rows exceed the host")?,
+            hidden: usize::try_from(hidden).map_err(|_| "gate rows exceed the host")?,
+            tensor,
+        };
+        for slot in 0..rows.slots {
+            // SAFETY: no step has run: nothing else writes the slot.
+            unsafe { rows.as_ptr().add(rows.index(slot, SLOT_ROWS - 1, 0)).write_volatile(-1.0) };
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        Ok(rows)
+    }
+
+    fn as_ptr(&self) -> *mut f32 {
+        self.tensor.shared_address().expect("host-addressed since it was made").as_ptr().cast()
+    }
+
+    fn index(&self, slot: usize, row: usize, column: usize) -> usize {
+        (slot * SLOT_ROWS + row) * self.hidden + column
     }
 
     fn at(&self, slot: usize, row: usize, column: usize) -> f32 {
-        let rows = magnitude_kernels::constants::VERIFY_ROWS as usize + 1;
-        f32::from_bits(self.words.load((slot * rows + row) * self.hidden + column) as u32)
+        // SAFETY: in bounds of the tensor `new` checked; a value the device
+        // may be writing is read whole (an aligned 4-byte load).
+        unsafe { self.as_ptr().add(self.index(slot, row, column)).read_volatile() }
     }
 
     /// Step `step`'s rows, where its slot's stamp names it: none before the
     /// device publishes them (its park) or once a later step took the slot.
+    /// Read where the host reads the step's request: its park orders every
+    /// device write before it.
     pub(crate) fn published(&self, step: u64) -> Option<Published> {
         let slot = (step % self.slots as u64) as usize;
-        let stamp_row = magnitude_kernels::constants::VERIFY_ROWS as usize;
-        if self.at(slot, stamp_row, 0) != (step % STAMP_MODULUS) as f32 {
+        let stamp = SLOT_ROWS - 1;
+        if self.at(slot, stamp, 0) != (step % STAMP_MODULUS) as f32 {
             return None;
         }
-        let count = self.at(slot, stamp_row, 1) as usize;
-        assert!(
-            (1..=stamp_row).contains(&count),
-            "step {step}'s gate rows stamp {count} rows of {stamp_row}"
-        );
-        let rows = (0..count).flat_map(|row| (0..self.hidden).map(move |column| (row, column))).map(|(row, column)| self.at(slot, row, column)).collect();
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        let count = self.at(slot, stamp, 1) as usize;
+        assert!((1..=stamp).contains(&count), "step {step}'s gate rows stamp {count} rows of {stamp}");
+        let len = count * self.hidden;
+        // SAFETY: in bounds; the device wrote the step's rows before its park.
+        let mut rows = unsafe { std::slice::from_raw_parts(self.as_ptr().add(self.index(slot, 0, 0)), len) }.to_vec();
+        // SAFETY: `f32` values are initialized 4-byte elements.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(rows.as_mut_ptr().cast::<u8>(), len * 4) };
+        seismic::Element::f32().canonicalize_in_place(bytes);
         Some(Published { step, rows, count })
     }
 

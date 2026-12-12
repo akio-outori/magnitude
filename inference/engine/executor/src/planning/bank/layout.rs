@@ -975,7 +975,7 @@ impl ExpertBankPlan {
             BankPart::GateRows if !self.gated() => Ok(None),
             BankPart::GateRows => {
                 let binding = binding()?;
-                Ok(Some((Element::f32(), vec![binding.words.flight, constants::VERIFY_ROWS + 1, binding.record.down.matrix[0]])))
+                Ok(Some((Element::f32(), vec![binding.words.site().slots(), constants::VERIFY_ROWS + 1, binding.record.down.matrix[0]])))
             }
             BankPart::SiteRows | BankPart::SiteOutput => {
                 let binding = binding()?;

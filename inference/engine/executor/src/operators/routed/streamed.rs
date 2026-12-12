@@ -1184,7 +1184,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
     pub(crate) fn gate_rows(&mut self, graph: &mut G, hidden: &Dim, constants: &mut Vec<GraphConstant>) -> Result<(NativePort, Dim), GraphError> {
         if self.topology.gated {
             let port = self.part(graph, BankPart::GateRows)?;
-            return Ok((port, self.numbers.flight.clone()));
+            return Ok((port, self.numbers.site_slots.clone()));
         }
         let rows = Dim::from(magnitude_kernels::constants::VERIFY_ROWS + 1);
         let empty = GraphConstant::empty_port(graph, Element::f32(), &[Dim::from(0), rows, hidden.clone()], constants)?;
