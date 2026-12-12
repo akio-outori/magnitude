@@ -140,8 +140,10 @@ impl WorkerLauncher {
             .arg("--threads")
             .arg(threads.get().to_string())
             .env("MAGNITUDE_OTEL", "0")
-            // The engine's own reports stay on the stream the service keeps.
-            .env("RUST_LOG", "error,magnitude_engine=info,magnitude_executor=info,magnitude_scheduler=info")
+            // The engine's own reports stay on the stream the service keeps;
+            // `MAGNITUDE_WORKER_LOG`, where set, is the child's filter instead
+            // (a diagnosis's debug targets, e.g. the expert step trace).
+            .env("RUST_LOG", worker_log_filter())
             .env_remove("MAGNITUDE_OTEL_ENDPOINT")
             .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
             .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
@@ -380,6 +382,17 @@ pub fn install_parent_watchdog() -> anyhow::Result<()> {
     })
     .context("cannot start native worker parent watchdog")?;
     Ok(())
+}
+
+/// The log filter a worker child runs under: `MAGNITUDE_WORKER_LOG` where set
+/// and not empty, else the engine's own reports at info and the rest at error.
+/// The service's own `RUST_LOG` does not reach the child, whose output it
+/// relays.
+fn worker_log_filter() -> String {
+    std::env::var("MAGNITUDE_WORKER_LOG")
+        .ok()
+        .filter(|filter| !filter.trim().is_empty())
+        .unwrap_or_else(|| "error,magnitude_engine=info,magnitude_executor=info,magnitude_scheduler=info".to_owned())
 }
 
 #[cfg(test)]
@@ -622,3 +635,4 @@ mod windows_pipe_tests {
         });
     }
 }
+
