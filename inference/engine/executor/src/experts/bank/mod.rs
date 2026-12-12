@@ -930,6 +930,7 @@ impl ExpertBank {
                     _ => &sited.output,
                 }
             }
+            BankPart::GateRows => layer.gate_rows.as_ref().ok_or_else(|| format!("bank part {part:?} of a bank that reads ahead by no gate"))?,
             BankPart::Commits => &group.commits,
             BankPart::Conveyor { kind } => {
                 let pool = self.pool_of[index].get(kind).ok_or_else(|| format!("bank part {part:?} of a record without it"))?;

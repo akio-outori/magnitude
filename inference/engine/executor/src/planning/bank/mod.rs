@@ -663,6 +663,15 @@ impl ExpertBankPlan {
             .collect()
     }
 
+    /// Whether the bank reads ahead by gate: each streamed layer publishes
+    /// its residual rows at its route (`BankPart::GateRows`), which the
+    /// host routes through the next layers' routers to read their likely
+    /// experts ahead (`experts::gate`). `MAGNITUDE_GATE_AHEAD` = 1.
+    pub fn gated(&self) -> bool {
+        static GATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *GATED.get_or_init(|| std::env::var_os("MAGNITUDE_GATE_AHEAD").is_some_and(|value| value == "1"))
+    }
+
     /// Whether streamed layer `layer` has a CPU site ([`BankSites`]): only
     /// beside a host tier across a link ([`Self::tiered`]), whose records
     /// the site reads; unified memory has none.

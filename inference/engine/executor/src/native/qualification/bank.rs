@@ -737,6 +737,7 @@ impl<'a> Served<'a> {
                             front: &mut front,
                             land_grid: &mut land_grid,
                             land_groups,
+                            gate_rows: &mut zeros(Element::f32(), &[0, constants::VERIFY_ROWS + 1, h], entry)?,
                         })
                         .map_err(|error| qualification_dynamic(entry, label, error))?;
                 }

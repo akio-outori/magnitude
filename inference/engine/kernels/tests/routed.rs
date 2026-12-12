@@ -10398,6 +10398,7 @@ fn a_streamed_route_assigns_its_misses_only_once_priced() {
                 front: &mut words(&[constants::HINT_ENTRY(k)]),
                 land_grid: &mut words(&[3]),
                 land_groups: 1,
+                gate_rows: &mut zeros(f32, &[0, constants::VERIFY_ROWS + 1, h]),
             })
             .unwrap();
         let routes = read_i32(&routes);
@@ -10454,6 +10455,7 @@ fn a_streamed_route_assigns_its_misses_only_once_priced() {
             front: &mut words(&[constants::HINT_ENTRY(m * k)]),
             land_grid: &mut words(&[3]),
             land_groups: 1,
+            gate_rows: &mut zeros(f32, &[0, constants::VERIFY_ROWS + 1, h]),
         })
         .unwrap();
     let routes = read_i32(&routes);
@@ -10553,6 +10555,7 @@ fn a_streamed_route_sources_every_choice_of_an_expert_alike_under_tier_flips() {
                     front: &mut words(&[constants::HINT_ENTRY(choices)]),
                     land_grid: &mut words(&[3]),
                     land_groups: 1,
+                    gate_rows: &mut zeros(f32, &[0, constants::VERIFY_ROWS + 1, h]),
                 })
                 .inspect_err(|_| finish())
                 .unwrap();
@@ -10951,6 +10954,7 @@ fn padding_rows_past_step_rows_emit_zero_misses_and_mask_sources() {
                 front: &mut front_ring,
                 land_grid: &mut land_grid,
                 land_groups: LANDING,
+                gate_rows: &mut zeros(seismic::Element::f32(), &[0, constants::VERIFY_ROWS + 1, h]),
             })
             .unwrap();
         assert_eq!(read_i32(&land_grid), *expected_land, "{label} on {:?}: land_grid", device.backend());
@@ -11080,6 +11084,7 @@ fn resolve_three_rows(device: &seismic::Device, policy: &[i32], front: i32, map:
             front: &mut resolved.front,
             land_grid: &mut resolved.land_grid,
             land_groups: LANDING,
+            gate_rows: &mut zeros(seismic::Element::f32(), &[0, constants::VERIFY_ROWS + 1, h]),
         })
         .unwrap();
     let routes = read_i32(&resolved.routes);
@@ -11225,6 +11230,7 @@ fn a_streamed_route_keys_every_expert_as_it_ranks_them() {
                         front: &mut front_ring,
                         land_grid: &mut land_grid,
                         land_groups: LANDING,
+                        gate_rows: &mut zeros(seismic::Element::f32(), &[0, constants::VERIFY_ROWS + 1, h]),
                     })
                     .unwrap();
                 let [slots, width] = table.extents().map(|extent| extent as usize);
@@ -12287,6 +12293,7 @@ fn routed_select_streamed_at_deepseek_v41_decode_shape_times() {
         let mut routing = words(&[FLIGHT, constants::ROUTING_WORDS(choices)]);
         let mut keys = key_records(&device, e);
         let mut land_grid = words(&[3]);
+        let mut gate_rows = zeros(f32, &[0, constants::VERIFY_ROWS + 1, h]);
         let bias = zeros(f32, &[e]);
         let expert_scale = zeros(f32, &[0]);
         let point = seismic::TuningPoint {
@@ -12321,6 +12328,7 @@ fn routed_select_streamed_at_deepseek_v41_decode_shape_times() {
                 keys: &mut keys,
                 land_grid: &mut land_grid,
                 land_groups: 1,
+                gate_rows: &mut gate_rows,
             }],
             initialize: None,
             written: Default::default(),

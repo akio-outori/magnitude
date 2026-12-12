@@ -66,6 +66,7 @@ struct Watched {
     policy: Words,
     experts: usize,
     stack: usize,
+    gate: Option<Arc<crate::experts::gate::GateRows>>,
 }
 
 /// The request service's look at the device's decode requests, taken
@@ -79,6 +80,9 @@ pub(super) struct Look {
     inbound: Arc<InboundTable>,
     /// Per layer, the last request taken.
     served: Vec<Step>,
+    /// Per layer, the last step whose gate rows were taken.
+    gated: Vec<Step>,
+    gate_dump: Option<crate::experts::gate::GateDump>,
 }
 
 /// A request the look took ([`Look::look`]): its step and layer, when it
@@ -123,13 +127,21 @@ impl Look {
             layers: core
                 .layers
                 .iter()
-                .map(|layer| Watched { file: layer.file.clone(), policy: layer.policy.clone(), experts: layer.experts, stack: layer.stack })
+                .map(|layer| Watched {
+                    file: layer.file.clone(),
+                    policy: layer.policy.clone(),
+                    experts: layer.experts,
+                    stack: layer.stack,
+                    gate: layer.gate.clone(),
+                })
                 .collect(),
             words: core.extents.words,
             table: core.table.clone(),
             staging,
             inbound: core.directory.inbound(),
             served: vec![0; core.layers.len()],
+            gated: vec![0; core.layers.len()],
+            gate_dump: crate::experts::gate::GateDump::from_env(),
         }
     }
 
@@ -160,6 +172,7 @@ impl Look {
         if !shared.parks.parked() {
             return Vec::new();
         }
+        self.take_gates(shared);
         (0..self.layers.len())
             .filter_map(|layer| {
                 let sequence = self.request(shared, layer)?;
@@ -168,6 +181,22 @@ impl Look {
                 Some(posted)
             })
             .collect()
+    }
+
+    /// Each layer's gate rows of every live step not yet taken, where the
+    /// device has published them (`GateRows::published`).
+    fn take_gates(&mut self, shared: &Shared) {
+        let live = shared.steps.live();
+        for (layer, watched) in self.layers.iter().enumerate() {
+            let Some(gate) = &watched.gate else { continue };
+            for step in live.start.max(self.gated[layer] + 1)..live.end {
+                let Some(published) = gate.published(step) else { continue };
+                self.gated[layer] = step;
+                if let Some(dump) = &mut self.gate_dump {
+                    dump.record(layer, &published, gate.hidden());
+                }
+            }
+        }
     }
 
     /// Take step `sequence`'s request at `layer` and post a read of each

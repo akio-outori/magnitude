@@ -77,6 +77,12 @@ pub enum BankPart {
     SiteTable,
     SiteRows,
     SiteOutput,
+    /// The layer's gate rows (`gate_rows [FLIGHT, VERIFY_ROWS + 1, H]` f32,
+    /// `routed_select_streamed`'s `gate_publish`), where the bank reads
+    /// ahead by gate ([`ExpertBankPlan::gated`]): each step's residual rows
+    /// at the layer's route, host-shared, which the host routes through the
+    /// next layers' routers (`experts::gate`).
+    GateRows,
     /// The layer's bank group's commits: each record's step whose seed the
     /// device committed in it (`routed_seed_commit`).
     Commits,
@@ -193,6 +199,7 @@ impl BankPart {
             | Self::SiteTable
             | Self::SiteRows
             | Self::SiteOutput
+            | Self::GateRows
             | Self::Commits
             | Self::Conveyor { .. }
             | Self::Staging { .. }
@@ -231,6 +238,7 @@ impl BankPart {
             Self::SiteTable,
             Self::SiteRows,
             Self::SiteOutput,
+            Self::GateRows,
             Self::Commits,
             Self::LandingList,
             Self::LandGrid,
@@ -705,6 +713,9 @@ pub struct LayerAllocations<T> {
     /// The CPU site's words and buffers, where the layer has a CPU site
     /// (`ExpertBankPlan::sited`).
     pub sited: Option<SiteAllocations<T>>,
+    /// Its gate rows, where the bank reads ahead by gate
+    /// (`BankPart::GateRows`).
+    pub gate_rows: Option<T>,
     /// Its decode landing launch's landing list (`BankPart::LandingList`),
     /// and each scratch round's (`BankPart::RoundList`): the layer's own, so
     /// a step's round at the next layer, which launches before the host
@@ -783,7 +794,7 @@ impl<T> BankLayout<T> {
             owned.extend(records.iter().map(|(_, records)| ("group: records", records)));
             owned.extend([("group: map", map), ("group: commits", commits)]);
         }
-        for LayerAllocations { expert_scales, tier, file, scratch, front, routing, keys, policy, sited, landing, land_grid, rounds, tiered, seeds, windows } in layers {
+        for LayerAllocations { expert_scales, tier, file, scratch, front, routing, keys, policy, sited, gate_rows, landing, land_grid, rounds, tiered, seeds, windows } in layers {
             owned.extend(expert_scales.iter().filter_map(|(_, scale)| scale.as_ref()).map(|scale| ("layer: expert scales", scale)));
             owned.extend(tier.iter().map(|tier| ("layer: tier words", tier)));
             owned.extend([
@@ -795,6 +806,7 @@ impl<T> BankLayout<T> {
                 ("layer: key records", keys),
             ]);
             owned.extend(sited.iter().flat_map(SiteAllocations::iter).map(|site| ("layer: CPU site", site)));
+            owned.extend(gate_rows.iter().map(|rows| ("layer: gate rows", rows)));
             owned.extend([("layer: landing list", landing), ("layer: landing grid", land_grid)]);
             owned.extend(rounds.iter().map(|list| ("layer: round landing lists", list)));
             owned.extend([("layer: tier list", tiered), ("layer: seeds", seeds)]);
@@ -848,6 +860,7 @@ impl<T> BankLayout<T> {
                 front: make(&layer.front)?,
                 policy: make(&layer.policy)?,
                 sited: layer.sited.as_ref().map(|sited| sited.try_map(&mut make)).transpose()?,
+                gate_rows: layer.gate_rows.as_ref().map(&mut make).transpose()?,
                 landing: make(&layer.landing)?,
                 land_grid: make(&layer.land_grid)?,
                 rounds: layer.rounds.iter().map(&mut make).collect::<Result<Vec<_>, E>>()?,
@@ -959,6 +972,11 @@ impl ExpertBankPlan {
             // where it does for every class (the experts' width H, of the
             // down matrix `[H, F]`); and its answer's, the weighted sum of
             // the CPU's choices of each row.
+            BankPart::GateRows if !self.gated() => Ok(None),
+            BankPart::GateRows => {
+                let binding = binding()?;
+                Ok(Some((Element::f32(), vec![binding.words.flight, constants::VERIFY_ROWS + 1, binding.record.down.matrix[0]])))
+            }
             BankPart::SiteRows | BankPart::SiteOutput => {
                 let binding = binding()?;
                 Ok(Some((Element::f32(), vec![binding.words.site().slots(), constants::VERIFY_ROWS, binding.record.down.matrix[0]])))
@@ -1075,6 +1093,7 @@ impl ExpertBankPlan {
                             })
                         })
                         .transpose()?,
+                    gate_rows: self.gated().then(|| words(index, BankPart::GateRows)).transpose()?,
                     landing: words(index, BankPart::LandingList)?,
                     land_grid: device(index, BankPart::LandGrid)?,
                     rounds: (0..self.rounds())

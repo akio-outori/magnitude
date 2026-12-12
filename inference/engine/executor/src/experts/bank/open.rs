@@ -718,6 +718,14 @@ fn watch(
             front: words(&layer.front, 0)?,
             policy: words(&layer.policy, 0)?,
             site: site_layers.iter().find(|site| site.layer() == index).map(|site| site.slots().clone()),
+            gate: layer
+                .gate_rows
+                .as_ref()
+                .map(|rows| {
+                    let hidden = usize::try_from(rows.extents()[2]).map_err(|_| "gate rows exceed the host")?;
+                    crate::experts::gate::GateRows::new(words(rows, -1)?, hidden).map(Arc::new)
+                })
+                .transpose()?,
             stored,
             slots,
             scratch_tensors: plan.tier_copy_dma().then(|| {

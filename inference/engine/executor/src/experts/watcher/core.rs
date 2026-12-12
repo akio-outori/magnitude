@@ -99,6 +99,9 @@ pub(in crate::experts) struct Layer {
     pub policy: Words,
     /// Its CPU site's table of the exchange, where it has a site.
     pub site: Option<ExchangeTable>,
+    /// Its gate rows, where the bank reads ahead by gate
+    /// (`ExpertBankPlan::gated`).
+    pub gate: Option<std::sync::Arc<crate::experts::gate::GateRows>>,
     /// Each routed tensor of its record, in record order, shared with the
     /// load's read table ([`ReadTable`]).
     pub stored: Arc<[StoredTensor]>,

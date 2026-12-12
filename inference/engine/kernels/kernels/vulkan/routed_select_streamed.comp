@@ -102,7 +102,32 @@ void select_publish_decode_rows() {
 
 void routed_select_streamed_ordered_gemv() { projection_single_ordered_gemv(); }
 
+// The step's gate rows (`gate_publish`): the residual rows, exactly, into
+// slot q mod GF of `gate_rows`, then its stamp, before the resolve publishes the step's
+// request, so the host reading the request at its park reads them too.
+void routed_select_gate_publish() {
+    if (uint64_t(SEISMIC_DIM_GF) == 0ul)
+        return;
+    const uint64_t q = streaming_step(SEISMIC_PTR(SEISMIC_BUFFER_STEP), SEISMIC_STEP_STRIDE_0);
+    const uint64_t slot = streaming_modulo(q, uint64_t(SEISMIC_DIM_GF));
+    const uint m = uint(SEISMIC_DIM_M), h = uint(SEISMIC_DIM_H);
+    for (uint idx = SEISMIC_THREAD; idx < m * h; idx += 256u) {
+        const uint r = idx / h;
+        const uint c = idx - r * h;
+        out_put(SEISMIC_OUT_GATE_ROWS, slot * SEISMIC_GATE_ROWS_STRIDE_0 + uint64_t(r) * SEISMIC_GATE_ROWS_STRIDE_1
+                + uint64_t(c) * SEISMIC_GATE_ROWS_STRIDE_2,
+            element_at(ELEMENT_F32, SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL),
+                uint64_t(r) * SEISMIC_RESIDUAL_STRIDE_0 + uint64_t(c) * SEISMIC_RESIDUAL_STRIDE_1));
+    }
+    if (SEISMIC_THREAD == 0u) {
+        const uint64_t stamp = slot * SEISMIC_GATE_ROWS_STRIDE_0 + uint64_t(SEISMIC_CONST_VERIFY_ROWS) * SEISMIC_GATE_ROWS_STRIDE_1;
+        out_put(SEISMIC_OUT_GATE_ROWS, stamp, float(uint(q & 0xfffffful)));
+        out_put(SEISMIC_OUT_GATE_ROWS, stamp + SEISMIC_GATE_ROWS_STRIDE_2, float(m));
+    }
+}
+
 void routed_select_finish(const bool whole) {
+    routed_select_gate_publish();
     routed_open_keys();
     // Rounds of SEISMIC_SUBGROUPS rows, steered while a logical subgroup holds
     // a row: a logical subgroup past the rows on a 64-lane hardware subgroup

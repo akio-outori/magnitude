@@ -954,6 +954,12 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
     let mut front = layer.part(graph, BankPart::Front)?;
     let tier = layer.route_tier(graph, &ports, constants)?;
     let mut keys = layer.route_keys(graph)?;
+    let hidden = dimensions
+        .iter()
+        .find(|(name, _)| *name == "H")
+        .map(|(_, dim)| dim.clone())
+        .ok_or("a general route's dimensions lack H")?;
+    let (mut gate_rows, gate_slots) = layer.gate_rows(graph, &hidden, constants)?;
     let select_dims = [
         dimensions.as_slice(),
         &[
@@ -963,6 +969,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
             ("GM", bank.map_words.clone()),
             ("TM", tier.experts.clone()),
             ("P", bank.choices.clone()),
+            ("GF", gate_slots),
         ],
     ]
     .concat();
@@ -1008,6 +1015,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
             front: front.tensor_mut().into(),
             land_grid: ports.land_grid.tensor_mut().into(),
             land_groups: layer.land_groups().into(),
+            gate_rows: gate_rows.tensor_mut().into(),
         },
     )?;
     let input =
@@ -1646,6 +1654,12 @@ pub(crate) fn general_routed<'a, G: GraphDraft + 'a>(
                     let mut front = layer.part(graph, BankPart::Front)?;
                     let tier = layer.route_tier(graph, &ports, constants)?;
                     let mut keys = layer.route_keys(graph)?;
+                    let hidden = dimensions
+                        .iter()
+                        .find(|(name, _)| *name == "H")
+                        .map(|(_, dim)| dim.clone())
+                        .ok_or("a general route's dimensions lack H")?;
+                    let (mut gate_rows, gate_slots) = layer.gate_rows(graph, &hidden, constants)?;
                     let select_dims = [
                         dimensions.as_slice(),
                         &[
@@ -1655,6 +1669,7 @@ pub(crate) fn general_routed<'a, G: GraphDraft + 'a>(
                             ("GM", bank.map_words.clone()),
                             ("TM", tier.experts.clone()),
                             ("P", bank.choices.clone()),
+                            ("GF", gate_slots),
                         ],
                     ]
                     .concat();
@@ -1691,6 +1706,7 @@ pub(crate) fn general_routed<'a, G: GraphDraft + 'a>(
                             front: front.tensor_mut().into(),
                             land_grid: ports.land_grid.tensor_mut().into(),
                             land_groups: layer.land_groups().into(),
+                            gate_rows: gate_rows.tensor_mut().into(),
                         },
                     )?;
                     let reads = layer.reads(graph, &ports, &locals, constants)?;
