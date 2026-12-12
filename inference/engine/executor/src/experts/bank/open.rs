@@ -719,9 +719,9 @@ fn watch(
             policy: words(&layer.policy, 0)?,
             site: site_layers.iter().find(|site| site.layer() == index).map(|site| site.slots().clone()),
             gate: layer
-                .gate_rows
+                .gate
                 .as_ref()
-                .map(|rows| crate::experts::gate::GateRows::new(rows.clone()).map(Arc::new))
+                .map(|[rows, stamps]| crate::experts::gate::GateRows::new(rows.clone(), stamps.clone()).map(Arc::new))
                 .transpose()?,
             stored,
             slots,

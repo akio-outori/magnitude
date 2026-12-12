@@ -306,6 +306,7 @@ impl EntryTuning for RoutedSelectStreamedTuning {
             land_grid: bank.land_grid.tensor_mut(),
             land_groups: bank.land_groups,
             gate_rows: &mut bank.gate_rows,
+            gate_stamps: &mut bank.gate_stamps,
         }
     }
 

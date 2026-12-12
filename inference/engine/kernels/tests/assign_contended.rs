@@ -229,7 +229,8 @@ fn native_resolve_hpp_matches_contended_dma_physics() {
                     front: &mut front,
                     land_grid: &mut land_grid,
                     land_groups: 1,
-                    gate_rows: &mut zeros(seismic::Element::f32(), &[0, constants::VERIFY_ROWS + 1, h]),
+                    gate_rows: &mut zeros(seismic::Element::f32(), &[0, constants::VERIFY_ROWS, h]),
+                    gate_stamps: &mut zeros(seismic::Element::i32(), &[0, 2]),
                 },
             )
             .unwrap();

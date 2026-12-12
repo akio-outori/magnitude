@@ -169,10 +169,10 @@ impl Look {
     /// ([`Self::post`]): a request's reads are the step's critical path,
     /// and nothing of residency's stands before them.
     pub(super) fn look(&mut self, shared: &Shared, began: Began) -> Vec<Posted> {
+        self.take_gates(shared);
         if !shared.parks.parked() {
             return Vec::new();
         }
-        self.take_gates(shared);
         (0..self.layers.len())
             .filter_map(|layer| {
                 let sequence = self.request(shared, layer)?;

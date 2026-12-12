@@ -814,6 +814,14 @@ pub(crate) struct ResidentGateUp<'d, A> {
     pub dimensions: &'d [(&'static str, Dim)],
 }
 
+/// A streamed route's gate ports ([`StreamedLayer::gate`]): its rows, their
+/// stamps, and their slots (`GF`).
+pub(crate) struct GatePorts {
+    pub rows: NativePort,
+    pub stamps: NativePort,
+    pub slots: Dim,
+}
+
 /// The extents a streamed layer's decode entries take beside its bank's.
 pub(crate) struct DecodeShape<'d> {
     /// `M`: the launch's rows.
@@ -1178,17 +1186,23 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         };
         Ok(DecodeReads { sources, rows: Dim::from(source_rows(true)), tier, records: count, policy })
     }
-    /// The route's gate rows and their slots (`GF`): the bank's, where the
-    /// layer publishes them (`BankTopology::gated`), else an empty port
-    /// of none, of `hidden` columns.
-    pub(crate) fn gate_rows(&mut self, graph: &mut G, hidden: &Dim, constants: &mut Vec<GraphConstant>) -> Result<(NativePort, Dim), GraphError> {
+    /// The route's gate rows, their stamps and their slots (`GF`): the
+    /// bank's, where the layer publishes them (`BankTopology::gated`), else
+    /// empty ports of none, of `hidden` columns.
+    pub(crate) fn gate(&mut self, graph: &mut G, hidden: &Dim, constants: &mut Vec<GraphConstant>) -> Result<GatePorts, GraphError> {
         if self.topology.gated {
-            let port = self.part(graph, BankPart::GateRows)?;
-            return Ok((port, self.numbers.site_slots.clone()));
+            return Ok(GatePorts {
+                rows: self.part(graph, BankPart::GateRows)?,
+                stamps: self.part(graph, BankPart::GateStamps)?,
+                slots: self.numbers.site_slots.clone(),
+            });
         }
-        let rows = Dim::from(magnitude_kernels::constants::VERIFY_ROWS + 1);
-        let empty = GraphConstant::empty_port(graph, Element::f32(), &[Dim::from(0), rows, hidden.clone()], constants)?;
-        Ok((empty, Dim::from(0)))
+        let rows = Dim::from(magnitude_kernels::constants::VERIFY_ROWS);
+        Ok(GatePorts {
+            rows: GraphConstant::empty_port(graph, Element::f32(), &[Dim::from(0), rows, hidden.clone()], constants)?,
+            stamps: GraphConstant::empty_port(graph, Element::i32(), &[Dim::from(0), Dim::from(2)], constants)?,
+            slots: Dim::from(0),
+        })
     }
 
     /// The port of `part` of this layer's bank.
