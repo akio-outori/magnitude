@@ -420,6 +420,11 @@ struct PrefixParticipation {
     /// The most recent cached prefix entry retained (or refreshed) by this
     /// request, tracked in O(1) so `held_entries` never rescans prefix tokens.
     last_retained: Option<u64>,
+    /// Every cached prefix entry this request retained (or refreshed) while
+    /// resident: its checkpoints along its own path, whose state slabs are
+    /// the request's own rows while it lives. Dropping one frees none of
+    /// them ([`Service::owned_entries`]).
+    retained: BTreeSet<u64>,
     prefill_retained: bool,
     terminal_retention: TerminalRetention,
     /// Planned branch points, in prompt order: where this request diverges
@@ -437,6 +442,7 @@ impl PrefixParticipation {
         Self {
             source: None,
             last_retained: None,
+            retained: BTreeSet::new(),
             prefill_retained: false,
             terminal_retention: TerminalRetention::Pending,
             branches,
@@ -1531,7 +1537,10 @@ pub trait MemoryHost {
     /// Evict the retained prefixes worth least while the ledger owes their
     /// cache (`ExecutorDomain::prefix_owed`), settling the slabs after
     /// each: whether any was. A host without a prefix cache retains none.
-    fn evict_owed_prefixes(&mut self) -> bool;
+    /// `beside`: the entries held by live requests the host keeps apart
+    /// from its own (a round's members, moved out of its map while their
+    /// work runs), which no eviction for a debt may take.
+    fn evict_owed_prefixes(&mut self, beside: &BTreeSet<u64>) -> bool;
     /// Evict the single retained prefix worth least (including spared
     /// conversation checkpoints) and settle the freed state slabs: used when
     /// `StateStore` row or recurrent-bank capacity (`ResourceKind::StateRows`
@@ -2063,6 +2072,27 @@ impl<F: ProgramFamily> Service<F> {
             .collect()
     }
 
+    /// The entries whose state slabs live requests' own rows still hold:
+    /// what each resumed from and every checkpoint it retained along its
+    /// path while resident, of the requests in the map and `members`
+    /// (a round's, moved out of it). Dropping one releases no slab, so no
+    /// debt of the prefixes' cache is paid by it.
+    fn owned_entries(&self, members: Option<&BTreeMap<RequestId, Member>>) -> BTreeSet<u64> {
+        self.requests
+            .values()
+            .map(|request| (&request.record, request.state.generation()))
+            .chain(
+                members
+                    .into_iter()
+                    .flat_map(BTreeMap::values)
+                    .map(|member| (&member.record, member.state.generation())),
+            )
+            .filter(|(_, generation)| generation.is_resident() && generation.finish_reason().is_none())
+            .filter_map(|(record, _)| record.prefix.as_ref())
+            .flat_map(|prefix| prefix.source.into_iter().chain(prefix.retained.iter().copied()))
+            .collect()
+    }
+
     /// Whether `peer` is a live, prefix-compatible producer still computing
     /// toward a planned branch point at `through` for `waiter`.
     fn is_prefix_producer(&self, waiter: &Generation, peer: &Request, through: usize) -> bool {
@@ -2235,7 +2265,7 @@ impl<F: ProgramFamily> Service<F> {
                     if submitted || !active.flight.completion().is_complete() {
                         // The round's members end with a fatal error, not
                         // dropped with the round.
-                        if let Err(error) = self.step(None, false) {
+                        if let Err(error) = self.step(None, false, &BTreeSet::new()) {
                             return Err((Some(round.members), error));
                         }
                         unload |= std::mem::take(&mut self.unloaded);
@@ -2251,7 +2281,7 @@ impl<F: ProgramFamily> Service<F> {
                 }
                 Pipeline::Idle(mut bindings) => {
                     let t_step = self.pre_submit.is_some().then(Instant::now);
-                    self.step(Some(&mut bindings), false).map_err(|error| (None, error))?;
+                    self.step(Some(&mut bindings), false, &BTreeSet::new()).map_err(|error| (None, error))?;
                     if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_step) {
                         trace.step_idle += t.elapsed();
                     }
@@ -2298,8 +2328,10 @@ impl<F: ProgramFamily> Service<F> {
     /// where it is a flight's: the timed reading it leaves kept for the
     /// run's end ([`Self::ran`]); an unload is the host's
     /// ([`MemoryHost::unload`]).
-    fn step(&mut self, bindings: Option<&mut StateBindings>, boundary: bool) -> Result<(), RequestError> {
-        let observed = self.observe(bindings, boundary)?;
+    /// `beside`: the entries a live round's members hold, moved out of the
+    /// request map while their work runs ([`Self::held_entries`]).
+    fn step(&mut self, bindings: Option<&mut StateBindings>, boundary: bool, beside: &BTreeSet<u64>) -> Result<(), RequestError> {
+        let observed = self.observe(bindings, boundary, beside)?;
         if observed.reread != Reread::Unread {
             self.reread = observed.reread;
         }
@@ -2336,9 +2368,9 @@ trait MemoryStep: MemoryHost + Sized {
     /// the timed reading the step leaves. This is the owner's own work,
     /// which serves no request: no launch is charged the time it takes
     /// (`ExecutorDomain::owner_worked`).
-    fn observe(&mut self, bindings: Option<&mut StateBindings>, boundary: bool) -> Result<Observed, RequestError> {
+    fn observe(&mut self, bindings: Option<&mut StateBindings>, boundary: bool, beside: &BTreeSet<u64>) -> Result<Observed, RequestError> {
         let began = std::time::Instant::now();
-        let observed = self.observe_memory(bindings, boundary);
+        let observed = self.observe_memory(bindings, boundary, beside);
         let elapsed = began.elapsed();
         if boundary {
             self.domain().boundary_owner_worked(elapsed);
@@ -2368,7 +2400,7 @@ trait MemoryStep: MemoryHost + Sized {
     /// Where no flight holds the bindings, what claims took of the cache is
     /// freed and the bank follows its target at every step: neither reads
     /// the OS.
-    fn observe_memory(&mut self, mut bindings: Option<&mut StateBindings>, boundary: bool) -> Result<Observed, RequestError> {
+    fn observe_memory(&mut self, mut bindings: Option<&mut StateBindings>, boundary: bool, beside: &BTreeSet<u64>) -> Result<Observed, RequestError> {
         // A cut of the expert bank a chain's encoding began beside its
         // running steps (`ExecutorDomain::take_running_release`) is a shrink
         // this owner holds as begun: the advance that finishes it reports
@@ -2427,7 +2459,7 @@ trait MemoryStep: MemoryHost + Sized {
         };
         if let Some(bindings) = bindings {
             let sizing = [BankTier::Bank, BankTier::Host].map(|tier| self.domain().sizing_terms(tier));
-            self.follow_yields(bindings)?;
+            self.follow_yields(bindings, beside)?;
             // `follow_cache_targets` runs only here (in `between_flights`) for
             // external `HostRam` pressure and bank growth targets — never to
             // make room for claims, which reclaim synchronously inside
@@ -2542,9 +2574,9 @@ trait MemoryStep: MemoryHost + Sized {
     /// handed out, never asynchronously on yield; `follow_cache_targets` runs
     /// only in `observe` (`between_flights`) for external `HostRam` pressure
     /// and bank growth.
-    fn follow_yields(&mut self, bindings: &mut StateBindings) -> Result<Yielded, RequestError> {
+    fn follow_yields(&mut self, bindings: &mut StateBindings, beside: &BTreeSet<u64>) -> Result<Yielded, RequestError> {
         let (before, started, wake) = (self.domain().held_bytes(), std::time::Instant::now(), self.completion());
-        let evicted = self.evict_owed_prefixes();
+        let evicted = self.evict_owed_prefixes(beside);
         let yielded = combine_yielded(evicted, self.domain().release_yielded(bindings, wake).map_err(classify_domain_error)?);
         if let Yielded::Released { released, returned } = yielded {
             tracing::info!(
@@ -2735,6 +2767,7 @@ trait MemoryStep: MemoryHost + Sized {
     fn relieve<T>(
         &mut self,
         bindings: &mut StateBindings,
+        beside: &BTreeSet<u64>,
         first: Result<T, DomainError>,
         preempting: bool,
         mut attempt: impl FnMut(&mut Self, &mut StateBindings) -> Result<Result<T, DomainError>, RequestError>,
@@ -2743,7 +2776,7 @@ trait MemoryStep: MemoryHost + Sized {
         let mut exhausted: BTreeSet<magnitude_executor::memory::ledger::EntryId> = BTreeSet::new();
         loop {
             let pending = match &current {
-                Err(DomainError::Capacity(capacity)) => match self.follow_yields(bindings)? {
+                Err(DomainError::Capacity(capacity)) => match self.follow_yields(bindings, beside)? {
                     Yielded::Released { .. } => None,
                     Yielded::Pending => Some(true),
                     Yielded::Nothing => {
@@ -2783,7 +2816,7 @@ trait MemoryStep: MemoryHost + Sized {
                                     // `AtFloor`, loop to plan relief from the
                                     // remaining cache tiers (e.g. `CacheKind::Bank`)
                                     // before giving up.
-                                    match self.follow_yields(bindings)? {
+                                    match self.follow_yields(bindings, beside)? {
                                         Yielded::Released { .. } => None,
                                         Yielded::Pending => Some(true),
                                         Yielded::Nothing => match owed.reclaimed > 0 || !owed.preempt.is_empty() {
@@ -2817,7 +2850,7 @@ impl<H: MemoryHost> MemoryStep for H {}
 /// that drives the domain below the scheduler at each of its own, each of
 /// which is a flight's boundary.
 pub fn between_flights<H: MemoryHost>(host: &mut H, bindings: Option<&mut StateBindings>) -> Result<bool, RequestError> {
-    host.observe(bindings, true).map(|observed| observed.unload)
+    host.observe(bindings, true, &BTreeSet::new()).map(|observed| observed.unload)
 }
 
 /// The one relief of a claim short of memory, for every host: from its
@@ -2831,7 +2864,7 @@ pub fn relieve<H: MemoryHost, T>(
     preempting: bool,
     attempt: impl FnMut(&mut H, &mut StateBindings) -> Result<Result<T, DomainError>, RequestError>,
 ) -> Result<Relieved<T>, RequestError> {
-    host.relieve(bindings, first, preempting, attempt)
+    host.relieve(bindings, &BTreeSet::new(), first, preempting, attempt)
 }
 
 impl<F: ProgramFamily> Service<F> {
@@ -3278,7 +3311,7 @@ impl<F: ProgramFamily> Service<F> {
                 Ok(this.domain.open_state_at(unchained, id, from, rows).map(|encodes| Some((hit, encodes))))
             };
         let first = open(self, bindings).map_err(fatal)?;
-        let relieved = self.relieve(bindings, first, false, open).map_err(fatal)?;
+        let relieved = self.relieve(bindings, &BTreeSet::new(), first, false, open).map_err(fatal)?;
         let (hit, encodes) = match relieved.current {
             Ok(Some(opened)) => opened,
             Ok(None) => return Ok(Residency::Waiting(generation, Wait { at: self.epoch, on: WaitsOn::Chain })),
@@ -3519,7 +3552,8 @@ impl<F: ProgramFamily> Service<F> {
                 current = self.fits(bindings, round, &group_);
             }
         }
-        let Relieved { mut current, mut pending } = self.relieve(bindings, current, true, |this, bindings| Ok(this.fits(bindings, round, &group_)))?;
+        let beside = self.owned_entries(Some(&round.members));
+        let Relieved { mut current, mut pending } = self.relieve(bindings, &beside, current, true, |this, bindings| Ok(this.fits(bindings, round, &group_)))?;
         // A request's state growing short with nothing else to free: the
         // round's other members stand beside it only until they leave the
         // round. They leave it now, ready, so the relief may preempt them,
@@ -3532,7 +3566,7 @@ impl<F: ProgramFamily> Service<F> {
         let others = round.members.keys().copied().filter(|id| !own.contains(id)).collect::<BTreeSet<_>>();
         if growth(&current) && !pending && !others.is_empty() {
             self.withdraw(round, &others);
-            Relieved { current, pending } = self.relieve(bindings, current, true, |this, bindings| Ok(this.fits(bindings, round, &group_)))?;
+            Relieved { current, pending } = self.relieve(bindings, &beside, current, true, |this, bindings| Ok(this.fits(bindings, round, &group_)))?;
         }
         if short(&current) {
             group_ = match group_.split_last() {
@@ -3728,7 +3762,8 @@ impl<F: ProgramFamily> Service<F> {
         let holdings = self.domain().holdings_generation();
         let boundary = !is_head || self.memory().last_read_holdings != Some(holdings);
         let t_step = self.pre_submit.is_some().then(Instant::now);
-        if let Err(error) = self.step(Some(&mut bindings), boundary) {
+        let beside = self.owned_entries(Some(&round.members));
+        if let Err(error) = self.step(Some(&mut bindings), boundary, &beside) {
             return Err((Some(round.members), error));
         }
         if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_step) {
@@ -4128,6 +4163,7 @@ impl<F: ProgramFamily> Service<F> {
                 .and_then(|request| request.record.prefix.as_mut())
             {
                 prefix.last_retained = Some(retained_id);
+                prefix.retained.insert(retained_id);
             }
         }
         if outcome.inserted() {
@@ -4396,6 +4432,7 @@ impl<F: ProgramFamily> Service<F> {
             record.preemption_debt = record.preemption_debt.saturating_add(1);
             if let Some(prefix) = record.prefix.as_mut() {
                 prefix.last_retained = None;
+                prefix.retained.clear();
             }
             // A round parked on memory is discarded with its state: the
             // request replays from its committed history.
@@ -4453,10 +4490,11 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
         );
     }
 
-    fn evict_owed_prefixes(&mut self) -> bool {
-        let held = self.held_entries(None);
+    fn evict_owed_prefixes(&mut self, beside: &BTreeSet<u64>) -> bool {
+        let mut held = self.owned_entries(None);
+        held.extend(beside);
         let mut evicted = false;
-        while self.domain.prefix_owed() > 0 && self.prefix_cache.evict_one(&held) {
+        while self.domain.prefix_owed() > 0 && self.prefix_cache.evict_unheld(&held) {
             self.domain.settle_state();
             evicted = true;
         }
@@ -5080,7 +5118,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let named = service.domain.plan_relief(resource, lacks, Relief::CacheAndRequests(&evictable)).expect("the plan").preempt().to_vec();
         assert_eq!(named, [ids[2]], "the latest admitted, just enough");
         let short = Err(DomainError::Capacity(magnitude_executor::CapacityError::new(resource, lacks, 0)));
-        let relieved = service.relieve(bindings, short, true, |_, _| Ok(Ok(()))).unwrap();
+        let relieved = service.relieve(bindings, &BTreeSet::new(), short, true, |_, _| Ok(Ok(()))).unwrap();
         assert!(relieved.current.is_ok(), "the claim fits once relieved");
         let evicted = |service: &Service<fixtures::TestFamily>, id: RequestId| {
             let request = &service.requests[&id];
@@ -5146,7 +5184,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         assert_eq!(cap_a.available, 0);
         assert_eq!(cap_a.lacks(), one_req_need);
         let relieved = service
-            .relieve(bindings, Err(DomainError::Capacity(cap_a)), true, |_, _| Ok(Ok(())))
+            .relieve(bindings, &BTreeSet::new(), Err(DomainError::Capacity(cap_a)), true, |_, _| Ok(Ok(())))
             .unwrap();
         assert!(relieved.current.is_ok(), "relief runs and succeeds when over is coverable");
         assert!(
@@ -5168,7 +5206,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         assert_eq!(cap_b.available, 0);
         assert_eq!(cap_b.lacks(), huge_over);
         let result = service
-            .relieve::<()>(bindings, Err(DomainError::Capacity(cap_b)), true, |_, _| {
+            .relieve::<()>(bindings, &BTreeSet::new(), Err(DomainError::Capacity(cap_b)), true, |_, _| {
                 panic!("uncoverable over-budget shortfall must not retry")
             })
             .unwrap();
@@ -5202,7 +5240,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         ] {
             let cap = magnitude_executor::CapacityError::new(resource, 167_772_160, 159_055_872);
             let result = service
-                .relieve::<()>(bindings, Err(DomainError::Capacity(cap)), true, |_, _| {
+                .relieve::<()>(bindings, &BTreeSet::new(), Err(DomainError::Capacity(cap)), true, |_, _| {
                     panic!("must not retry {resource:?} when no retained prefix exists")
                 })
                 .unwrap();
@@ -6239,7 +6277,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             Pipeline::InFlight(..) => panic!("fresh owner must start idle"),
         };
         // Initial boundary reads memory and records `last_read_holdings`.
-        let observed = service.observe(Some(&mut bindings), true).unwrap();
+        let observed = service.observe(Some(&mut bindings), true, &BTreeSet::new()).unwrap();
         assert!(!observed.unload);
         let readings_after_target = service.domain.readings_generation();
         assert_eq!(service.memory.last_read_holdings, Some(service.domain.holdings_generation()));
@@ -6248,7 +6286,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         // skips OS/driver `read_memory()` and completes in < 100 µs.
         let started = std::time::Instant::now();
         for _ in 0..100 {
-            let head = service.observe(Some(&mut bindings), false).unwrap();
+            let head = service.observe(Some(&mut bindings), false, &BTreeSet::new()).unwrap();
             assert!(!head.unload);
             assert_eq!(head.reread, Reread::Unread);
         }
