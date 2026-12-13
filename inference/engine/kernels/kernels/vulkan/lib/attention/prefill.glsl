@@ -71,7 +71,7 @@
 #endif
 // An index-list source (the entry's PREFILL_PICKS: its KS > 0). For prefill
 // rows it is one more softmax state per (row, query head) after the key
-// partitions' (`prefill_picks`, a subgroup over the row's picks), which the
+// partitions' (`prefill_picks`, a workgroup's subgroups over runs of the row's picks), which the
 // merge folds in, so every tile publishes partials then. For decode rows its
 // picks are key tiles after the row's visible ones: the entry names the
 // row's PREFILL_PICK_COUNT picks (PREFILL_PICK_ROWS, [M][picks] i32, -1 for
@@ -1237,25 +1237,24 @@ void prefill_attend(attention_history h, prefill_scratch scratch_planes) {
 #ifndef PREFILL_DECODE
 // ---------------------------------------------------------------------------
 // The index-list source (PREFILL_PICKS), after L1 put the queries:
-// workgroup (row, query head pair), a 32-lane subgroup per query head (the
-// pair's second past the last returns, or where it shares a hardware subgroup
-// with the first, runs the first's and stores nothing). Its
-// softmax state over the row's `picks` picks (`selected_rows`, [M][picks] i32, -1 for none; each the kv
-// head's vector of the `selected` plane, [rows][KV][W] A in slabs of
-// `selected_slab_rows` rows, read as key and value) is `picked`'s.
+// workgroup (row, query head), its SEISMIC_SUBGROUPS 32-lane subgroups each
+// walking one contiguous run of the row's `picks` picks (`selected_rows`,
+// [M][picks] i32, -1 for none; each the kv head's vector of the `selected`
+// plane, [rows][KV][W] A in slabs of `selected_slab_rows` rows, read as key
+// and value) to its own softmax state. The runs' states then fold in run
+// order through group memory (the decode merge rule, as partitions fold) into
+// `picked`'s state. A run's walk is a chain of dependent steps, so one subgroup
+// over every pick leaves the device idle; the runs fill it.
 void prefill_picks(prefill_scratch scratch_planes, prefill_picked picked, uint64_t selected_rows, uint picks,
     uint64_t selected, uint64_t selected_slab_rows) {
     const uint W = ATTENTION_W, E = ATTENTION_E, KV = ATTENTION_KV, G = ATTENTION_G;
     const uint64_t rows = SEISMIC_DIM_M;
     const uint64_t padded = prefill_padded(rows);
     const uint64_t row = gl_WorkGroupID.x;
-    const uint paired = gl_WorkGroupID.y * 2u + SEISMIC_SUBGROUP;
-    bool live;
-    if (!seismic_steer(live, paired < KV * G))
-        return;
-    const uint head = live ? paired : paired - 1u;
+    const uint head = gl_WorkGroupID.y;
     const uint kv_head = head / G;
     const uint lane = SEISMIC_LANE;
+    const uint run = SEISMIC_SUBGROUP, runs = SEISMIC_SUBGROUPS;
     const float scale = element_word_f32(SEISMIC_PARAM_SCALE) * ATTENTION_LOG2E;
     const uint64_t query_row = (uint64_t(kv_head) * padded + row) * G + head % G;
     const uint64_t query = query_row * W + lane * E;
@@ -1266,9 +1265,11 @@ void prefill_picks(prefill_scratch scratch_planes, prefill_picked picked, uint64
         accumulated[i] = 0.0;
     }
     const uint64_t head_bytes = uint64_t(W) * ELEMENT_BYTES(ACTIVATION_A);
+    const uint per = (picks + runs - 1u) / runs;
+    const uint first = min(run * per, picks), last = min(first + per, picks);
     float maximum = -ATTENTION_INF;
     float denominator = 0.0;
-    for (uint pick = 0u; pick < picks; ++pick) {
+    for (uint pick = first; pick < last; ++pick) {
         const int index = element_i32_at(selected_rows + (row * picks + pick) * 4ul);
         if (index < 0)
             continue;
@@ -1288,14 +1289,40 @@ void prefill_picks(prefill_scratch scratch_planes, prefill_picked picked, uint64
             accumulated[i] = seismic_fma_rn(accumulated[i], carry, weight * x[i]);
         maximum = next;
     }
-    if (!live)
+    // Group memory: each run's (maximum, denominator), then its W columns.
+    const uint states = 2u * runs;
+    if (lane == 0u) {
+        seismic_shared_f32[2u * run] = maximum;
+        seismic_shared_f32[2u * run + 1u] = denominator;
+    }
+    [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i)
+        seismic_shared_f32[states + run * W + lane * E + i] = accumulated[i];
+    barrier();
+    if (run != 0u)
         return;
+    float folded = -ATTENTION_INF;
+    for (uint r = 0u; r < runs; ++r)
+        folded = max(folded, seismic_shared_f32[2u * r]);
+    // No run read a pick: the empty state, as one walk over none leaves it.
+    float total = 0.0;
+    float out_[ATTENTION_E];
+    [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i)
+        out_[i] = 0.0;
+    if (folded != -ATTENTION_INF) {
+        for (uint r = 0u; r < runs; ++r) {
+            const float own = seismic_shared_f32[2u * r];
+            const float factor = exp2(own - folded);
+            total = seismic_fma_rn(seismic_shared_f32[2u * r + 1u], factor, total);
+            [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i)
+                out_[i] = seismic_fma_rn(seismic_shared_f32[states + r * W + lane * E + i], factor, out_[i]);
+        }
+    }
     const uint64_t state = row * KV * G + head;
     [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i)
-        element_f32_put(picked.partials + (state * W + lane * E + i) * 4ul, accumulated[i]);
+        element_f32_put(picked.partials + (state * W + lane * E + i) * 4ul, out_[i]);
     if (lane == 0u) {
-        element_f32_put(picked.statistics + state * 8ul, maximum);
-        element_f32_put(picked.statistics + state * 8ul + 4ul, denominator);
+        element_f32_put(picked.statistics + state * 8ul, folded);
+        element_f32_put(picked.statistics + state * 8ul + 4ul, total);
     }
 }
 
