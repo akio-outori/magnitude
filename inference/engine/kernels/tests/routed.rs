@@ -10816,6 +10816,8 @@ fn padding_rows_past_step_rows_emit_zero_misses_and_mask_sources() {
             ints(&[ring], &vec![0; ring]),
             ints(&[3], &[7; 3]),
             Input::I32(LANDING),
+            floats(&[0, constants::VERIFY_ROWS as usize, hu], &[]),
+            ints(&[0, 2], &[]),
         ];
         let bindings = [("NW", DType::F32), ("RNW", DType::F32), ("RW", DType::F32), ("A", DType::BF16)];
         let outcome = interpret(crate::common::kernels(), "routed_select_streamed", &bindings, inputs);
@@ -11266,6 +11268,8 @@ fn a_streamed_route_keys_every_expert_as_it_ranks_them() {
                     ints(&[constants::HINT_ENTRY(choices) as usize], &vec![0; constants::HINT_ENTRY(choices) as usize]),
                     ints(&[3], &[0; 3]),
                     Input::I32(LANDING),
+                    floats(&[0, constants::VERIFY_ROWS as usize, hu], &[]),
+                    ints(&[0, 2], &[]),
                 ];
                 let bindings = [("NW", DType::F32), ("RNW", DType::F32), ("RW", DType::F32), ("A", DType::BF16)];
                 let outcome = interpret(crate::common::kernels(), "routed_select_streamed", &bindings, inputs);
@@ -11470,6 +11474,8 @@ fn reference_select_resolve(
         ints(&[ring], &vec![0; ring]),
         ints(&[3], &[0; 3]),
         Input::I32(LANDING),
+        floats(&[0, constants::VERIFY_ROWS as usize, hu], &[]),
+        ints(&[0, 2], &[]),
     ];
     let bindings = [("NW", DType::F32), ("RNW", DType::F32), ("RW", DType::F32), ("A", DType::BF16)];
     let outcome = interpret(crate::common::kernels(), "routed_select_streamed", &bindings, inputs);
