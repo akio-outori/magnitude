@@ -743,7 +743,7 @@ projection routed for vulkan:
     params (SIMDGROUPS in [2, 4, 8] default greatest where SIMDGROUPS * 32 <= device.max_group_threads and (SIMDGROUPS == 2 or ceil_div(most(W, N), SIMDGROUPS) * (K + SHARED) >= 2 * device.units) for choice | summed,
         ROWS in [1, 2, 4] default 1 for choice | summed,
         form GATHERED in [0, 1] default 1 for choice | summed,
-        arithmetic LANES in [16, 32] default 16 for choice,
+        arithmetic LANES in [8, 16, 32] default 16 for choice,
         arithmetic LANES in [8, 16, 32] default least where LANES == 32 or most(W, WIDTH) / (32 * LANES) <= 4 reference 32 for summed,
         TILE_M in [32, 64, 128] default 32 for grouped, TILE_N in [128, 64] default 128 for grouped,
         SUB_M in [32, 64] default 32 for grouped, SUB_N in [32, 64] default 32 for grouped)

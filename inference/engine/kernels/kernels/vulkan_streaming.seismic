@@ -143,7 +143,9 @@ native routed_site_request for vulkan from "vulkan/routed_site_request.comp":
 # Vulkan: `routed_down`'s projection in the `choice` form
 # (`lib/routed/down.glsl`), each choice in its own workgroups publishing its
 # projection: nothing sums across choices here, so the K projections of a row
-# need not run in turn as `summed` runs them.
+# need not run in turn as `summed` runs them. Its LANES follow `routed_down`'s
+# (a streamed layer carries a resident layer's bits), so `choice` admits the
+# 8 that `summed` admits.
 native routed_down_project for vulkan from "vulkan/routed_down_project.comp":
     static (H, K, F)
     records (expert_down, tier_down)
