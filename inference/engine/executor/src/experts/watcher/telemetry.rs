@@ -3946,7 +3946,7 @@ impl Telemetry {
             Source::Ahead(_) => {
                 costs.front.reads += 1;
             }
-            Source::Token | Source::CrossPass => {}
+            Source::Token | Source::CrossPass | Source::Gate => {}
             Source::Exact => unreachable!("no read ahead is an exact request's"),
         }
     }

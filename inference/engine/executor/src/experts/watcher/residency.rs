@@ -78,6 +78,9 @@ pub(super) struct Residency {
     /// events, and consumed by both Path 1 (`Prefetch`) and Path 0 (`LinkMover`).
     pub(super) ledger: Ledger,
     pub(super) inbox: Receiver<Told>,
+    /// The gate's predictions (`experts::gate`), where it runs
+    /// (`Watcher::start_gate`).
+    pub(super) gated: Option<Receiver<crate::experts::gate::Gated>>,
     pub(super) prefetch: Prefetch,
     pub(super) scratch: Scratch,
     /// Unified Path 0 (`RAM -> VRAM`) link mover: write-backs, `NameLedger`-driven
@@ -653,8 +656,9 @@ impl Residency {
             self.prefetch.cancel_cover();
         } else {
             let told = self.learn_told();
+            let gated = self.admit_gated();
             let reads_finished = self.prefetch.take_reads_finished();
-            turn.changed |= told || reads_finished;
+            turn.changed |= told || gated || reads_finished;
             if turn.changed {
                 if !self.core.directory.tier_complete() {
                     self.prefetch.drive(&mut self.core, &mut self.ledger, &self.shared);
@@ -738,6 +742,7 @@ impl Residency {
         let raw = self.prefetch.read_rings_raw(&self.core);
         let told = self.learn_told();
         let read = self.prefetch.resolve_rings(&self.core, &mut self.ledger, shared, raw, told);
+        freed |= self.admit_gated();
         if let Some(latest) = read.latest {
             if latest > self.prefetch.reached() {
                 self.advance_retired(latest);
@@ -780,6 +785,15 @@ impl Residency {
             )
         });
         finished || link_progressed
+    }
+
+    /// Admit the gate's predictions waiting (`Prefetch::admit_gated`),
+    /// whichever of the request service and residency's turn runs first:
+    /// true when any was admitted.
+    fn admit_gated(&mut self) -> bool {
+        let Some(gated) = &self.gated else { return false };
+        let gated: Vec<_> = gated.try_iter().collect();
+        !gated.is_empty() && self.prefetch.admit_gated(&self.core, &mut self.ledger, &self.shared, gated)
     }
 
     pub(super) fn advance(&mut self, progress: Point) {

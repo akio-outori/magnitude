@@ -66,7 +66,6 @@ struct Watched {
     policy: Words,
     experts: usize,
     stack: usize,
-    gate: Option<Arc<crate::experts::gate::GateRows>>,
 }
 
 /// The request service's look at the device's decode requests, taken
@@ -80,9 +79,6 @@ pub(super) struct Look {
     inbound: Arc<InboundTable>,
     /// Per layer, the last request taken.
     served: Vec<Step>,
-    /// Per layer, the last step whose gate rows were taken.
-    gated: Vec<Step>,
-    gate_dump: Option<crate::experts::gate::GateDump>,
 }
 
 /// A request the look took ([`Look::look`]): its step and layer, when it
@@ -132,7 +128,6 @@ impl Look {
                     policy: layer.policy.clone(),
                     experts: layer.experts,
                     stack: layer.stack,
-                    gate: layer.gate.clone(),
                 })
                 .collect(),
             words: core.extents.words,
@@ -140,8 +135,6 @@ impl Look {
             staging,
             inbound: core.directory.inbound(),
             served: vec![0; core.layers.len()],
-            gated: vec![0; core.layers.len()],
-            gate_dump: crate::experts::gate::GateDump::from_env(),
         }
     }
 
@@ -169,7 +162,6 @@ impl Look {
     /// ([`Self::post`]): a request's reads are the step's critical path,
     /// and nothing of residency's stands before them.
     pub(super) fn look(&mut self, shared: &Shared, began: Began) -> Vec<Posted> {
-        self.take_gates(shared);
         if !shared.parks.parked() {
             return Vec::new();
         }
@@ -181,22 +173,6 @@ impl Look {
                 Some(posted)
             })
             .collect()
-    }
-
-    /// Each layer's gate rows of every live step not yet taken, where the
-    /// device has published them (`GateRows::published`).
-    fn take_gates(&mut self, shared: &Shared) {
-        let live = shared.steps.live();
-        for (layer, watched) in self.layers.iter().enumerate() {
-            let Some(gate) = &watched.gate else { continue };
-            for step in live.start.max(self.gated[layer] + 1)..live.end {
-                let Some(published) = gate.published(step) else { continue };
-                self.gated[layer] = step;
-                if let Some(dump) = &mut self.gate_dump {
-                    dump.record(layer, &published, gate.hidden());
-                }
-            }
-        }
     }
 
     /// Take step `sequence`'s request at `layer` and post a read of each

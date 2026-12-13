@@ -1247,6 +1247,9 @@ fn import_target(
         planned = sized_planned;
         head_upload_reserve = reserve;
     }
+    target
+        .start_gate(&manifest.definition, package.target())
+        .map_err(|error| LoadError::Internal { reason: format!("the expert gate: {error}") })?;
     programs.release_target_imports(
         execution_plan.load(),
         ReloadableComponents {

@@ -509,6 +509,7 @@ impl Fate {
             Source::Ahead(row) => usize::from(row.index),
             Source::Token => crate::experts::DEPTHS,
             Source::CrossPass => crate::experts::DEPTHS + 1,
+            Source::Gate => crate::experts::DEPTHS + 2,
             Source::Exact => unreachable!("no ring names an exact request"),
         };
         let packed = (free as i64) << 32 | (self as i64) << 16 | (lead as i64) << 8 | i64::from(rank);
@@ -1477,6 +1478,35 @@ impl Prefetch {
         RingsRead { named, latest, any, told }
     }
 
+    /// Admit the gate's predictions (`experts::gate::Gated`) into
+    /// `ledger`: each target's experts, ranked per row, for the step whose
+    /// rows an earlier layer published ([`Source::Gate`]), a name the device
+    /// has already reached the target of passed. Host-side names, so they
+    /// are admitted whether or not the device's words are in place. True
+    /// when any was admitted.
+    pub(super) fn admit_gated(&mut self, core: &Core, ledger: &mut Ledger, shared: &Arc<Shared>, gated: Vec<crate::experts::gate::Gated>) -> bool {
+        let (layers, selected, reached) = (core.layers.len(), core.extents.selected, self.reached());
+        let mut admitted = false;
+        for crate::experts::gate::Gated { step, from, target, ranked, experts } in gated {
+            assert!(ranked <= selected, "a gate ranks {ranked} experts of a layer that selects {selected}");
+            if shared.steps.ended(step) {
+                continue;
+            }
+            let from = shared.steps.at(step, from, layers);
+            let names = experts
+                .chunks(ranked)
+                .flat_map(|row| row.iter().enumerate())
+                .map(|(rank, &expert)| RingName {
+                    expert,
+                    name: Name { source: Source::Gate, when: When::Step(step), rank: rank as u8, from, candidate: false, lineage: None },
+                })
+                .collect();
+            self.admit(core, ledger, shared, target, names, &|target, step| shared.steps.at(step, target, layers).point <= reached);
+            admitted = true;
+        }
+        admitted
+    }
+
     /// Admit `named` from `resolve_rings` into `ledger` and run `pass` while
     /// traffic is held or a resize is pending/waiting, without issuing any new
     /// speculative Drive reads.
@@ -1489,7 +1519,7 @@ impl Prefetch {
         served: &[Step],
     ) {
         for (target, names) in named {
-            self.admit(core, ledger, shared, target, names, served);
+            self.admit(core, ledger, shared, target, names, &|target, step| served[target] >= step);
         }
         if any || told {
             self.pass(core, ledger, shared, None);
@@ -1508,7 +1538,7 @@ impl Prefetch {
         served: &[Step],
     ) -> bool {
         for (target, names) in named {
-            self.admit(core, ledger, shared, target, names, served);
+            self.admit(core, ledger, shared, target, names, &|target, step| served[target] >= step);
         }
         if any || told || freed {
             if !core.directory.tier_complete() {
@@ -1610,7 +1640,7 @@ impl Prefetch {
     /// candidate an exact row's hint newly published counts with its step,
     /// with whether its probability reached the read-ahead break-even
     /// (`Telemetry::hints_named`).
-    fn admit(&mut self, core: &Core, ledger: &mut Ledger, shared: &Arc<Shared>, target: usize, names: Vec<RingName>, served: &[Step]) {
+    fn admit(&mut self, core: &Core, ledger: &mut Ledger, shared: &Arc<Shared>, target: usize, names: Vec<RingName>, passed: &dyn Fn(usize, Step) -> bool) {
         let recording = seismic_io::timeline::recording();
         let note = |fate: Fate, expert: usize, name: &Name| {
             if recording {
@@ -1621,7 +1651,7 @@ impl Prefetch {
         let now = Instant::now();
         for RingName { expert, name } in names {
             if let When::Step(step) = name.when {
-                if served[target] >= step || shared.steps.ended(step) {
+                if passed(target, step) || shared.steps.ended(step) {
                     note(Fate::Passed, expert, &name);
                     continue;
                 }

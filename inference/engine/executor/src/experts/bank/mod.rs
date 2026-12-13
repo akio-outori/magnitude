@@ -883,6 +883,22 @@ impl ExpertBank {
         self.watcher.shared().block_sampled(sequence, layer, spans, marks);
     }
 
+    /// Read ahead by gate where the plan does (`ExpertBankPlan::gated`):
+    /// each streamed layer's published rows ranked by the next layer's
+    /// router, `definition`'s, read from `artifact` (`experts::gate`).
+    pub fn start_gate(
+        &self,
+        definition: &magnitude_family_contracts::ModelDefinition,
+        artifact: &magnitude_artifacts::gguf::GgufArtifact,
+    ) -> Result<(), String> {
+        if !self.plan.gated() {
+            return Ok(());
+        }
+        let routers = crate::experts::gate::routers(&self.plan, definition, artifact)?;
+        let selected = usize::try_from(self.plan.selected()).map_err(|_| "selected experts exceed the host")?;
+        self.watcher.start_gate(routers, 1..=1, selected)
+    }
+
     /// The bank's index of the streamed routed layer of `scope`.
     pub(crate) fn streamed_layer(&self, scope: WeightScope) -> Result<usize, String> {
         self.layer(scope).map(|(index, _)| index)
