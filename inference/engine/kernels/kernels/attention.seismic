@@ -1151,7 +1151,7 @@ native attention_prefill for cuda from "cuda/attention_prefill.cu":
 # tokens x G query heads, kv head, key partition), a head wider than 256 in
 # 256-column chunks; L3 merges split tiles. An index-list source (KS > 0) is
 # the state after the key partitions' (`attention_prefill_picks`,
-# a subgroup over the row's picks), which the merge folds in. In either form
+# 8 subgroups a (row, head), each over a run of the row's picks, folded in run order), which the merge folds in. In either form
 # the output rotary (RO = 1, which the `where` holds to P > 0) is its own
 # launch over the published rows. Each form's parameters stay at their
 # defaults in the other, SLICES at its default in both.
@@ -1200,8 +1200,9 @@ native attention_prefill for vulkan from "vulkan/attention_prefill.comp":
             threadgroups (1, 1, 1)
             threads_per_threadgroup (64, 1, 1)
     launch attention_prefill_picks when KS > 0:
-        threadgroups (M, ceil_div(KV * G, 2), 1)
-        threads_per_threadgroup (64, 1, 1)
+        threadgroups (M, KV * G, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (8 * 2 * 4 + 8 * (2 * P + S) * 4)
     launch attention_prefill_merge when MATRIX == 1 and (SPLIT_GROUPS > ceil_div(M, ROWS / G) * KV or KS > 0):
         threadgroups (ceil_div(M, ROWS / G), KV * G, 1)
         threads_per_threadgroup ((2 * P + S), 1, 1)
