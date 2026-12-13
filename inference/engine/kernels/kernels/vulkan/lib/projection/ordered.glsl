@@ -24,9 +24,16 @@
 void projection_single_ordered_gemv() {
     packets_stage_tables();
     const uint g = PROJECTION_GROUP(gl_WorkGroupID.z);
-    projection_ordered_gemv(PACKETS_W0, PROJECTION_ORDERED_PUBLISH, uint(SEISMIC_CONST_VERIFY_ROWS), projected_input(g), projected_output(g),
-        projected_weight(g), PROJECTION_ORDERED_PUB_OUT, PROJECTION_ORDERED_PUB_S0, PROJECTION_ORDERED_PUB_S1,
-        gl_WorkGroupID.x == 0u, PROJECTION_M, PROJECTION_N, PROJECTION_K, gl_WorkGroupID.x);
+    // One row (a plain decode step) runs a copy bound to one row, the
+    // others none of its per-row work; each row's order is the same.
+    if (PROJECTION_M == 1u)
+        projection_ordered_gemv(PACKETS_W0, PROJECTION_ORDERED_PUBLISH, 1u, projected_input(g), projected_output(g),
+            projected_weight(g), PROJECTION_ORDERED_PUB_OUT, PROJECTION_ORDERED_PUB_S0, PROJECTION_ORDERED_PUB_S1,
+            gl_WorkGroupID.x == 0u, 1u, PROJECTION_N, PROJECTION_K, gl_WorkGroupID.x);
+    else
+        projection_ordered_gemv(PACKETS_W0, PROJECTION_ORDERED_PUBLISH, uint(SEISMIC_CONST_VERIFY_ROWS), projected_input(g), projected_output(g),
+            projected_weight(g), PROJECTION_ORDERED_PUB_OUT, PROJECTION_ORDERED_PUB_S0, PROJECTION_ORDERED_PUB_S1,
+            gl_WorkGroupID.x == 0u, PROJECTION_M, PROJECTION_N, PROJECTION_K, gl_WorkGroupID.x);
     if (gl_WorkGroupID.x == 0u) {
         PROJECTION_ORDERED_FIRST_TILE()
     }
