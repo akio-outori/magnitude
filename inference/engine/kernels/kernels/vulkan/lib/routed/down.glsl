@@ -6,7 +6,7 @@
 // or a host tier record read in place; none for a choice with no record,
 // `routed_decode_source`). Every lane of a lane group (a whole
 // subgroup) receives each channel's total; where the includer publishes them
-// (`routed_down_project`), `routed_down_publish` writes every choice's
+// (`routed_down_project`), `routed_down_publish` writes one choice's
 // projection in A through ROUTED_PROJECTED_PUT(m, k, n, value).
 #define KERNEL_W0 SEISMIC_EXPERT_DOWN
 #include "../core/activation.glsl"
@@ -65,31 +65,32 @@ void routed_down_choice(const uint64_t m, const uint64_t k, const uint tile, out
 #endif
 
 #ifdef ROUTED_PROJECTED_PUT
-// Workgroup (x, m)'s projections of every choice, each channel's by one lane.
+// Workgroup (x, y)'s projection of choice y = (m, k), each channel's by one
+// lane: every choice in its own workgroups (the `choice` form), so a row's K
+// projections run side by side rather than one after another in each tile.
 void routed_down_publish() {
     const uint tile = gl_WorkGroupID.x;
-    const uint64_t m = gl_WorkGroupID.y;
+    uint64_t m, k;
+    seismic_split(gl_WorkGroupID.y, SEISMIC_DIM_K, m, k);
     const uint hidden = uint(SEISMIC_DIM_H);
     const uint first = projection_gemv_first_row(DOWN_R, DOWN_LANES, tile);
+    const slab_source src = routed_decode_source(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), ROUTED_SOURCE_ROWS,
+        SEISMIC_SOURCES_STRIDE_0, SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, m, k,
+        element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES)
+            + (m * SEISMIC_ROUTES_STRIDE_0 + k * SEISMIC_ROUTES_STRIDE_1) * 4ul));
+    if (!ROUTED_CHOICE_ACTIVE(uint(m * SEISMIC_DIM_K + k), src))
+        return;
     float totals[PROJECTION_GEMV_SUMS];
-    for (uint64_t k = 0ul; k < SEISMIC_DIM_K; ++k) {
-        const slab_source src = routed_decode_source(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), ROUTED_SOURCE_ROWS,
-            SEISMIC_SOURCES_STRIDE_0, SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, m, k,
-            element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES)
-                + (m * SEISMIC_ROUTES_STRIDE_0 + k * SEISMIC_ROUTES_STRIDE_1) * 4ul));
-        if (!ROUTED_CHOICE_ACTIVE(uint(m * SEISMIC_DIM_K + k), src))
-            continue;
-        if (ROUTED_DOWN_MODE == 1 && src.code < 0) {
-            [[unroll]] for (uint sum = 0u; sum < PROJECTION_GEMV_SUMS; ++sum)
-                totals[sum] = 0.0;
-        } else {
-            routed_down_choice(m, k, tile, totals);
-        }
-        [[unroll]] for (uint r = 0u; r < PROJECTION_GEMV_MAX_R; ++r) {
-            const uint n = first + r;
-            if (r < DOWN_R && n < hidden && SEISMIC_LANE % DOWN_LANES == r)
-                ROUTED_PROJECTED_PUT(m, k, uint64_t(n), totals[r * PROJECTION_GEMV_MAX_M]);
-        }
+    if (ROUTED_DOWN_MODE == 1 && src.code < 0) {
+        [[unroll]] for (uint sum = 0u; sum < PROJECTION_GEMV_SUMS; ++sum)
+            totals[sum] = 0.0;
+    } else {
+        routed_down_choice(m, k, tile, totals);
+    }
+    [[unroll]] for (uint r = 0u; r < PROJECTION_GEMV_MAX_R; ++r) {
+        const uint n = first + r;
+        if (r < DOWN_R && n < hidden && SEISMIC_LANE % DOWN_LANES == r)
+            ROUTED_PROJECTED_PUT(m, k, uint64_t(n), totals[r * PROJECTION_GEMV_MAX_M]);
     }
 }
 
