@@ -827,9 +827,10 @@ native attention_decode for cuda from "cuda/attention_decode.cu":
 # 32-key tiles sit at fixed positions of each row's key sequence, each
 # partition taking a contiguous run of them. Shared bytes: the prefill's, then the
 # query tile [16 * SIMDS][W + 8] f16 and its rows' factors [16 * SIMDS] F32.
-# A group whose prepared queries alone, G * W * 2 bytes, exceed the 32768
-# shared bytes, which no tile can hold, takes them from the prefill's L1
-# instead (`attention_decode_prepare`: queries and fresh rows into f16
+# A group whose prepared queries alone, G * W * 2 bytes, exceed the group
+# memory, which no tile can hold, or whose staged query tile does not fit
+# beside the key tile (STAGED: W = 512 at G = 64, DeepSeek V4.1's, needs
+# 91,904 bytes), takes them from the prefill's L1 instead (`attention_decode_prepare`: queries and fresh rows into f16
 # scratch, the queries' factors into F32 scratch, the K/V append), so its whole
 # group still shares each staged key tile; every group that fits keeps its
 # launches and tuning space. The matrix form holds the extended forms as the
@@ -851,21 +852,23 @@ native attention_decode for vulkan from "vulkan/attention_decode.comp":
     static (KV, G, P, S, I, U, F, NQ, N, NV, SK, RA, RT, RO, VK, KR, AB, KS)
     params (arithmetic SPAN in [32, 64, 128, 256] default 32, arithmetic PARTS in [16, 8, 32, 64, 128, 256, 512] default least where KV * PARTS >= 2 * device.units or PARTS == 512,
         arithmetic SIMDS in [4, 8, 1, 2] default 4, arithmetic SLICES in [1, 2, 4, 8] default greatest where SLICES == 1 or (G % SLICES == 0 and 4 % SLICES == 0 and (G / SLICES) * (2 * P + S) >= 256),
-        arithmetic form MATRIX in [0, 1] default 0, arithmetic GROUPS in [1, 2, 4, 8, 16, 32, 64] default 1)
-    where KR <= 1 and NQ <= 1 and RA <= 1 and RT <= 1 and RO <= 1 and VK <= 1 and G % GROUPS == 0 and (GROUPS == 1 or (MATRIX == 0 and G * (2 * P + S) * 2 > device.shared_bytes_per_group)) and (RA == 0 or (2 * P + S) % 64 == 0 or (2 * P + S) == 32) and (RO == 0 or (P > 0 and I == 0 and U == 0)) and SK <= 1 and (I == 0 or I == (2 * P + S)) and (U == 0 or U == 1 or U == (2 * P + S)) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S) % 32 == 0 and P % ((2 * P + S) / 32) == 0 and (G / GROUPS) % SLICES == 0 and SIMDS % SLICES == 0 and (SIMDS >= 4 or (MATRIX == 1 and SIMDS >= 2)) and (MATRIX == 1 or SIMDS * (G / GROUPS / SLICES) * 8 + max(SIMDS, ceil_div(G / GROUPS, 2)) * (2 * P + S) * 4 <= device.shared_bytes_per_group) and (MATRIX == 0 or (SLICES == 1 and SPAN == 32 and G <= SIMDS * 16 and ((2 * P + S) <= 64 or (2 * P + S) % 64 == 0) and ((2 * P + S) <= 256 or (2 * P + S) % 256 == 0) and 64 * (min((2 * P + S), 256) + 8) + SIMDS * 2048 <= device.shared_bytes_per_group and (G * (2 * P + S) * 2 > device.shared_bytes_per_group or 64 * (min((2 * P + S), 256) + 8) + SIMDS * 2048 + SIMDS * 16 * ((2 * P + S) + 8) * 2 + SIMDS * 16 * 4 <= device.shared_bytes_per_group))) and (AB == 0 or MATRIX == 0)
+        arithmetic form MATRIX in [0, 1] default least where MATRIX == 1 or AB == 1 or G * (2 * P + S) * 2 > device.shared_bytes_per_group or SIMDS * (G / SLICES) * 8 + max(SIMDS, ceil_div(G, 2)) * (2 * P + S) * 4 <= device.shared_bytes_per_group, arithmetic GROUPS in [1, 2, 4, 8, 16, 32, 64] default 1)
+    let STAGED = 64 * (min((2 * P + S), 256) + 8) + SIMDS * 2048 + SIMDS * 16 * ((2 * P + S) + 8) * 2 + SIMDS * 16 * 4
+    let PREPARED = max(min(1, G * (2 * P + S) * 2 / (device.shared_bytes_per_group + 1)), min(1, STAGED / (device.shared_bytes_per_group + 1)))
+    where KR <= 1 and NQ <= 1 and RA <= 1 and RT <= 1 and RO <= 1 and VK <= 1 and G % GROUPS == 0 and (GROUPS == 1 or (MATRIX == 0 and G * (2 * P + S) * 2 > device.shared_bytes_per_group)) and (RA == 0 or (2 * P + S) % 64 == 0 or (2 * P + S) == 32) and (RO == 0 or (P > 0 and I == 0 and U == 0)) and SK <= 1 and (I == 0 or I == (2 * P + S)) and (U == 0 or U == 1 or U == (2 * P + S)) and (I == 0 or U == 0) and F <= 1 and N <= 1 and NV <= 1 and (2 * P + S) % 32 == 0 and P % ((2 * P + S) / 32) == 0 and (G / GROUPS) % SLICES == 0 and SIMDS % SLICES == 0 and (SIMDS >= 4 or (MATRIX == 1 and SIMDS >= 2)) and (MATRIX == 1 or SIMDS * (G / GROUPS / SLICES) * 8 + max(SIMDS, ceil_div(G / GROUPS, 2)) * (2 * P + S) * 4 <= device.shared_bytes_per_group) and (MATRIX == 0 or (SLICES == 1 and SPAN == 32 and G <= SIMDS * 16 and ((2 * P + S) <= 64 or (2 * P + S) % 64 == 0) and ((2 * P + S) <= 256 or (2 * P + S) % 256 == 0) and 64 * (min((2 * P + S), 256) + 8) + SIMDS * 2048 <= device.shared_bytes_per_group)) and (AB == 0 or MATRIX == 0)
     scratch partials bytes (M * KV * G * PARTS * (2 * P + S) * 4)
     scratch statistics bytes (M * KV * G * PARTS * 8)
-    scratch queries bytes ((ceil_div(M, max(1, SIMDS * 16 / G)) * max(1, SIMDS * 16 / G) * KV * G + SIMDS * 16) * (2 * P + S) * 2) when MATRIX == 1 and G * (2 * P + S) * 2 > FLOOR_SHARED_BYTES
-    scratch keys bytes (M * KV * (2 * P + S) * 2) when MATRIX == 1 and G * (2 * P + S) * 2 > FLOOR_SHARED_BYTES
-    scratch query_factors bytes ((ceil_div(M, max(1, SIMDS * 16 / G)) * max(1, SIMDS * 16 / G) * KV * G + SIMDS * 16) * 4) when MATRIX == 1 and G * (2 * P + S) * 2 > FLOOR_SHARED_BYTES
-    scratch values bytes (M * KV * (2 * P + S) * 2) when MATRIX == 1 and G * (2 * P + S) * 2 > FLOOR_SHARED_BYTES
-    launch attention_decode_prepare when MATRIX == 1 and G * (2 * P + S) * 2 > device.shared_bytes_per_group:
+    scratch queries bytes ((ceil_div(M, max(1, SIMDS * 16 / G)) * max(1, SIMDS * 16 / G) * KV * G + SIMDS * 16) * (2 * P + S) * 2) when MATRIX == 1 and (G * (2 * P + S) * 2 > FLOOR_SHARED_BYTES or STAGED > FLOOR_SHARED_BYTES)
+    scratch keys bytes (M * KV * (2 * P + S) * 2) when MATRIX == 1 and (G * (2 * P + S) * 2 > FLOOR_SHARED_BYTES or STAGED > FLOOR_SHARED_BYTES)
+    scratch query_factors bytes ((ceil_div(M, max(1, SIMDS * 16 / G)) * max(1, SIMDS * 16 / G) * KV * G + SIMDS * 16) * 4) when MATRIX == 1 and (G * (2 * P + S) * 2 > FLOOR_SHARED_BYTES or STAGED > FLOOR_SHARED_BYTES)
+    scratch values bytes (M * KV * (2 * P + S) * 2) when MATRIX == 1 and (G * (2 * P + S) * 2 > FLOOR_SHARED_BYTES or STAGED > FLOOR_SHARED_BYTES)
+    launch attention_decode_prepare when MATRIX == 1 and PREPARED == 1:
         threadgroups (ceil_div(KV * (G + 1), 8), ceil_div(M, max(1, SIMDS * 16 / G)) * max(1, SIMDS * 16 / G), 1)
         threads_per_threadgroup (256, 1, 1)
     launch attention_decode_partial:
         threadgroups (KV * GROUPS, PARTS, (1 - MATRIX) * M + MATRIX * ceil_div(M, max(1, SIMDS * 16 / G)))
         threads_per_threadgroup (SIMDS * 32, 1, 1)
-        shared_bytes ((1 - MATRIX) * (SIMDS * (G / GROUPS / SLICES) * 8 + max(SIMDS, ceil_div(G / GROUPS, 2)) * (2 * P + S) * 4) + MATRIX * (64 * (min((2 * P + S), 256) + 8) + SIMDS * 2048 + (1 - min(1, G * (2 * P + S) * 2 / (device.shared_bytes_per_group + 1))) * SIMDS * 16 * (((2 * P + S) + 8) * 2 + 4)))
+        shared_bytes ((1 - MATRIX) * (SIMDS * (G / GROUPS / SLICES) * 8 + max(SIMDS, ceil_div(G / GROUPS, 2)) * (2 * P + S) * 4) + MATRIX * (64 * (min((2 * P + S), 256) + 8) + SIMDS * 2048 + (1 - PREPARED) * SIMDS * 16 * (((2 * P + S) + 8) * 2 + 4)))
     launch attention_decode_merge:
         threadgroups (ceil_div(KV * G, (1 + (2 * P + S) / 32 % 2)), M, 1)
         threads_per_threadgroup ((2 * P + S) * (1 + (2 * P + S) / 32 % 2), 1, 1)
