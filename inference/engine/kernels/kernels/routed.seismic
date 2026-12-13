@@ -2711,8 +2711,11 @@ fn routed_route_streamed[M, H, PT, NM, E, K, S, ES, FW, FLIGHT, RING, P, GM, TM,
 # Decode selection of a streamed layer of the general form: `routed_select`'s
 # ports and results, bit for bit, then `resolve` (a layer whose POLICY_WHOLE
 # word is set resolves only its hits, and reads the experts its front rows skip
-# from the layer's front ring `front`).
-fn routed_select_streamed[M, H, E, K, ES, FW, FLIGHT, RING, P, GM, TM](residual: &tensor[M, H] f32,
+# from the layer's front ring `front`). Where the layer publishes its gate rows
+# (GF > 0), the step's slot q mod GF of `gate_rows` holds its residual rows
+# before the step's route requests anything: the rows the host routes through
+# the next layers' routers to read their experts ahead (`gate_publish`).
+fn routed_select_streamed[M, H, E, K, ES, FW, FLIGHT, RING, P, GM, TM, GF](residual: &tensor[M, H] f32,
     norm: &tensor[H] NW, router_norm: &tensor[H] RNW, router: &tensor[E, H] RW, bias: &tensor[E] f32,
     expert_scale: &tensor[ES] f32, routes: &mut tensor[M, K] i32,
     weights: &mut tensor[M, K] f32, epsilon: f32, score: i32, normalization: i32,
@@ -2721,15 +2724,36 @@ fn routed_select_streamed[M, H, E, K, ES, FW, FLIGHT, RING, P, GM, TM](residual:
     sited: i32, step: &tensor[STEP_WORDS] i32,
     file: &mut tensor[FLIGHT, FW] i32, sources: &mut tensor[SOURCE_ROWS, M, K] i32,
     routing: &mut tensor[FLIGHT, ROUTING_WORDS(P)] i32, keys: &mut tensor[FLIGHT, VERIFY_ROWS, E] i32,
-    front: &mut tensor[RING] i32, land_grid: &mut tensor[3] i32, land_groups: i32)
+    front: &mut tensor[RING] i32, land_grid: &mut tensor[3] i32, land_groups: i32,
+    gate_rows: &mut tensor[GF, VERIFY_ROWS, H] f32, gate_stamps: &mut tensor[GF, 2] i32)
     -> tensor[M, H] A
-    where ES >= 0 and (ES == 0 or ES == E) and operands(RW) == 0 and M <= VERIFY_ROWS and FW >= FILE_ENTRY(P) and FW % 2 == 0 and FLIGHT > 0 and FLIGHT < 65536 and P >= M * K and GM >= E and TM >= 0 and (TM == 0 or TM == E) and RING >= HINT_ENTRY(M * K):
+    where ES >= 0 and (ES == 0 or ES == E) and operands(RW) == 0 and M <= VERIFY_ROWS and FW >= FILE_ENTRY(P) and FW % 2 == 0 and FLIGHT > 0 and FLIGHT < 65536 and P >= M * K and GM >= E and TM >= 0 and (TM == 0 or TM == E) and RING >= HINT_ENTRY(M * K) and GF >= 0 and GF < 65536:
+    if GF > 0:
+        gate_publish[GF = GF](step, residual, gate_rows, gate_stamps)
     let mut ranked = tensor[M, E] f32
     let normalized = select_route(residual, norm, router_norm, router, bias, expert_scale, routes,
         weights, epsilon, score, normalization, normalization_epsilon, scale, ranked)
     resolve[P = P, E = E](routes, weights, ranked, map, tier, policy, sited, step, file, routing, keys, sources,
         front, land_grid, land_groups)
     return normalized
+
+# A streamed layer's gate rows of step q: its residual rows, into slot
+# q mod GF of `gate_rows`, exactly, then the slot's stamp (`gate_stamps`:
+# the rows M, then q mod 2^31, stored last with release), before its route
+# requests anything, so the host that finds the stamp naming q reads the
+# rows whole. They change no result: the host routes them through the next
+# layers' routers to name the experts those layers will likely read
+# (`experts::gate`).
+fn gate_publish[M, H, GF](step: &tensor[STEP_WORDS] i32, residual: &tensor[M, H] f32,
+    gate_rows: &mut tensor[GF, VERIFY_ROWS, H] f32, gate_stamps: &mut tensor[GF, 2] i32)
+    where GF > 0 and M <= VERIFY_ROWS:
+    let q = step_sequence(step)
+    let slot = flight_slot[FLIGHT = GF](q)
+    for row in 0..M:
+        for column in 0..H:
+            gate_rows[slot, row, column] = residual[row, column]
+    gate_stamps[slot, 1] = i32(M)
+    gate_stamps[slot, 0] = i32(q % u64(2147483648))
 
 # A streamed decode layer's site request (streaming_words.seismic's site
 # kind), after its route (or its landing, when one runs), before its

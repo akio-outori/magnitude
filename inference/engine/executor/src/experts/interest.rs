@@ -197,13 +197,17 @@ pub(in crate::experts) enum Source {
     /// expert stack within the same step routed this expert, predicting reuse
     /// at a subsequent visit of that physical stack in the same step.
     CrossPass,
+    /// A gate's prediction (`experts::gate`): the layer's own router over
+    /// the rows an earlier layer of the same step published, which its
+    /// exact rows' route follows by the layers between.
+    Gate,
 }
 
 impl Source {
     /// The ahead row it is of, if any.
     pub fn row(self) -> Option<Row> {
         match self {
-            Self::Exact | Self::Token | Self::CrossPass => None,
+            Self::Exact | Self::Token | Self::CrossPass | Self::Gate => None,
             Self::Ahead(row) => Some(row),
         }
     }
@@ -476,7 +480,7 @@ impl Basis {
     pub fn of(source: Source) -> Self {
         match source {
             Source::Ahead(_) => Self::Front,
-            Source::Token | Source::CrossPass => Self::Token,
+            Source::Token | Source::CrossPass | Source::Gate => Self::Token,
             Source::Exact => panic!("no read ahead is an exact request's"),
         }
     }
@@ -764,6 +768,7 @@ pub(in crate::experts) enum Seen {
     Route,
     Token,
     CrossPass,
+    Gate,
 }
 
 /// One source of names (§3.5): what it saw, at the depth of the row it came
@@ -776,10 +781,10 @@ pub(in crate::experts) struct Look {
     pub form: Form,
 }
 
-/// Distinct `Seen` values: `Route`, `Token`, and `CrossPass`.
-const SEEN_KINDS: usize = 3;
+/// Distinct `Seen` values: `Route`, `Token`, `CrossPass` and `Gate`.
+const SEEN_KINDS: usize = 4;
 
-/// The looks' domain: 3 × DEPTHS × 2.
+/// The looks' domain: 4 × DEPTHS × 2.
 pub(in crate::experts) const LOOKS: usize = SEEN_KINDS * super::DEPTHS * 2;
 
 impl Look {
@@ -789,6 +794,7 @@ impl Look {
             Source::Ahead(_) | Source::Exact => Seen::Route,
             Source::Token => Seen::Token,
             Source::CrossPass => Seen::CrossPass,
+            Source::Gate => Seen::Gate,
         };
         Self { depth: source.depth(), seen, form: Form::of(source.verifies()) }
     }
@@ -802,6 +808,7 @@ impl Look {
             Seen::Route => 0,
             Seen::Token => 1,
             Seen::CrossPass => 2,
+            Seen::Gate => 3,
         };
         (depth * SEEN_KINDS + seen) * 2 + self.form as usize
     }

@@ -195,6 +195,18 @@ pub struct ResidentTarget {
     imports: crate::residency::Imports,
 }
 
+impl ResidentTarget {
+    /// Start its expert bank's gate where it streams experts and its plan
+    /// gates (`ExpertBank::start_gate`).
+    pub fn start_gate(
+        &self,
+        definition: &magnitude_family_contracts::ModelDefinition,
+        artifact: &magnitude_artifacts::gguf::GgufArtifact,
+    ) -> Result<(), String> {
+        self.bank.as_ref().map_or(Ok(()), |bank| bank.start_gate(definition, artifact))
+    }
+}
+
 /// The target's vocabulary projection, as its plan places it.
 #[derive(Clone)]
 pub enum ResidentOutput {

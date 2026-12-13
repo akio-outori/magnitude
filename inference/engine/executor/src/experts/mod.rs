@@ -63,6 +63,7 @@ mod copies;
 mod directory;
 mod events;
 mod exchange;
+mod gate;
 pub(crate) mod gpu_convert;
 mod horizon;
 mod host_records;

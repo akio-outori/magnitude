@@ -718,6 +718,11 @@ fn watch(
             front: words(&layer.front, 0)?,
             policy: words(&layer.policy, 0)?,
             site: site_layers.iter().find(|site| site.layer() == index).map(|site| site.slots().clone()),
+            gate: layer
+                .gate
+                .as_ref()
+                .map(|[rows, stamps]| crate::experts::gate::GateRows::new(rows.clone(), stamps.clone()).map(Arc::new))
+                .transpose()?,
             stored,
             slots,
             scratch_tensors: plan.tier_copy_dma().then(|| {

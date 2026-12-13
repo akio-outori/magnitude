@@ -516,6 +516,10 @@ pub(crate) struct BankOperands {
     /// threadgroups while it lands (`Placer::land_groups`).
     pub land_grid: CaseState,
     pub land_groups: i32,
+    /// The route's gate rows and stamps: none (`GF` 0), which a tuned
+    /// route writes nothing to.
+    pub gate_rows: Tensor,
+    pub gate_stamps: Tensor,
 }
 
 impl BankOperands {
@@ -546,6 +550,8 @@ impl BankOperands {
             front: written(inputs, words(inputs, &[ring])?)?,
             land_grid: written(inputs, words(inputs, &[3])?)?,
             land_groups: bank.placer.land_groups(),
+            gate_rows: inputs.f32s(&[0, magnitude_kernels::constants::VERIFY_ROWS, bank.record.down.matrix[0]], &[])?,
+            gate_stamps: inputs.i32s(&[0, 2], &[])?,
         })
     }
 

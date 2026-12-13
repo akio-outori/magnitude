@@ -891,6 +891,8 @@ pub(super) struct Watcher {
     copies: Vec<JoinHandle<()>>,
     /// The parks' keeper, where parks are submission boundaries.
     keeper: Option<JoinHandle<()>>,
+    /// The gate's thread, where it runs ([`Self::start_gate`]).
+    gate: std::sync::Mutex<Option<JoinHandle<()>>>,
     /// The exchange's watchdog over the load (`liveness::watch`).
     watchdog: Option<crate::experts::exchange::Watchdog>,
     /// Residency's state, shared with `ExpertBank` for zero-recopy unified
@@ -1200,6 +1202,7 @@ impl Watcher {
             core,
             ledger,
             inbox,
+            gated: None,
             prefetch: Prefetch::new(staging, count, stack_visits),
             scratch: Scratch::new(
                 count,
@@ -1234,6 +1237,7 @@ impl Watcher {
             shadows: None,
             copies: Vec::new(),
             keeper: None,
+            gate: std::sync::Mutex::new(None),
             watchdog: None,
             state: residency.clone(),
         };
@@ -1267,6 +1271,52 @@ impl Watcher {
             watcher.keeper = Some(Parks::keep(shared.parks.clone())?);
         }
         Ok(watcher)
+    }
+
+    /// Run the gate (`experts::gate::predict`): each streamed layer's
+    /// published rows ranked by `routers`' routers (each streamed layer's
+    /// own, where the gate predicts it), for every layer `leads` layers on,
+    /// `ranked` experts a row, its predictions read ahead as residency
+    /// drains them. Once, while serving.
+    pub(super) fn start_gate(&self, routers: Vec<Option<Arc<crate::experts::gate::GateRouter>>>, leads: std::ops::RangeInclusive<usize>, ranked: usize) -> Result<(), String> {
+        let mut gate = self.gate.lock().expect("the gate's handle");
+        assert!(gate.is_none(), "the gate starts once");
+        let watched = {
+            let mut held = residency::lock(&self.state);
+            let layers = &held.core.layers;
+            assert_eq!(routers.len(), layers.len(), "a gate router for each streamed layer");
+            let watched: Vec<_> = layers
+                .iter()
+                .enumerate()
+                .filter_map(|(layer, streamed)| {
+                    let rows = streamed.gate.clone()?;
+                    let targets: Vec<_> = leads
+                        .clone()
+                        .filter_map(|lead| {
+                            let target = layer + lead;
+                            let router = routers.get(target)?.clone()?;
+                            (layers[target].draft == streamed.draft).then_some((target, router))
+                        })
+                        .collect();
+                    (!targets.is_empty()).then_some(crate::experts::gate::Watched { layer, rows, targets })
+                })
+                .collect();
+            if watched.is_empty() {
+                return Ok(());
+            }
+            let (sender, receiver) = std::sync::mpsc::channel();
+            held.gated = Some(receiver);
+            (watched, sender)
+        };
+        let (watched, sender) = watched;
+        let shared = self.shared.clone();
+        *gate = Some(
+            seismic::threads::spawn("expert-gate", move || {
+                crate::experts::gate::predict(watched, ranked, sender, || shared.events().notify(), || shared.life.stopping())
+            })
+            .map_err(|error| format!("expert gate: {error}"))?,
+        );
+        Ok(())
     }
 
     /// Starve the load's host for `duration` from now
@@ -1762,7 +1812,7 @@ impl Drop for Watcher {
         // The watchdog stops first.
         drop(self.watchdog.take());
         self.shared.stop_serving();
-        for thread in [self.requests.take(), self.residency.take(), self.shadows.take()]
+        for thread in [self.requests.take(), self.residency.take(), self.shadows.take(), self.gate.get_mut().expect("the gate's handle").take()]
             .into_iter()
             .flatten()
             .chain(self.copies.drain(..))

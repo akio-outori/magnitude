@@ -123,7 +123,12 @@ impl Look {
             layers: core
                 .layers
                 .iter()
-                .map(|layer| Watched { file: layer.file.clone(), policy: layer.policy.clone(), experts: layer.experts, stack: layer.stack })
+                .map(|layer| Watched {
+                    file: layer.file.clone(),
+                    policy: layer.policy.clone(),
+                    experts: layer.experts,
+                    stack: layer.stack,
+                })
                 .collect(),
             words: core.extents.words,
             table: core.table.clone(),

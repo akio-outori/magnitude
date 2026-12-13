@@ -635,6 +635,8 @@ pub(crate) enum BankForm {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct BankTopology {
     pub sited: bool,
+    /// Whether its route publishes its gate rows (`ExpertBankPlan::gated`).
+    pub gated: bool,
     pub sets_step: bool,
     /// Whether its load's decode passes run front rows
     /// (`ModelLoadPlan::fronts`): the predicate that gives a decode graph's
@@ -748,6 +750,7 @@ pub(crate) fn split<G: GraphDraft>(
         (binding.words, binding.words.file(), binding.words.site(), binding.words.scratch());
     let topology = BankTopology {
         sited: plan.sited(index),
+        gated: plan.gated(),
         sets_step: plan.sets_step(index),
         // Only target decode passes carry front-row guesses into `routed_step`;
         // drafter layers (`DraftSublayer`, `HeadSublayer`) run with `front = 0`
@@ -809,6 +812,14 @@ pub(crate) struct StreamedLayer<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + 
 pub(crate) struct ResidentGateUp<'d, A> {
     pub args: A,
     pub dimensions: &'d [(&'static str, Dim)],
+}
+
+/// A streamed route's gate ports ([`StreamedLayer::gate`]): its rows, their
+/// stamps, and their slots (`GF`).
+pub(crate) struct GatePorts {
+    pub rows: NativePort,
+    pub stamps: NativePort,
+    pub slots: Dim,
 }
 
 /// The extents a streamed layer's decode entries take beside its bank's.
@@ -1175,6 +1186,25 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         };
         Ok(DecodeReads { sources, rows: Dim::from(source_rows(true)), tier, records: count, policy })
     }
+    /// The route's gate rows, their stamps and their slots (`GF`): the
+    /// bank's, where the layer publishes them (`BankTopology::gated`), else
+    /// empty ports of none, of `hidden` columns.
+    pub(crate) fn gate(&mut self, graph: &mut G, hidden: &Dim, constants: &mut Vec<GraphConstant>) -> Result<GatePorts, GraphError> {
+        if self.topology.gated {
+            return Ok(GatePorts {
+                rows: self.part(graph, BankPart::GateRows)?,
+                stamps: self.part(graph, BankPart::GateStamps)?,
+                slots: self.numbers.site_slots.clone(),
+            });
+        }
+        let rows = Dim::from(magnitude_kernels::constants::VERIFY_ROWS);
+        Ok(GatePorts {
+            rows: GraphConstant::empty_port(graph, Element::f32(), &[Dim::from(0), rows, hidden.clone()], constants)?,
+            stamps: GraphConstant::empty_port(graph, Element::i32(), &[Dim::from(0), Dim::from(2)], constants)?,
+            slots: Dim::from(0),
+        })
+    }
+
     /// The port of `part` of this layer's bank.
     pub(crate) fn part(&mut self, graph: &mut G, part: BankPart) -> Result<NativePort, GraphError> {
         bank_port(graph, self.planned, self.scope, part, self.ports)

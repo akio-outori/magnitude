@@ -695,6 +695,7 @@ pub(super) fn lending_windowed_passes_with_stacks_and_transport(
                 policy: layer.5.clone(),
                 front: layer.6.clone(),
                 site: None,
+                gate: None,
                 stored: (0..3).map(stored_tensor).collect(),
                 slots: addressed.then(|| scratch.iter().map(|slots| Records::rows(slots, RECORD, layer_window as u64).unwrap()).collect()),
                 scratch_tensors: None,
