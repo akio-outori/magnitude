@@ -6,7 +6,7 @@ use super::steps::Owned;
 use crate::experts::{ExchangeTable, Words};
 use crate::experts::conveyor::Conveyor;
 use crate::experts::directory::{Directory, Point};
-use crate::experts::landing::{Landing, LandingTensor, TierTensor};
+use crate::experts::landing::{LandedRecord, Landing, LandingTensor, TierTensor};
 use crate::experts::host_records::Grant;
 use crate::experts::map::MapView;
 use crate::experts::source::{ExpertSource, Read, Records};
@@ -655,6 +655,25 @@ impl Core {
                     .collect()
             })
             .collect()
+    }
+
+    /// Tier record `record` of each routed tensor of `layer`'s group, held
+    /// ([`TierTensor::landed`]), where every one is settled
+    /// ([`LandedRecord::settled`]); none where a slab move's copy still
+    /// populates one. A move is device work ordered behind the steps
+    /// submitted before it, so a host conversion into such a record waits
+    /// on those steps, and one of them may park on that very landing
+    /// (`Decode::resume` hastens a read ahead it finds in flight): no worker
+    /// may ever write it until they pass. Held while the landing is made,
+    /// its records cannot move between this check and the landing's own
+    /// hold. A read ahead refused for it stays wanted, and the watcher's
+    /// next derive, which every step's park or end drives, takes it again
+    /// once the steps the copy waits on have passed.
+    pub(super) fn settled_tier(&self, layer: usize, record: u32) -> Option<Vec<LandedRecord>> {
+        let group = self.layers[self.stack_rep(layer)].group;
+        let tensors = self.groups[group].tier.as_ref().expect("a landing's group has a host tier");
+        let held = tensors.iter().map(|tensor| tensor.landed(record)).collect::<Vec<_>>();
+        held.iter().all(LandedRecord::settled).then_some(held)
     }
 
     /// The landing `grant` allows (its expert into its tier record) from

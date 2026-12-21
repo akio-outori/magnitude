@@ -71,6 +71,8 @@ pub(super) struct State {
     pub(super) folded: Option<FoldedReading>,
     /// Where others' working set lies, from the store's paging signals.
     pub(super) boundary: Boundary,
+    /// Free host RAM the bank leaves others, measured ([`crate::memory::supply::Reserve`]).
+    pub(super) reserve: crate::memory::supply::Reserve,
     /// The store's shortage across readings.
     pub(super) persistence: Persistence,
     /// The store's granule pool slots, by class ([`PoolClass::index`],

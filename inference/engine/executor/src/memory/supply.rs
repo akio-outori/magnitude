@@ -299,8 +299,10 @@ pub(crate) fn unified_gpu_bank_reserve(reclaim_band: u64, page_bytes: u64, total
 /// own bytes counted in it. The rest stays free for them, so the bank
 /// yields to their growth before the OS has to reclaim, and follows their
 /// use both ways. `MAGNITUDE_HOST_BANK_SHARE` sets it (1 to 100; 100 takes
-/// every free byte beside the unified compaction floor, as before); 75 by
-/// default. Device memory, carve-outs included, is never shared this way.
+/// every free byte beside the unified compaction floor, as before); unset,
+/// the bank leaves others the measured [`Reserve`] instead
+/// ([`host_bank_share_fixed`]), and the 75 here only marks host RAM as
+/// shared. Device memory, carve-outs included, is never shared this way.
 /// Unit tests read 100, the behavior their figures were written for, and
 /// set a share on a reading ([`Reading::with_bank_share`]).
 pub(crate) fn host_bank_share() -> u64 {
@@ -713,6 +715,96 @@ fn others_cold(sample: &seismic::HostSample) -> u64 {
         Some(own) => sample.cold.machine.saturating_sub(own),
         None => sample.cold.machine,
     }
+}
+
+/// Free host RAM the bank leaves to other applications, measured rather than
+/// set: the most others' memory rose within one reaction window, over the
+/// readings of the last [`RESERVE_MEMORY`], above a floor of
+/// [`RESERVE_FLOOR_PERMILLE`] of the store:
+/// the floor is what stays free once the bank has answered, the rise what
+/// others take while it answers, so the two add.
+///
+/// The reaction window is how long the process can take to answer a rise:
+/// the longest interval between two readings in the memory (no rise is seen
+/// sooner) plus the time the bank takes to release the reserve at the
+/// fastest rate it was seen to release. A competitor that grows in steps
+/// the reading interval resolves leaves a reserve of one step; a burst
+/// faster than the bank releases leaves one of the burst. As a burst ages
+/// out of the memory the reserve falls and the bank regrows into it.
+/// How long [`Reserve`] remembers a rise of others' memory.
+const RESERVE_MEMORY: Duration = Duration::from_secs(300);
+
+/// The share of the store, per mille, [`Reserve`] leaves free beside the
+/// rise it measured: what stays free once the bank has answered a rise.
+const RESERVE_FLOOR_PERMILLE: u64 = 32;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Reserve {
+    /// Each reading of the memory: its instant, others' bytes, the rise
+    /// within the reaction window ending there, and the bank's release rate
+    /// since the reading before (bytes/s; 0 where it did not fall).
+    readings: std::collections::VecDeque<ReserveReading>,
+    bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ReserveReading {
+    at: Instant,
+    others: u64,
+    held: u64,
+    rise: u64,
+    gap: Duration,
+    release_bps: f64,
+}
+
+impl Reserve {
+    /// Fold a reading: `others` the bytes others use, `held` the process's
+    /// own (it falls as the bank releases), `total` the store's.
+    pub(crate) fn observe(&mut self, at: Instant, others: u64, held: u64, total: u64) {
+        while self.readings.front().is_some_and(|r| at.saturating_duration_since(r.at) > RESERVE_MEMORY) {
+            self.readings.pop_front();
+        }
+        let gap = self.readings.back().map_or(Duration::ZERO, |prev| at.saturating_duration_since(prev.at));
+        // The bank's release rate over the latest reading at least a second
+        // before this one: readings closer than that divide a release by
+        // the interval between two samples, not by how long it took.
+        let release_bps = self
+            .readings
+            .iter()
+            .rev()
+            .find(|r| at.saturating_duration_since(r.at) >= Duration::from_secs(1))
+            .map_or(0.0, |before| before.held.saturating_sub(held) as f64 / at.saturating_duration_since(before.at).as_secs_f64());
+        let lag = self.readings.iter().map(|r| r.gap).max().unwrap_or(Duration::ZERO).max(gap);
+        let release = self.readings.iter().map(|r| r.release_bps).fold(release_bps, f64::max);
+        let releasing = if release > 0.0 { Duration::from_secs_f64(self.bytes as f64 / release) } else { Duration::ZERO };
+        let window = lag + releasing;
+        let low = self
+            .readings
+            .iter()
+            .rev()
+            .take_while(|r| at.saturating_duration_since(r.at) <= window)
+            .map(|r| r.others)
+            .min()
+            .unwrap_or(others);
+        let rise = others.saturating_sub(low);
+        self.readings.push_back(ReserveReading { at, others, held, rise, gap, release_bps });
+        let floor = u64::try_from(u128::from(total) * u128::from(RESERVE_FLOOR_PERMILLE) / 1000).expect("a share of a store's bytes fits u64");
+        let peak = self.readings.iter().map(|r| r.rise).max().unwrap_or(0);
+        self.bytes = floor.saturating_add(peak);
+    }
+
+    /// The bytes to leave free ([`Self::observe`]); none before a reading.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+}
+
+/// Whether host RAM's bank leaves others a fixed share
+/// (`MAGNITUDE_HOST_BANK_SHARE` set, and in unit tests) rather than the
+/// measured [`Reserve`].
+pub(crate) fn host_bank_share_fixed() -> bool {
+    cfg!(test) || std::env::var_os("MAGNITUDE_HOST_BANK_SHARE").is_some()
 }
 
 /// A store's boundary state, fed one reading at a time ([`Self::observe`]).
@@ -1314,6 +1406,41 @@ mod tests {
 
     const GB: u64 = 1 << 30;
     const MB: u64 = 1 << 20;
+
+    /// The floor [`Reserve`] keeps beside a rise on a 64 GiB store.
+    const RESERVE_FLOOR_64: u64 = 64 * GB * RESERVE_FLOOR_PERMILLE / 1000;
+
+    /// A competitor growing in steps the readings resolve, beside a bank
+    /// seen to release far faster than one step a reading, leaves a reserve
+    /// of one step, never the whole climb.
+    #[test]
+    fn a_reserve_against_steps_the_readings_resolve_is_one_step() {
+        let start = Instant::now();
+        let mut reserve = Reserve::default();
+        for second in 0..=20u64 {
+            let held = if second == 0 { 40 * GB } else { 20 * GB };
+            reserve.observe(start + Duration::from_secs(second), 10 * GB + second * GB, held, 64 * GB);
+        }
+        assert_eq!(reserve.bytes(), RESERVE_FLOOR_64 + GB);
+    }
+
+    /// A burst within one reading interval is reserved whole, and the
+    /// reserve falls back to its floor once the burst has aged out of the
+    /// memory.
+    #[test]
+    fn a_reserve_holds_a_burst_until_it_ages_out() {
+        let start = Instant::now();
+        let mut reserve = Reserve::default();
+        reserve.observe(start, 10 * GB, 40 * GB, 64 * GB);
+        assert_eq!(reserve.bytes(), RESERVE_FLOOR_64, "no rise before the first one");
+        reserve.observe(start + Duration::from_secs(1), 34 * GB, 16 * GB, 64 * GB);
+        assert_eq!(reserve.bytes(), RESERVE_FLOOR_64 + 24 * GB, "a burst faster than a reading is reserved whole");
+        reserve.observe(start + Duration::from_secs(60), 10 * GB, 16 * GB, 64 * GB);
+        assert_eq!(reserve.bytes(), RESERVE_FLOOR_64 + 24 * GB, "held while the burst is remembered");
+        let aged = start + Duration::from_secs(1) + RESERVE_MEMORY + Duration::from_secs(5);
+        reserve.observe(aged, 10 * GB, 16 * GB, 64 * GB);
+        assert_eq!(reserve.bytes(), RESERVE_FLOOR_64, "the burst aged out");
+    }
 
     /// The counters' lag, λ_h.
     const LAG: Duration = Duration::from_millis(100);

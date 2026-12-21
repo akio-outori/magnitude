@@ -2123,6 +2123,16 @@ impl Prefetch {
             return Err(Short::Tier);
         };
         let tier = grant.record();
+        // The host converts a read ahead's landing, and a step parked on
+        // its expert waits for it: never into a record a slab move's copy,
+        // ordered behind running steps, still populates
+        // (`Core::settled_tier`). Held from here, its records stay where
+        // they are until the landing holds them itself.
+        let Some(_settled) = core.settled_tier(rep, tier) else {
+            core.directory.unlanded(target, HostRecord(tier));
+            self.staging.release(record);
+            return Err(Short::Tier);
+        };
         let reads = core.table.reads(rep, expert, record);
         let bytes = reads.iter().map(crate::experts::source::Read::bytes).sum::<u64>();
         match post(

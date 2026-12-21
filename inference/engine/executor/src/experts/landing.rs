@@ -387,6 +387,15 @@ impl TierTensor {
 pub(in crate::experts) struct LandedRecord(TierTensor);
 
 impl LandedRecord {
+    /// Whether no slab move's copy (`seismic::Pool::return_freed`) still
+    /// populates the record (`Records::try_hold`): its host writes wait for
+    /// none. The pool's own waiter settles a move as its copy ends, so this
+    /// reads a flag, never the driver, and holds under residency's lock.
+    /// Held from here on, its slab moves no more.
+    pub fn settled(&self) -> bool {
+        self.0.records.try_hold(0).is_some()
+    }
+
     /// The pieces converting a stored record into a tier record: (what of
     /// the stored record each reads, tier record bytes), the tier bytes of
     /// every one disjoint from the others', together covering the record.

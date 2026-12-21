@@ -8,7 +8,8 @@
 //! - the budget cannot hold what is committed (a floor shortfall), or what
 //!   is committed and others' rise beside it (a rise shortfall);
 //! - others' harm rises with no growth of the process's within λ_h;
-//! - a new pressure event came with the OS's pressure level set.
+//! - a new pressure event came with the OS's pressure level set;
+//! - what the process holds exceeds its limit (`Estimate::excess`).
 //!
 //! The response is one relief plan (`memory::ledger::relief`): cache in rank
 //! order, then (but under pressure) requests, the lowest value first and never
@@ -52,6 +53,13 @@ pub enum Cause {
     /// cache above the boundary B, which never falls below what is
     /// committed.
     Pressure(seismic::PressureLevel),
+    /// What the process holds is `over` bytes past its limit
+    /// ([`Estimate::excess`]): the budget less what host RAM's bank leaves
+    /// to other applications. No pressure names it, so without it the bank
+    /// followed its limit only at a flight's boundary, and a long flight
+    /// (a prefill's tens of seconds) held it over while others' free memory
+    /// ran out: cache alone, like pressure.
+    Excess { over: u64 },
 }
 
 /// What the owner does, in order.
@@ -83,7 +91,8 @@ impl Persistence {
 }
 
 /// The cause of a shortage on `estimate`, its boundary's harm and pressure
-/// beside it: the floor first, then the rise, then harm, then pressure.
+/// beside it: the floor first, then the rise, then harm, then pressure,
+/// then what the process holds past its limit.
 pub(crate) fn cause(estimate: &Estimate, harmed: Option<u64>, pressed: Option<seismic::PressureLevel>) -> Option<Cause> {
     let (budget, committed) = (estimate.budget(), estimate.committed());
     if let Some(over) = committed.checked_sub(budget).filter(|over| *over > 0) {
@@ -91,7 +100,10 @@ pub(crate) fn cause(estimate: &Estimate, harmed: Option<u64>, pressed: Option<se
     }
     match committed.saturating_add(estimate.guarantee()).checked_sub(budget) {
         Some(over) if over > 0 => Some(Cause::RiseShort { over }),
-        _ => harmed.map(|bytes| Cause::Harm { bytes }).or(pressed.map(Cause::Pressure)),
+        _ => harmed
+            .map(|bytes| Cause::Harm { bytes })
+            .or(pressed.map(Cause::Pressure))
+            .or_else(|| Some(estimate.excess(false)).filter(|over| *over > 0).map(|over| Cause::Excess { over })),
     }
 }
 
@@ -102,7 +114,7 @@ pub(crate) fn cause(estimate: &Estimate, harmed: Option<u64>, pressed: Option<se
 /// (`memory::supply::Boundary`).
 pub(crate) fn lacks(estimate: &Estimate, cause: Cause) -> u64 {
     match cause {
-        Cause::FloorShort { over } | Cause::RiseShort { over } => over,
+        Cause::FloorShort { over } | Cause::RiseShort { over } | Cause::Excess { over } => over,
         Cause::Harm { bytes } => bytes,
         // What the process still holds un-yielded above B (`committed + cache`),
         // matching `Boundary::observe`'s held units: sized from the boundary's
@@ -119,7 +131,7 @@ pub(crate) fn lacks(estimate: &Estimate, cause: Cause) -> u64 {
 /// `evictable` requests.
 pub(crate) fn allows(cause: Cause, evictable: &std::collections::BTreeSet<crate::operation::RequestId>) -> Relief<'_> {
     match cause {
-        Cause::Pressure(_) => Relief::CacheOnly,
+        Cause::Pressure(_) | Cause::Excess { .. } => Relief::CacheOnly,
         Cause::FloorShort { .. } | Cause::RiseShort { .. } | Cause::Harm { .. } => Relief::CacheAndRequests(evictable),
     }
 }
@@ -137,6 +149,8 @@ pub(crate) fn respond(estimate: &Estimate, cause: Cause, relief: Option<ReliefPl
     let preempts = relief.as_ref().is_some_and(|plan| !plan.preempt().is_empty());
     let cache_exhausted = relief.as_ref().is_none_or(|plan| !covered || preempts || plan.covers() >= estimate.cache());
     let unload = matches!(cause, Cause::FloorShort { .. }) && spans && relief.is_none() && estimate.releasing() == 0 && !estimate.pending();
-    let admission_waits = !covered || preempts || (committed_short && cache_exhausted);
+    // A limit is the share others are left, not a shortfall of what work
+    // needs: past it, cache yields to its floor and new work still runs.
+    let admission_waits = !matches!(cause, Cause::Excess { .. }) && (!covered || preempts || (committed_short && cache_exhausted));
     Shortage { cause, response: Response { relief, admission_waits, unload } }
 }

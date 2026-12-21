@@ -112,6 +112,17 @@ pub(super) struct Read {
     /// (`Reading::bank_share`): below 100 only on host RAM, the store other
     /// applications share.
     bank_share: u64,
+    /// Free host RAM the bank leaves others where no fixed share is set
+    /// (`State::reserve`): 0 on device stores.
+    reserve: u64,
+    /// The GPU driver's page pool at the reading, where the reserve applies
+    /// ([`seismic::gpu_page_pool`]): 0 elsewhere. The sample counts it as
+    /// clean supply, as it is to this process's next allocation; others get
+    /// it only once the kernel drains the pool under reclaim, which on a
+    /// host that swaps before it drops cache comes after their pages are
+    /// swapped. A bank release lands there first, so the reserve does not
+    /// count it free.
+    gpu_pool: u64,
     /// The store's pool block unit at the reading (`State::unit`).
     unit: u64,
     /// What the process had allocated as the sample shows it (including any
@@ -874,6 +885,16 @@ impl Estimate {
             return 0;
         }
         let spare = budget.saturating_sub(self.committed);
+        if !crate::memory::supply::host_bank_share_fixed() && self.read.bank_share < 100 {
+            // The reserve is free memory now: the budget counts others'
+            // swap-backed cold pages as supply, which the OS takes back only
+            // by swapping them out, so what the budget holds beyond the
+            // immediate supply is left to others before the reserve is.
+            let immediate = u64::try_from((i128::from(self.read.in_use()) + i128::from(self.read.immediate_supply)).max(0))
+                .expect("a store's bytes fit u64")
+                .saturating_sub(self.read.gpu_pool);
+            return budget.saturating_sub(immediate).saturating_add(self.read.reserve).min(spare);
+        }
         let share = u128::from(self.read.bank_share.min(100));
         let taken = u64::try_from(u128::from(spare) * share / 100).expect("a share of a store's bytes fits u64");
         spare - taken
@@ -1192,6 +1213,7 @@ impl State {
             let room = in_use.saturating_add(figures.total());
             let free = u64::try_from(figures.free_beyond_target.max(0)).unwrap_or(0).saturating_add(reading.clean_cache_supply());
             let held = self.committed.saturating_add(self.cache).saturating_add(self.releasing - self.taken);
+            self.reserve.observe(at.at(), others, held, reading.total());
             self.boundary.observe(Observed {
                 paging,
                 reclaim_band: reading.reclaim_band(),
@@ -1306,6 +1328,8 @@ impl State {
             pinned_reserve,
             cache_reserve,
             bank_share: reading.bank_share(),
+            reserve: if reading.paging().is_some() { self.reserve.bytes() } else { 0 },
+            gpu_pool: if reading.paging().is_some() && !crate::memory::supply::host_bank_share_fixed() { seismic::gpu_page_pool() } else { 0 },
             unit,
             visible: visible_allocated,
             nonresident,

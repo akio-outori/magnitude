@@ -1642,7 +1642,7 @@ impl<'d> MemoryProbe<'d> {
         bank: &dyn ElasticBank,
     ) -> Option<RunningPressure> {
         let reader = self.memory.borrow();
-        if self.resizing || !reader.pressured() {
+        if self.resizing || !(reader.pressured() || reader.running_read_due()) {
             return None;
         }
         drop(reader);
