@@ -528,6 +528,11 @@ mod tests;
 /// No cross-sample history is latched on Linux.
 pub(crate) fn reset_sample_history() {}
 
+/// The GPU driver's page pool (`crate::host::gpu_page_pool`): `/proc/meminfo`'s `GPUReclaim`.
+pub(crate) fn gpu_page_pool(sys: &impl Sys) -> u64 {
+    sys.text(Path::new("/proc/meminfo")).and_then(|meminfo| memory::kib_field(&meminfo, "GPUReclaim:")).unwrap_or(0)
+}
+
 pub(crate) use limits::diagnostics;
 pub(crate) use memory::sample;
 pub(crate) use topology::{carve_out, device_node, firmware, own_memory_left, pin, place_process, pressure_files, processors};

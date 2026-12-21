@@ -524,5 +524,10 @@ mod tests;
 /// No cross-sample history is latched on Windows.
 pub(crate) fn reset_sample_history() {}
 
+/// The GPU driver's page pool (`crate::host::gpu_page_pool`): none reported.
+pub(crate) fn gpu_page_pool(_sys: &impl Sys) -> u64 {
+    0
+}
+
 pub(crate) use memory::sample;
 pub(crate) use topology::{carve_out, device_node, own_memory_left, firmware, pin, place_process, processors};

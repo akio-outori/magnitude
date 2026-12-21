@@ -87,6 +87,14 @@ enum Watch {
     Unwatchable,
 }
 
+/// A running chain's readings cost at most one part in this of the time
+/// between them (2%) ([`DeviceReader::running_read_due`]).
+const RUNNING_READ_DUTY: u32 = 50;
+
+/// The shortest time between a running chain's readings
+/// ([`DeviceReader::running_read_due`]).
+const RUNNING_READ_MIN_GAP: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// The memory reading of one opened device together with the machine's
 /// release rate: it exists from the device's opening to the load's end.
 pub struct DeviceReader {
@@ -100,6 +108,9 @@ pub struct DeviceReader {
     /// Whether the reader watches the OS's pressure events
     /// ([`Self::watch_pressure`]).
     watch: Watch,
+    /// When the last reading at an event stood, and what taking it cost
+    /// ([`Self::running_read_due`]).
+    last_read: std::cell::Cell<Option<(Instant, std::time::Duration)>>,
 }
 
 /// The room a load's search is held to: what the device's store ledgers
@@ -161,7 +172,7 @@ impl DeviceReader {
         device: Rc<Device>,
     ) -> Result<Self, MemoryPolicyError> {
         let status = reading.status(&device);
-        let reader = Self { reading, release, device, pressured: Arc::new(AtomicBool::new(false)), watch: Watch::Unasked };
+        let reader = Self { reading, release, device, pressured: Arc::new(AtomicBool::new(false)), watch: Watch::Unasked, last_read: std::cell::Cell::new(None) };
         reader.observe(&status)?;
         Ok(reader)
     }
@@ -228,8 +239,25 @@ impl DeviceReader {
 
     #[must_use = "an owner decides only on a reading that stood"]
     pub fn read_at_event_after(&self, ledgers: &DeviceLedgers, after_idle: bool) -> Option<DeviceReading> {
+        let began = Instant::now();
         let sample = self.reading.sample(&self.device, ledgers.changes())?;
-        Some(ledgers.read_after(&self.device, &sample, after_idle))
+        let read = ledgers.read_after(&self.device, &sample, after_idle);
+        self.last_read.set(Some((Instant::now(), began.elapsed())));
+        Some(read)
+    }
+
+    /// Whether a running chain owes a reading with no pressure event: a
+    /// long flight (a prefill's, tens of seconds) brings no boundary, and
+    /// the OS signals no pressure until it already stalls, so between a
+    /// chain's submissions memory is read on time as well, as often as
+    /// readings cost no more than one part in [`RUNNING_READ_DUTY`] of the
+    /// time between them, and never more often than every
+    /// [`RUNNING_READ_MIN_GAP`].
+    pub fn running_read_due(&self) -> bool {
+        match self.last_read.get() {
+            None => true,
+            Some((at, cost)) => at.elapsed() >= cost.saturating_mul(RUNNING_READ_DUTY).max(RUNNING_READ_MIN_GAP),
+        }
     }
 
     /// The reading a load holds from its start: `ledgers` read from a

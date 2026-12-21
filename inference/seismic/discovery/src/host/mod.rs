@@ -145,6 +145,15 @@ pub fn reset_host_sample_history() {
     platform::reset_sample_history();
 }
 
+/// Bytes the GPU driver keeps in its page pool, read now: freed pages it
+/// holds for reuse, which a sample's clean supply counts ([`Supply`]) but
+/// other programs get only once the kernel drains the pool under reclaim.
+/// Linux `/proc/meminfo`'s `GPUReclaim` (TTM's pools); 0 where none is
+/// reported and on other OSes, whose drivers return freed pages at once.
+pub fn gpu_page_pool() -> u64 {
+    platform::gpu_page_pool(&LiveSys)
+}
+
 /// Host RAM at one instant from `sys` ([`host_sample`]).
 pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     platform::sample(sys)
