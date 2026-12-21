@@ -1072,6 +1072,9 @@ impl<T: Timing> DirectBatch<T> {
         // Apply backpressure before allocating driver command buffers when the
         // host hold behind a shut gate is full.
         device.wait_held_room()?;
+        // And while as many batches run on the device as the driver's
+        // command memory should hold.
+        device.wait_command_room()?;
         let mut recording = device.recording()?;
         let command = device.command(&mut recording, vk::CommandBufferLevel::PRIMARY)?;
         let timing = match open(device, &mut recording) {

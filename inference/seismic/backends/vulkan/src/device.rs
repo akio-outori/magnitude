@@ -246,7 +246,7 @@ impl Recording {
     /// active in-flight retention cap (`free_cap`).
     pub(crate) fn free_command(&mut self, device: &ash::Device, command: vk::CommandBuffer) {
         self.free_commands.push(command);
-        let excess = trim_to_cap(&mut self.free_commands, free_cap(self.retired.len()));
+        let excess = trim_to_cap(&mut self.free_commands, free_cap(self.retired.len()).min(MAX_POOLED_PRIMARIES));
         if !excess.is_empty() {
             unsafe { device.free_command_buffers(self.pool, &excess) };
         }
@@ -291,6 +291,48 @@ pub(crate) const ARGUMENT_CHUNK_BYTES: u64 = 256 << 10;
 /// command buffers (and their kernel IB BOs / mappings) bounded so flooding
 /// behind a park applies backpressure instead of exhausting driver pools.
 pub(crate) const MAX_HELD_SUBMISSIONS: usize = 512;
+
+/// Maximum batches submitted to the driver and not yet completed before a
+/// new batch waits for the oldest to end. Each holds its primary command
+/// buffer, whose command stream the driver keeps in a bounded window of its
+/// own: RADV places every command stream in one 4 GiB address range per
+/// process, whatever the heaps hold. A host that records far ahead of the
+/// device (thousands of batches during a long prefill, each with up to a
+/// few MiB of rebound arguments written inline) fills it, and the next
+/// `vkEndCommandBuffer` fails with device memory exhausted though the heaps
+/// have room. Deep enough to keep the device fed.
+pub(crate) const MAX_PENDING_PRIMARIES: usize = 512;
+
+/// [`MAX_PENDING_PRIMARIES`], or `MAGNITUDE_VULKAN_MAX_PENDING_PRIMARIES`
+/// where set (0: unbounded).
+fn max_pending_primaries() -> usize {
+    static BOUND: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BOUND.get_or_init(|| {
+        match std::env::var("MAGNITUDE_VULKAN_MAX_PENDING_PRIMARIES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            Some(0) => usize::MAX,
+            Some(bound) => bound,
+            None => MAX_PENDING_PRIMARIES,
+        }
+    })
+}
+
+/// Maximum completed primary command buffers pooled for reuse: a reset
+/// keeps its command stream memory, so the pool is held to what reuse needs
+/// rather than to the retired count ([`free_cap`]).
+pub(crate) const MAX_POOLED_PRIMARIES: usize = 64;
+
+/// The oldest of `pending` (submitted primaries' timeline values) to wait
+/// for so fewer than `bound` remain; `None` while fewer already do.
+fn oldest_over_bound(mut pending: Vec<u64>, bound: usize) -> Option<u64> {
+    if pending.len() < bound {
+        return None;
+    }
+    pending.sort_unstable();
+    Some(pending[pending.len() - bound])
+}
 
 pub(crate) struct Queue {
     raw: vk::Queue,
@@ -1477,6 +1519,40 @@ impl Device {
         )
     }
 
+    /// Wait, before a batch takes a primary command buffer, until fewer
+    /// than [`MAX_PENDING_PRIMARIES`] submitted batches are still running.
+    /// Only submissions the driver runs without the host are waited on:
+    /// never one held behind a gate or waiting on the host's, which may
+    /// need this thread to proceed.
+    pub(crate) fn wait_command_room(&self) -> Result<(), ExecutionError> {
+        let pending: Vec<u64> = {
+            let recording = self.recording()?;
+            recording
+                .retired
+                .iter()
+                .filter_map(|(retired, _)| match retired.command {
+                    Some(RetiredCommand::Primary(_)) if retired.value > 0 => Some(retired.value),
+                    _ => None,
+                })
+                .collect()
+        };
+        let Some(oldest) = oldest_over_bound(pending, max_pending_primaries()) else {
+            return Ok(());
+        };
+        let unhosted = {
+            let queue = self.queue();
+            let first_held = queue.held.front().map_or(queue.next, |held| held.value);
+            first_held.saturating_sub(1 + u64::from(queue.waiting.is_some()))
+        };
+        let value = oldest.min(unhosted);
+        if value == 0 {
+            return Ok(());
+        }
+        self.ended(value)?;
+        drop(self.recording()?);
+        Ok(())
+    }
+
     /// The recording lock, without retiring what completed submissions
     /// used: for recording that takes nothing they free.
     pub(crate) fn locked(&self) -> MutexGuard<'_, Recording> {
@@ -2043,7 +2119,7 @@ impl Inner {
             }
         }
         let cap = free_cap(recording.retired.len());
-        let excess_commands = trim_to_cap(&mut recording.free_commands, cap);
+        let excess_commands = trim_to_cap(&mut recording.free_commands, cap.min(MAX_POOLED_PRIMARIES));
         if !excess_commands.is_empty() {
             unsafe {
                 self.device
@@ -2495,7 +2571,15 @@ mod reconcile_tests {
     }
 
     #[test]
-    fn free_cap_and_trim_to_cap_retain_steady_state_prefix_and_evict_overflow_tail() {
+    fn oldest_over_bound_names_the_value_that_leaves_fewer_than_bound_pending() {
+        assert_eq!(oldest_over_bound(vec![5, 3, 4], 4), None);
+        assert_eq!(oldest_over_bound(vec![5, 3, 4], 3), Some(3));
+        assert_eq!(oldest_over_bound(vec![9, 3, 7, 4, 5], 2), Some(7));
+        assert_eq!(oldest_over_bound(Vec::new(), 1), None);
+    }
+
+    #[test]
+        fn free_cap_and_trim_to_cap_retain_steady_state_prefix_and_evict_overflow_tail() {
         assert_eq!(free_cap(0), 1);
         assert_eq!(free_cap(3), 4);
 
