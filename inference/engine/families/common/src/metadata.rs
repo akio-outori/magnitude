@@ -66,6 +66,9 @@ pub fn array_elements<'a>(
     })
 }
 
+/// The `<architecture>.` sub-namespace a decision model's readout lives in.
+const DECISION_NAMESPACE: &str = "decision.";
+
 pub struct Metadata<'a> {
     directory: &'a Directory,
     prefix: String,
@@ -82,7 +85,10 @@ impl<'a> Metadata<'a> {
             directory,
             prefix: format!("{architecture}."),
             accounted: RefCell::new(HashSet::new()),
-            ignored_prefixes: RefCell::new(Vec::new()),
+            // A decision model's readout (`magnitude_artifacts::DecisionPayload`)
+            // configures how its scores are read, never its numerics: the
+            // package reads that namespace, strictly, for every family.
+            ignored_prefixes: RefCell::new(vec![DECISION_NAMESPACE.to_owned()]),
         }
     }
 

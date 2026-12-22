@@ -131,6 +131,7 @@ pub fn generation_options(
         .map(|tokens| chat.reasoning_budget(tokenizer, tokens))
         .transpose()?;
     Ok(Options {
+        read_logits: None,
         max_tokens: controls
             .max_output_tokens
             .map_or(i32::MAX as usize, |limit| {

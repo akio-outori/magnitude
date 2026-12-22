@@ -21,6 +21,7 @@ pub mod properties;
 pub mod responses;
 mod sampling;
 pub mod source;
+pub mod systemone;
 #[cfg(test)]
 mod tests;
 
@@ -74,6 +75,7 @@ pub fn router(serving: Serving) -> Router {
             "/anthropic/v1/messages/count_tokens",
             post(anthropic::anthropic_count_tokens),
         )
+        .route("/v1/systemone", post(systemone::systemone))
         .route("/api/v1/chat/templates/apply", post(chat::apply_template))
         .route("/api/v1/models/{model_id}/properties", post(properties::props))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))

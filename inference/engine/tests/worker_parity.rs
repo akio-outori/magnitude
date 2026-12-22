@@ -133,6 +133,7 @@ fn generate(engine: &ReadyEngine, tokens: usize) -> Result<(Vec<TokenId>, Finish
     };
     let definition = host.definition();
     let options = Options {
+        read_logits: None,
         max_tokens: tokens,
         output_capacity: 16,
         context_limit: usize::try_from(definition.decoder.context_limit)

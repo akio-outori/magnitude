@@ -773,6 +773,7 @@ impl Session {
                         usage,
                         method,
                         timings,
+                        read_logits,
                     })) => {
                         messages.push(WorkerMessage::Completed {
                             request_id: id,
@@ -783,6 +784,7 @@ impl Session {
                                 prompt_ns: timings.prompt_ns,
                                 predicted_ns: timings.predicted_ns,
                             },
+                            read_logits,
                         });
                         finished.push(id);
                         break;

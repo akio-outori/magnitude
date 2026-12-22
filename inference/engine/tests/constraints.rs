@@ -210,6 +210,7 @@ fn host_preparation_binds_before_generation_and_rejects_identity_mismatches() {
     };
     let mut binding = GenerationBinding::new(tokenizer.clone(), 272, limits).unwrap();
     let options = Options {
+        read_logits: None,
         max_tokens: 128,
         output_capacity: 16,
         context_limit: 4096,

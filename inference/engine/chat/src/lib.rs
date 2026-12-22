@@ -4,6 +4,7 @@
 //! transport ownership are composed above this crate.
 pub mod artifacts;
 pub mod conformance;
+pub mod decision;
 mod error;
 pub mod generation;
 pub mod output;

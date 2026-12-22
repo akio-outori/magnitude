@@ -1879,6 +1879,16 @@ mod tests {
     struct NonStreamingInvocation;
 
     impl ModelInvocation for NonStreamingInvocation {
+        fn decide(
+            self: Box<Self>,
+            _request: magnitude_engine::chat::DecisionRequest,
+        ) -> futures_util::future::BoxFuture<
+            'static,
+            Result<magnitude_engine::chat::Decided, ServingError>,
+        > {
+            unreachable!("the chat handler asks no decisions")
+        }
+
         fn generate(self: Box<Self>, _request: GenerationRequest) -> GenerationStream {
             let (tx, rx) = mpsc::channel(4);
             tokio::spawn(async move {

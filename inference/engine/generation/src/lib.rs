@@ -37,7 +37,7 @@ pub use magnitude_executor::{
     Demand, FeatureReader, FeatureRef, FrontGrant, LaunchDuration, Operation, Priming, RequestId, Sampling,
     SelectSpec, Shaping, TokenId, WorkKind,
 };
-use magnitude_executor::{AheadVerdict, ChainEntry, Guess, GuessKind, PhysicalDecision, Rows, StreamedVerifyPrior, TwoRowDecode};
+use magnitude_executor::{AheadVerdict, ChainEntry, Guess, GuessKind, LogitsRef, PhysicalDecision, Rows, StreamedVerifyPrior, TwoRowDecode};
 pub use method::{
     CheckpointCompatibility, DraftCheckpoint, FrontEntry, Method, MethodCheckpoint, MethodCheckpointError,
     MethodChoice, MethodEffects, MethodRequirements, MethodState, Propose, Verification,
@@ -135,6 +135,10 @@ pub struct Options {
     pub method: MethodChoice,
     pub end_of_generation: EndOfGeneration,
     pub reasoning_budget: Option<ReasoningBudget>,
+    /// Tokens whose logits the request reads at its prompt's final position
+    /// (a decision model's labels), reported with its completion in this
+    /// order. None reads nothing.
+    pub read_logits: Option<Vec<TokenId>>,
 }
 
 /// Device-free request intent. This is the only generation value allowed to
@@ -292,6 +296,8 @@ struct GenerationCommit {
     finish: Option<FinishReason>,
     two_row: Option<TwoRowDecode>,
     settled_outcome: Option<PassOutcome>,
+    /// The read logits the round's closing chunk returned.
+    read: Option<Vec<f32>>,
 }
 
 /// A method operation's outcome consumed against private method state.
@@ -378,6 +384,9 @@ pub struct Generation {
     last_pass_outcome: Option<PassOutcome>,
     /// Live runtime pricing observed from the executor domain.
     pricing: Mutex<ObservedPricing>,
+    /// The logits of `options.read_logits`, in its order, once the chunk
+    /// closing the prompt read them.
+    read: Option<Vec<f32>>,
 }
 
 /// A target round in progress. It owns its generation from start until the
@@ -434,6 +443,16 @@ impl Generation {
         } else {
             method_factory
         };
+        if let Some(labels) = &options.read_logits {
+            // The logits are read by the chunk closing the prompt, which only
+            // a generation that selects a token runs.
+            if labels.is_empty()
+                || options.max_tokens == 0
+                || labels.iter().any(|label| label.0 as usize >= options.vocabulary)
+            {
+                return Err("read logits name no tokens, tokens outside the vocabulary, or a generation that selects none".into());
+            }
+        }
         let finish = (options.max_tokens == 0).then_some(FinishReason::Length);
         let constraint = controls::Controlled::compose(
             constraint,
@@ -471,10 +490,16 @@ impl Generation {
             active_pass: None,
             last_pass_outcome: None,
             pricing: Mutex::new(ObservedPricing::default()),
+            read: None,
         })
     }
     pub fn prompt(&self) -> &[TokenId] {
         &self.prompt
+    }
+    /// The logits of `Options::read_logits`, in its order, once the chunk
+    /// closing the prompt has read them.
+    pub fn read_logits(&self) -> Option<&[f32]> {
+        self.read.as_deref()
     }
     pub fn layout(&self) -> &InputLayout {
         &self.layout
@@ -1315,7 +1340,10 @@ impl Generation {
         end: usize,
         drafter: Option<usize>,
     ) -> Result<RoundState, String> {
-        let requirements = self.method_factory.requires();
+        let mut requirements = self.method_factory.requires();
+        if self.options.read_logits.is_some() {
+            requirements.closing_demand |= Demand::LOGITS;
+        }
         let successor_dependent = self.method_factory.priming_requires_successor();
         let prime = drafter
             .filter(|_| requirements.head && requirements.prefill_demand.contains(Demand::FEATURES))
@@ -1652,8 +1680,15 @@ impl Generation {
         samples: &[TokenId],
         guesses: Vec<Guess>,
         features: Option<FeatureRef>,
+        logits: Option<&LogitsRef>,
         reader: &mut dyn FeatureReader,
     ) -> Result<PreparedGenerationTransition, String> {
+        let read = match &self.options.read_logits {
+            Some(labels) if round.forward().demand.contains(Demand::LOGITS) => {
+                Some(read_labels(logits, labels, self.options.vocabulary)?)
+            }
+            _ => None,
+        };
         let causal_reconciliation = self.finish.is_some()
             && round.forward().kind == WorkKind::Replay
             && round.forward().selects.is_empty();
@@ -1819,6 +1854,7 @@ impl Generation {
                 finish,
                 two_row,
                 settled_outcome,
+                read,
             },
         })
     }
@@ -1845,6 +1881,9 @@ impl Generation {
         self.accepted_position = transition.accepted_position;
         self.finish = transition.finish;
         self.two_row = transition.two_row;
+        if transition.read.is_some() {
+            self.read = transition.read;
+        }
         self.active_pass = None;
         if let Some(outcome) = transition.settled_outcome {
             if let Some(settled) = self.pass_outcomes.record_verdict(outcome) {
@@ -2013,16 +2052,28 @@ impl StartedRound {
     /// Prepare acceptance, grammar, method effects, counters, and publication
     /// against private state. The round stays started until the executor has
     /// reconciled the returned decision.
+    /// `logits` are the round's exported logits rows, which a round reading
+    /// logits (`Options::read_logits`) returns for the chunk closing its
+    /// prompt.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_round_transition(
         &self,
         request: RequestId,
         samples: &[TokenId],
         guesses: Vec<Guess>,
         features: Option<FeatureRef>,
+        logits: Option<&LogitsRef>,
         reader: &mut dyn FeatureReader,
     ) -> Result<PreparedGenerationTransition, String> {
-        self.generation
-            .prepare_round_transition(&self.round, request, samples, guesses, features, reader)
+        self.generation.prepare_round_transition(
+            &self.round,
+            request,
+            samples,
+            guesses,
+            features,
+            logits,
+            reader,
+        )
     }
 
     /// Apply a fully checked transition after physical state reconciliation,
@@ -2279,6 +2330,7 @@ mod seal_front_pass_real_pricing_tests {
 
     fn fronting_generation(proposals: usize, chain: Vec<Guess>) -> Generation {
         let options = Options {
+            read_logits: None,
             max_tokens: 64,
             output_capacity: 64,
             context_limit: 512,
@@ -2777,7 +2829,7 @@ mod seal_front_pass_real_pricing_tests {
             panic!("expected plain round");
         };
         let plain_transition = plain_round
-            .prepare_round_transition(RequestId(1), &[TokenId(11)], Vec::new(), None, &mut ZeroReader)
+            .prepare_round_transition(RequestId(1), &[TokenId(11)], Vec::new(), None, None, &mut ZeroReader)
             .unwrap();
         let (trailing, _) = plain_round.commit(plain_transition);
         let Ok(RoundStart::Target(started)) = trailing.start_round(RequestId(1), 16, FrontGrant::Verify(1)) else {
@@ -2785,7 +2837,7 @@ mod seal_front_pass_real_pricing_tests {
         };
         let features = FeatureRef::logical(magnitude_executor::ResourceDomainId::new("test").unwrap(), 1, 4).unwrap();
         let transition = started
-            .prepare_round_transition(RequestId(1), &[TokenId(12)], Vec::new(), Some(features), &mut ZeroReader)
+            .prepare_round_transition(RequestId(1), &[TokenId(12)], Vec::new(), Some(features), None, &mut ZeroReader)
             .unwrap();
         let (trailing, _effects) = started.commit(transition);
         let Ok(RoundStart::Method(_, ops)) = trailing.start_round(RequestId(1), 16, FrontGrant::Verify(1)) else {
@@ -2800,4 +2852,21 @@ mod seal_front_pass_real_pricing_tests {
             "trailing Verify(1) grant must draft 1 proposal, never 0"
         );
     }
+}
+
+/// The logits of `labels` in the one row a chunk closing a prompt exports.
+fn read_labels(logits: Option<&LogitsRef>, labels: &[TokenId], vocabulary: usize) -> Result<Vec<f32>, String> {
+    let logits = logits.ok_or("a round reading logits exported none")?;
+    if logits.rows() != 1 {
+        return Err(format!("a closing chunk exported {} logits rows, not one", logits.rows()));
+    }
+    let row = logits.read_to_host().map_err(|error| error.to_string())?;
+    if row.len() < vocabulary {
+        return Err("an exported logits row is narrower than the vocabulary".into());
+    }
+    labels
+        .iter()
+        .map(|label| Some(row[label.0 as usize]).filter(|logit| logit.is_finite()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| "a read logit is not finite".into())
 }

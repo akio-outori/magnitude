@@ -121,6 +121,7 @@ fn generate(
     };
     let definition = host.definition();
     let options = Options {
+        read_logits: None,
         max_tokens: 32,
         output_capacity: 16,
         context_limit: usize::try_from(definition.decoder.context_limit)

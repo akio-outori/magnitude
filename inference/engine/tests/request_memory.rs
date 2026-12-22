@@ -61,6 +61,7 @@ fn unbounded(host: &mut Host, vocabulary: usize) -> Stream {
         prompt.clone(),
         InputLayout::new(PROMPT, vec![]).unwrap(),
         Options {
+            read_logits: None,
             max_tokens: CONTEXT - PROMPT + 1,
             output_capacity: CONTEXT,
             context_limit: CONTEXT,

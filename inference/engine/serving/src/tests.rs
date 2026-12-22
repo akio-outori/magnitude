@@ -119,6 +119,8 @@ struct Observed {
     cancelled: AtomicBool,
     /// Set when a pending model binding was dropped.
     binding_dropped: AtomicBool,
+    /// Every decision request: its model, state and questions.
+    decisions: Mutex<Vec<(String, Value, serde_json::Map<String, Value>)>>,
 }
 
 struct Scripted {
@@ -150,6 +152,30 @@ struct ScriptedInvocation {
 }
 
 impl ModelInvocation for ScriptedInvocation {
+    /// Answers every question with its own name as the choice.
+    fn decide(
+        self: Box<Self>,
+        request: magnitude_engine::chat::DecisionRequest,
+    ) -> futures_util::future::BoxFuture<'static, Result<magnitude_engine::chat::Decided, ServingError>>
+    {
+        let answers = request
+            .questions
+            .keys()
+            .map(|id| (id.clone(), json!({"type": "choice", "choice": id})))
+            .collect();
+        self.observed.decisions.lock().unwrap().push((
+            self.model.clone(),
+            request.state,
+            request.questions,
+        ));
+        Box::pin(async move {
+            Ok(magnitude_engine::chat::Decided {
+                answers,
+                input_tokens: 5,
+            })
+        })
+    }
+
     fn generate(self: Box<Self>, request: GenerationRequest) -> GenerationStream {
         self.observed
             .requests
@@ -2749,4 +2775,57 @@ async fn responses_end_a_call_cut_off_by_the_output_limit_incomplete_in_both_mod
         Value::Array(stream.concluded.await.unwrap()),
         terminal["output"]
     );
+}
+
+// ---------------------------------------------------------------------------
+// System One decisions
+
+#[tokio::test]
+async fn systemone_answers_each_question_in_request_order() {
+    let source = Scripted::new(Script::text("unused"));
+    let observed = source.observed.clone();
+    let reply = send(
+        app(source),
+        "/v1/systemone",
+        &[],
+        json!({
+            "model": "test-model",
+            "state": {"message": "charged twice"},
+            "questions": {
+                "route": {"type": "choice", "instructions": "Which team?", "criteria": {"billing": null}},
+                "angry": {"type": "noul", "instructions": "Is the customer angry?"}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let body: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(body["model"], "test-model");
+    assert_eq!(
+        body["answers"].as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["route", "angry"]
+    );
+    assert_eq!(body["usage"], json!({"input_tokens": 5, "output_tokens": 0}));
+    let decisions = observed.decisions.lock().unwrap();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].1, json!({"message": "charged twice"}));
+}
+
+#[tokio::test]
+async fn systemone_refuses_requests_it_cannot_ask() {
+    let question = json!({"q": {"type": "noul", "instructions": "Yes?"}});
+    for (body, param) in [
+        (json!({"model": "test-model", "questions": question}), "state"),
+        (json!({"model": "test-model", "state": "s", "questions": {}}), "questions"),
+        (
+            json!({"model": "test-model", "state": "s", "questions": question, "images": ["data:image/png;base64,AA=="]}),
+            "images",
+        ),
+        (json!({"state": "s", "questions": question}), "model"),
+    ] {
+        let reply = send(app(Scripted::new(Script::text("unused"))), "/v1/systemone", &[], body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(body["error"]["param"], param, "{body}");
+    }
 }

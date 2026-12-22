@@ -79,6 +79,7 @@ fn each_run_reconciles_at_most_one_cpu_flight() {
         prompt.clone(),
         InputLayout::new(prompt.len(), vec![]).unwrap(),
         Options {
+            read_logits: None,
             max_tokens: MAX_TOKENS,
             output_capacity: MAX_TOKENS,
             context_limit: 1024,

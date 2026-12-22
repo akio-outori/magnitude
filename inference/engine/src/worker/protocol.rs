@@ -298,6 +298,8 @@ pub enum WorkerMessage {
         usage: DetailedUsage,
         method: String,
         timings: ExecutionTimings,
+        /// The logits the request read (`Options::read_logits`).
+        read_logits: Option<Vec<f32>>,
     },
     Failed { request_id: HostRequestId, error: RequestError },
     /// `None` when the request is not live in the worker.

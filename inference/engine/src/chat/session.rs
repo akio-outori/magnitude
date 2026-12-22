@@ -332,6 +332,7 @@ async fn finish(
             usage,
             method: _,
             timings,
+            read_logits: _,
         } => (finish, usage, timings),
         RequestEvent::Failed(error) => {
             return events

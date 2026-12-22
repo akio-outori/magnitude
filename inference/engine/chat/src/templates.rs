@@ -625,6 +625,12 @@ impl TemplateBundle {
         inspection.get_or_init(|| self.inspect()).clone()
     }
 
+    /// The artifact's special tokens every template of the bundle renders
+    /// with.
+    pub fn special_tokens(&self) -> &SpecialTokens {
+        &self.special_tokens
+    }
+
     /// The default variant's source text.
     pub fn default_source(&self) -> &str {
         &self.variants[&self.default].variant.source

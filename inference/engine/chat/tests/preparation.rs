@@ -452,6 +452,7 @@ fn json_constrained_generation_starts_with_and_without_forced_runs() {
     .unwrap();
     for forced_quantum in [0, 4] {
         let options = Options {
+            read_logits: None,
             max_tokens: 64,
             output_capacity: 16,
             context_limit: 256,
