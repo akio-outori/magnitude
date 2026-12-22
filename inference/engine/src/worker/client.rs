@@ -49,6 +49,8 @@ pub enum RequestEvent {
         usage: DetailedUsage,
         method: String,
         timings: ExecutionTimings,
+        /// The logits the request read (`Options::read_logits`).
+        read_logits: Option<Vec<f32>>,
     },
     Failed(RequestError),
 }
@@ -444,6 +446,7 @@ impl State {
                 usage,
                 method,
                 timings,
+                read_logits,
             } => self.event(
                 request_id,
                 RequestEvent::Completed {
@@ -451,6 +454,7 @@ impl State {
                     usage,
                     method,
                     timings,
+                    read_logits,
                 },
             )?,
             WorkerMessage::Failed { request_id, error } => {

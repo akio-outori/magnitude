@@ -20,7 +20,7 @@ pub use error::{Error, SplitError};
 pub use identity::{ArtifactIdentity, PackageIdentity};
 pub use layout::{BoundaryRule, InputLayout, InputSpan, PromptCoordinates};
 pub use package::{ComponentFile, ComponentManifest, Package, PackageHeaders, PackageManifest, model_store};
-pub use payload::{TemplatePayload, TemplateSource, TokenizerPayload};
+pub use payload::{DecisionPayload, TemplatePayload, DECISION_TEMPLATE, TemplateSource, TokenizerPayload};
 pub use preprocessing::{
     ImageProcessor, ImageProcessorConfig, ImageResize, Resampling, MAX_IMAGES_PER_REQUEST,
 };

@@ -108,6 +108,7 @@ fn greedy(prompt: &[TokenId], vocabulary: usize, max_tokens: usize) -> Generatio
         prompt.to_vec(),
         InputLayout::new(prompt.len(), vec![]).unwrap(),
         Options {
+            read_logits: None,
             max_tokens,
             output_capacity: max_tokens,
             context_limit: 1024,
@@ -447,6 +448,7 @@ fn concurrent_mtp_first_head_bind_reconciles_memory() {
                 tokens.clone(),
                 InputLayout::new(tokens.len(), vec![]).unwrap(),
                 Options {
+                    read_logits: None,
                     max_tokens: 16,
                     output_capacity: 16,
                     context_limit: 1024,
@@ -539,6 +541,7 @@ fn admission_reclaims_under_a_real_process_limit() {
             vec![TokenId(1); prompt_tokens],
             InputLayout::new(prompt_tokens, vec![]).unwrap(),
             Options {
+                read_logits: None,
                 max_tokens: 64,
                 output_capacity: 16,
                 context_limit: 1024,

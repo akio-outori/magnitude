@@ -53,7 +53,14 @@ pub fn gguf_templates(
     tokenizer: &TokenizerPayload,
 ) -> Result<TemplateBundle, String> {
     let mut variants = BTreeMap::new();
-    for item in &templates.sources {
+    // The decision template renders a question, not messages: it is the
+    // decision readout's (`crate::decision::DecisionReadout`), never a chat
+    // variant.
+    for item in templates
+        .sources
+        .iter()
+        .filter(|item| item.name != magnitude_artifacts::DECISION_TEMPLATE)
+    {
         variants.insert(
             item.name.clone(),
             TemplateVariant {

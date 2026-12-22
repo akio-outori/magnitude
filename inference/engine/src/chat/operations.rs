@@ -40,7 +40,7 @@ pub struct PreparedInput {
     pub user_branch: Option<usize>,
 }
 
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs() as i64)

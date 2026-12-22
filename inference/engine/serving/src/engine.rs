@@ -5,8 +5,10 @@
 use crate::error::{ModelUnavailable, ServingError};
 use crate::source::{GenerationEvent, GenerationStream, HostChat, ModelInvocation};
 use magnitude_chat::{ChatInput, GenerationRequest};
+use futures_util::future::BoxFuture;
 use magnitude_engine::chat::{
-    self, AppliedTemplate, ModelProperties, SessionError, SessionEvent, SessionLimits,
+    self, AppliedTemplate, Decided, DecisionRequest, ModelProperties, SessionError, SessionEvent,
+    SessionLimits,
 };
 use magnitude_engine::host::HostArtifacts;
 use magnitude_engine::invocation::{Invocation, InvocationError};
@@ -79,6 +81,12 @@ impl ModelInvocation for EngineInvocation {
             }
         });
         GenerationStream::new(receiver)
+    }
+
+    fn decide(self: Box<Self>, request: DecisionRequest) -> BoxFuture<'static, Result<Decided, ServingError>> {
+        Box::pin(async move {
+            Ok(chat::decide(self.invocation, request, self.limits.output_capacity).await?)
+        })
     }
 }
 

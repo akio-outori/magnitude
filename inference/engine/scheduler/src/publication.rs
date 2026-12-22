@@ -101,6 +101,8 @@ pub enum Publication {
         usage: DetailedUsage,
         method: String,
         timings: RequestTimings,
+        /// The logits the request read (`Options::read_logits`).
+        read_logits: Option<Vec<f32>>,
     },
     Failed(RequestError),
 }
@@ -400,12 +402,14 @@ impl PublicationSender {
         usage: DetailedUsage,
         method: String,
         timings: RequestTimings,
+        read_logits: Option<Vec<f32>>,
     ) {
         self.record_terminal(Publication::Completed {
             finish,
             usage,
             method,
             timings,
+            read_logits,
         });
     }
 
@@ -670,6 +674,7 @@ mod tests {
             },
             "plain".into(),
             RequestTimings::default(),
+            None,
         );
         assert_eq!(
             next(&mut receiver),

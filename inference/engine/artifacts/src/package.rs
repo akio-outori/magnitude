@@ -1,6 +1,6 @@
 use crate::{
     gguf::{self, Directory, FileHeaders, GgufArtifact, HeaderSource, TensorDescriptor},
-    ArtifactIdentity, Error, PackageIdentity, SplitError, TemplatePayload, TokenizerPayload,
+    ArtifactIdentity, DecisionPayload, Error, PackageIdentity, SplitError, TemplatePayload, TokenizerPayload,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -296,6 +296,7 @@ pub struct Package {
     identity: PackageIdentity,
     tokenizer: TokenizerPayload,
     templates: TemplatePayload,
+    decision: Option<DecisionPayload>,
 }
 
 impl Package {
@@ -357,6 +358,7 @@ impl Package {
             target.directory(),
             &component_files(&target)[0].path.display().to_string(),
         )?;
+        let decision = DecisionPayload::from_directory(target.directory())?;
         Ok(Self {
             target,
             store,
@@ -365,6 +367,7 @@ impl Package {
             identity,
             tokenizer,
             templates,
+            decision,
         })
     }
 
@@ -473,6 +476,11 @@ impl Package {
 
     pub fn templates(&self) -> &TemplatePayload {
         &self.templates
+    }
+
+    /// The decision readout the target declares, when it is a decision model.
+    pub fn decision(&self) -> Option<&DecisionPayload> {
+        self.decision.as_ref()
     }
 
     pub fn manifest(&self) -> PackageManifest {

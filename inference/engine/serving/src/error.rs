@@ -5,6 +5,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use magnitude_chat::{ChatError, output::JournalError};
+use magnitude_engine::chat::DecisionError;
 use magnitude_engine::error::{LoadError, RequestError, UnloadCause};
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -96,6 +97,15 @@ impl From<ChatError> for ServingError {
 impl From<RequestError> for ServingError {
     fn from(error: RequestError) -> Self {
         Self::Request(error)
+    }
+}
+
+impl From<DecisionError> for ServingError {
+    fn from(error: DecisionError) -> Self {
+        match error {
+            DecisionError::Chat(error) => Self::Chat(error),
+            DecisionError::Request(error) => Self::Request(error),
+        }
     }
 }
 

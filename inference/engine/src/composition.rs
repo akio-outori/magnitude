@@ -80,10 +80,17 @@ impl EngineConfiguration {
             ResolveError::Unsupported(UnsupportedModel::unreadable(error.to_string()))
         })?;
         let invalid = |reason: String| ResolveError::InvalidConfiguration { reason };
-        let model = self
+        let mut model = self
             .model
             .resolve_admitted(definition, host.draft_unavailable())
             .map_err(invalid)?;
+        // A decision model's answers are read from its logits: every row its
+        // launches select may be a question's final row.
+        if host.decision().is_some() {
+            model.exported_logits_rows = model
+                .exported_logits_rows
+                .max(self.service.selection_bound());
+        }
         let manifest = ExecutionManifest::new(
             package_manifest,
             definition.clone(),

@@ -120,7 +120,19 @@ fn stage_outcome(
         );
     }
     let features = common_features(rows, features_required)?;
-    round.prepare_round_transition(request, &samples, guesses.clone(), features, reader)
+    let logits = exported_logits(rows)?;
+    round.prepare_round_transition(request, &samples, guesses.clone(), features, logits, reader)
+}
+
+/// The one logits row a forward exports: a target round projects logits
+/// only for the chunk closing a prompt that reads them, a single row.
+fn exported_logits(rows: &[RowResult]) -> Result<Option<&magnitude_executor::LogitsRef>, String> {
+    let mut exported = rows.iter().filter_map(|row| row.logits.as_ref());
+    let logits = exported.next();
+    if exported.next().is_some() {
+        return Err("a target round exported more than one logits row".into());
+    }
+    Ok(logits)
 }
 
 /// A forward may attach one aggregate `[rows, D]` lease to exactly one row, or
@@ -178,6 +190,7 @@ mod tests {
     #[test]
     fn chained_decode_uses_device_only_features_while_verify_requires_host_lease() {
         let options = Options {
+            read_logits: None,
             max_tokens: 16,
             output_capacity: 16,
             context_limit: 64,

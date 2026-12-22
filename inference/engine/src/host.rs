@@ -15,6 +15,7 @@ use magnitude_artifacts::{
 use magnitude_chat::{
     ByteBpeTokenizer, SpecialTokens, TemplateBundle, TemplateInspection,
     artifacts::{gguf_byte_bpe, gguf_templates},
+    decision::DecisionReadout,
     request::ImageInput,
 };
 use magnitude_executor::{image_cell_limit, MAX_IMAGE_CELLS};
@@ -48,6 +49,8 @@ pub struct HostArtifacts {
     inspection: TemplateInspection,
     media: Option<ImageProcessor>,
     input_adapter: Arc<dyn ModelInputAdapter + Send + Sync>,
+    /// A decision model's readout, which its load exports the logits of.
+    decision: Option<Arc<DecisionReadout>>,
 }
 
 struct TokenizerMarkers<'a>(&'a ByteBpeTokenizer);
@@ -322,6 +325,16 @@ impl HostArtifacts {
         let inspection = templates
             .inspect_cached()
             .map_err(|detail| ResolveError::Unsupported(UnsupportedModel::chat_template(detail)))?;
+        let decision = package
+            .decision()
+            .map(|decision| {
+                DecisionReadout::interpret(decision, package.templates(), &templates, &tokenizer)
+                    .map(Arc::new)
+                    .map_err(|detail| {
+                        ResolveError::Unsupported(UnsupportedModel::chat_template(detail))
+                    })
+            })
+            .transpose()?;
         let media = media_processor(&definition).map_err(unsupported)?;
         let input_adapter = family
             .input_adapter(&definition, &TokenizerMarkers(&tokenizer))
@@ -361,7 +374,13 @@ impl HostArtifacts {
             inspection,
             media,
             input_adapter,
+            decision,
         })
+    }
+
+    /// The decision readout of a decision model.
+    pub fn decision(&self) -> Option<&Arc<DecisionReadout>> {
+        self.decision.as_ref()
     }
 
     /// These artifacts for a load whose device encodes at most `cells` cells

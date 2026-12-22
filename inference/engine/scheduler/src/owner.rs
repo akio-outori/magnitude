@@ -2211,6 +2211,7 @@ impl<F: ProgramFamily> Service<F> {
                         generation.detailed_usage(),
                         generation.method_identity().to_owned(),
                         record.clock.timings(Instant::now()),
+                        generation.read_logits().map(<[f32]>::to_vec),
                     ),
                 }
             }
@@ -4330,6 +4331,7 @@ impl<F: ProgramFamily> Service<F> {
                         generation.detailed_usage(),
                         generation.method_identity().to_owned(),
                         record.clock.timings(Instant::now()),
+                        generation.read_logits().map(<[f32]>::to_vec),
                     ),
                 }
             }
@@ -4671,6 +4673,7 @@ mod termination_tests {
     /// A test generation's options: at most `max_tokens`, by `method`.
     pub(super) fn options(max_tokens: usize, method: MethodChoice) -> Options {
         Options {
+            read_logits: None,
             max_tokens,
             output_capacity: 4,
             context_limit: 32,
@@ -4863,7 +4866,7 @@ mod pending_retention_tests {
         let Ok(RoundStart::Target(round)) = generation.start_round(RequestId(1), 4, FrontGrant::UpTo(0)) else {
             panic!("prompt round")
         };
-        let transition = round.prepare_round_transition(RequestId(1), &[magnitude_generation::TokenId(3)], Vec::new(), None, &mut NoFeatures).unwrap();
+        let transition = round.prepare_round_transition(RequestId(1), &[magnitude_generation::TokenId(3)], Vec::new(), None, None, &mut NoFeatures).unwrap();
         let (mut generation, _) = round.commit(transition);
         generation.discard_output();
         assert_eq!(generation.finish_reason(), Some(FinishReason::Length));
@@ -4872,7 +4875,7 @@ mod pending_retention_tests {
         let parked = State::Parked(round, Work::new(vec![work]).unwrap(), Some(Wait { at: AvailabilityEpoch::default(), on: WaitsOn::Memory }));
         assert!(parked.settled().is_none());
         let State::Parked(round, _, _) = parked else { unreachable!() };
-        let transition = round.prepare_round_transition(RequestId(1), &[], Vec::new(), None, &mut NoFeatures).unwrap();
+        let transition = round.prepare_round_transition(RequestId(1), &[], Vec::new(), None, None, &mut NoFeatures).unwrap();
         let (generation, _) = round.commit(transition);
         // These are exactly the old publication predicates: all are satisfied
         // before the priming continuation has become eligible to run.
@@ -4969,6 +4972,7 @@ mod claim_tests {
             vec![TokenId(1), TokenId(2), TokenId(3), TokenId(4)],
             InputLayout::new(4, vec![]).unwrap(),
             Options {
+                read_logits: None,
                 max_tokens: 2,
                 output_capacity: 4,
                 context_limit: 8,
@@ -5043,6 +5047,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let mut owner = Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap();
         let unbounded = || {
             let options = Options {
+                read_logits: None,
                 max_tokens: CONTEXT - PROMPT + 1,
                 output_capacity: 4,
                 context_limit: CONTEXT,
@@ -5313,6 +5318,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let vocabulary = definition.decoder.vocabulary as usize;
         let prompt = || {
             let options = Options {
+                read_logits: None,
                 max_tokens: 2,
                 output_capacity: 4,
                 context_limit: 2 * PROMPT,
@@ -5541,6 +5547,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let capacity = PrefixCacheCapacity { max_entries: 4, workload_state_bytes: u64::MAX };
         let mut owner = Owner::with_prefix_cache_capacity(domain, bindings, limits(), capacity, Arc::new(NoWakes)).unwrap();
         let options = Options {
+            read_logits: None,
             max_tokens: 4,
             output_capacity: 4,
             context_limit: 8,
@@ -5574,7 +5581,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let Ok(RoundStart::Target(round)) = generation.start_round(id, 4, FrontGrant::UpTo(0)) else {
             panic!("prompt target round");
         };
-        let transition = round.prepare_round_transition(id, &[stop], Vec::new(), None, &mut NoFeatures).unwrap();
+        let transition = round.prepare_round_transition(id, &[stop], Vec::new(), None, None, &mut NoFeatures).unwrap();
         let (generation, _) = round.commit(transition);
         assert_eq!(generation.finish_reason(), Some(FinishReason::Stop));
         assert!(owes_reconciliation(&record, &generation), "post-stop request owes reconciliation");
@@ -5676,6 +5683,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let mut owner = Owner::with_prefix_cache_capacity(domain, bindings, limits(), capacity, Arc::new(NoWakes)).unwrap();
         let make_gen = |tokens: Vec<TokenId>| {
             let options = Options {
+                read_logits: None,
                 max_tokens: 2,
                 output_capacity: 4,
                 context_limit: 512,
@@ -5743,6 +5751,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         let mut owner = Owner::with_prefix_cache_capacity(domain, bindings, limits(), capacity, Arc::new(NoWakes)).unwrap();
         let make_gen = |question: u32| {
             let options = Options {
+                read_logits: None,
                 max_tokens: 2,
                 output_capacity: 4,
                 context_limit: 512,
@@ -5972,6 +5981,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
     #[inline(never)]
     fn make_gen_for(vocabulary: usize, prompt_len: usize, max_tokens: usize) -> Generation {
         let options = Options {
+            read_logits: None,
             max_tokens,
             output_capacity: 4,
             context_limit: 4096,
@@ -6348,7 +6358,7 @@ mod front_rows_tests {
     /// `round` committed with `samples`, its exact row's selection, and
     /// `chain`, the head launch behind it's.
     fn commit(id: RequestId, round: StartedRound, samples: &[TokenId], chain: Vec<Guess>) -> Generation {
-        let transition = round.prepare_round_transition(id, samples, chain, Some(features()), &mut NoFeatures).unwrap();
+        let transition = round.prepare_round_transition(id, samples, chain, Some(features()), None, &mut NoFeatures).unwrap();
         round.commit(transition).0
     }
 
@@ -6740,7 +6750,7 @@ mod front_rows_tests {
         let Membership::Started(round) = built.members.remove(&deep).unwrap().state else {
             panic!("a decode round starts");
         };
-        let transition = round.prepare_round_transition(deep, &[TokenId(5), TokenId(9), TokenId(11)], Vec::new(), Some(features()), &mut Zeros).unwrap();
+        let transition = round.prepare_round_transition(deep, &[TokenId(5), TokenId(9), TokenId(11)], Vec::new(), Some(features()), None, &mut Zeros).unwrap();
         let generation = round.commit(transition).0;
         assert_eq!(generation.generated(), [TokenId(3), TokenId(4), TokenId(5), TokenId(9)]);
         assert_eq!(generation.front_guess(), Some(GuessKind::Head), "it drafts its chain first");
@@ -6804,7 +6814,7 @@ mod front_rows_tests {
         };
         // Its first guess stood and its second fell: the pairs of 5 and 9
         // trail the head.
-        let transition = round.prepare_round_transition(trailing, &[TokenId(5), TokenId(9), TokenId(11)], Vec::new(), Some(features()), &mut Zeros).unwrap();
+        let transition = round.prepare_round_transition(trailing, &[TokenId(5), TokenId(9), TokenId(11)], Vec::new(), Some(features()), None, &mut Zeros).unwrap();
         let generation = round.commit(transition).0;
         let reserved = reserve(vec![(trailing, generation), (other, with_chain(other, &[]))], 2);
         let fronts = FrontRows::of(reserved.iter().map(|(id, round)| (*id, round.front_guess())), 2, verifying_all).unwrap();

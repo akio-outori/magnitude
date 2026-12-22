@@ -135,6 +135,7 @@ fn greedy(prompt: &[TokenId], vocabulary: usize, max_tokens: usize) -> Generatio
         prompt.to_vec(),
         InputLayout::new(prompt.len(), vec![]).unwrap(),
         Options {
+            read_logits: None,
             max_tokens,
             output_capacity: max_tokens,
             context_limit: CONTEXT,

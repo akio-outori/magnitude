@@ -724,6 +724,7 @@ mod tests {
             tokens.clone(),
             layout.clone(),
             Options {
+                read_logits: None,
                 max_tokens: 1,
                 output_capacity: 1,
                 context_limit: 8,

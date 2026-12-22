@@ -655,6 +655,7 @@ fn decoded(
     let input = host.prepare_input(prompt.to_vec(), &[]).map_err(|error| error.to_string())?;
     let definition = host.definition();
     let options = Options {
+        read_logits: None,
         max_tokens,
         output_capacity: 16,
         context_limit: context_limit(engine)?,

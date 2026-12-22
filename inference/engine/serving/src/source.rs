@@ -10,7 +10,7 @@ use magnitude_chat::{
     output::{Completion, OutputEvent, Progress, TimingSnapshot},
     ChatInput, GenerationRequest,
 };
-use magnitude_engine::chat::{AppliedTemplate, ModelProperties};
+use magnitude_engine::chat::{AppliedTemplate, Decided, DecisionRequest, ModelProperties};
 use serde::Serialize;
 use std::sync::Arc;
 use utoipa::ToSchema;
@@ -107,6 +107,10 @@ pub trait ServedModels: Send + Sync + 'static {
 pub trait ModelInvocation: Send {
     /// Start generating. Dropping the returned stream cancels the request.
     fn generate(self: Box<Self>, request: GenerationRequest) -> GenerationStream;
+
+    /// Answer a decision model's questions (`/v1/systemone`). Dropping the
+    /// returned future cancels its requests.
+    fn decide(self: Box<Self>, request: DecisionRequest) -> BoxFuture<'static, Result<Decided, ServingError>>;
 }
 
 /// Chat semantics that run on the host alone, with the same rendering and

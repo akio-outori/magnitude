@@ -93,6 +93,7 @@ fn sampled(prompt: &[TokenId], vocabulary: usize, seed: u64) -> Generation {
         prompt.to_vec(),
         InputLayout::new(prompt.len(), vec![]).unwrap(),
         Options {
+            read_logits: None,
             max_tokens: OUTPUT,
             output_capacity: OUTPUT,
             context_limit: 1024,
