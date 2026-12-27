@@ -27,6 +27,7 @@ import torch
 from gguf.constants import GGMLQuantizationType
 
 from magnitude_references import digest
+from magnitude_references.adapters import Adapter
 from magnitude_references.gguf import Package, TensorInfo, dequantize
 from magnitude_references.perturbation import UE8M0 as UE8M0_CODES, Format, Perturbation
 
@@ -122,10 +123,16 @@ class Weights:
 
     Every read takes its bytes through `stored`, which applies the storage-resolution `perturbation` when the
     reference runs one (`perturbation.py`), so each stored value moves once, by its identity, however it is
-    read."""
+    read.
 
-    def __init__(self, package: Package, device: torch.device, cache: bool, perturbation: Perturbation | None = None):
+    With an `adapter` (`adapters.py`), every adapted matrix reads as its base value plus the adapter's s B A, added in
+    the stored layout, so the family's own transforms of the matrix (row permutations, v-head order) apply to the
+    adapted value as they do to the base one."""
+
+    def __init__(self, package: Package, device: torch.device, cache: bool, perturbation: Perturbation | None = None,
+                 adapter: Adapter | None = None):
         self.package, self.device, self.cache, self.perturbation = package, device, cache, perturbation
+        self.adapter = adapter
         torch.set_num_threads(THREADS)  # this thread's team size (`THREADS`): the reference runs here
         assert not torch.backends.mkldnn.enabled, "oneDNN sizes its own teams from the host: a reference keeps it off"
         self.values: dict[str, torch.Tensor] = {}
@@ -152,11 +159,17 @@ class Weights:
     def __call__(self, name: str) -> torch.Tensor:
         if name in self.values:
             return self.values[name]
-        value = self.scaled(name, torch.from_numpy(self.decode(name)).to(self.device))
+        value = self.adapted(name, self.scaled(name, torch.from_numpy(self.decode(name)).to(self.device)))
         self.read.add(name)
         if self.cache:
             self.values[name] = value
         return value
+
+    def adapted(self, name: str, value: torch.Tensor, expert: int | None = None) -> torch.Tensor:
+        """`value` (`name`'s matrix, or its `expert`'s) plus the adapter's s B A, when the adapter adapts `name`."""
+        if self.adapter is None or (delta := self.adapter.delta(name, self.device, expert)) is None:
+            return value
+        return value + delta
 
     def decode(self, name: str) -> np.ndarray:
         """`name`'s float32 values (NumPy order), its GGUF rows stored, moved and decoded in parts on the decode
@@ -243,7 +256,7 @@ class Weights:
         key = f"{name}#{index}"
         if key in self.values:
             return self.values[key]
-        value = self.decode_expert(name, index)
+        value = self.adapted(name, self.decode_expert(name, index), index)
         self.read.add(name)
         if self.cache:
             self.values[key] = value
@@ -278,6 +291,7 @@ class Weights:
         """Rows `indices` (any shape) of a 2-D tensor, dequantizing only the rows used (large tables)."""
         if name in self.values:
             return self.values[name][indices]
+        assert self.adapter is None or name not in self.adapter.targets, f"{name}: a row table read is never adapted"
         info = self.package.info(name)
         if len(info.shape) != 2:
             raise ValueError(f"{name} is not a matrix: {info.shape}")
@@ -705,16 +719,17 @@ class Reference:
 
     @classmethod
     def open(cls, package: Package, device: torch.device, cache: bool, layers: int | None = None,
-             variant: str | None = None) -> Reference:
+             variant: str | None = None, adapter: Adapter | None = None) -> Reference:
         """The reference of `package`, in its model numerics, the named measurement `variant` (`variants`), or its
         numerics over storage-resolution-perturbed stored values (`perturbed:<seed>`, `perturbation.py`).
-        `cache=False` streams: every layer's weights are dequantized when the layer runs and dropped after."""
+        `cache=False` streams: every layer's weights are dequantized when the layer runs and dropped after. With an
+        `adapter`, the reference is of the adapted model (`adapters.py`)."""
         perturbation = Perturbation.of(variant)
         if variant is not None and perturbation is None and variant not in cls.variants:
             raise ValueError(f"{package.architecture} has no reference variant {variant!r}: "
                              f"{sorted(cls.variants)} or perturbed:<seed>")
         options = cls.variants[variant] if variant in cls.variants else {}
-        return cls(package, Weights(package, device, cache, perturbation), layers, **options)
+        return cls(package, Weights(package, device, cache, perturbation, adapter), layers, **options)
 
     def hidden(self, tokens: torch.Tensor, taps: tuple[int, ...] = ()) -> tuple[torch.Tensor, list[torch.Tensor]]:
         raise NotImplementedError

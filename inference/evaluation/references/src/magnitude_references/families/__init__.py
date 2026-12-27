@@ -5,6 +5,7 @@ from pathlib import Path
 
 import torch
 
+from magnitude_references.adapters import Adapter
 from magnitude_references.families.deepseek41 import DeepSeek41Reference
 from magnitude_references.families.gemma4 import Gemma4Reference
 from magnitude_references.families.glm5next import Glm5NextReference
@@ -71,7 +72,7 @@ def reference_of(package: Package) -> type[Reference]:
 
 
 def open_reference(model: Path | Package, device: torch.device, cache: bool, layers: int | None = None,
-                   variant: str | None = None) -> Reference:
-    """The family reference of a GGUF (`Reference.open`)."""
+                   variant: str | None = None, adapter: Adapter | None = None) -> Reference:
+    """The family reference of a GGUF (`Reference.open`), adapted by `adapter` when given."""
     package = model if isinstance(model, Package) else Package.local(Path(model))
-    return reference_of(package).open(package, device, cache, layers, variant)
+    return reference_of(package).open(package, device, cache, layers, variant, adapter)
