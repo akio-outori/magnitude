@@ -2,7 +2,8 @@
 // The operator's form launch forms each product row as F32 (`rows`) and its
 // Q8 blocks. `dense_output_rows` gives each work item ROWS down weight rows,
 // which it projects against every operand row: result = the residual row
-// plus the projection published to A, as the portable body adds it.
+// plus the projection (and its low-rank term, when adapted) published to A,
+// as the portable body adds it.
 
 use lib::core::{activation, functions};
 use lib::projection::projection;
@@ -27,6 +28,8 @@ fn dense_output_rows<L: Isa, E: Elements>(
         cx.arg_out_rows(),
         cx.result_0(),
     );
+    // The down weight's low-rank term (`adapt_rows`): row `row` of L through the up rows of these H columns.
+    let (low_rows, low_up, rank) = (cx.arg_low_rows(), cx.arg_low_up(), cx.dim_r() as usize);
     let (streams, inject_width) = (cx.dim_sn() as usize, cx.dim_in() as usize);
     let down_scale = if cx.dim_ds() == 0 { 1.0 } else { cx.arg_down_scale().get([0]) };
     // SAFETY: the form launch (or the operand's producer) wrote every row before this launch.
@@ -48,7 +51,13 @@ fn dense_output_rows<L: Isa, E: Elements>(
                     streams,
                     inject_width,
                     stream,
-                    |column| activation::publish::<E::A>(down_scale * projected[column]),
+                    |column| {
+                        activation::publish::<E::A>(projection::adapt(
+                            down_scale * projected[column],
+                            low_rows.span([row, 0], rank),
+                            low_up.span([rows.start + column, 0], rank),
+                        ))
+                    },
                     |at| inject.get([row, at]),
                     |from| residual.span([source_row, from * h + rows.start], rows.len()),
                     out,

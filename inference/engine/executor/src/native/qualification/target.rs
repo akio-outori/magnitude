@@ -593,6 +593,8 @@ fn qualify_dense(
                     out_rows: &fixture.out_rows,
                     down_scale: &scale(binding.scales.down)?,
                     down_bound: &any_row_bound(charges, output, "DB", "dense_output", &label)?,
+                    low_rows: &semantic_zeros(charges, Element::f32(), &[1, 0], "dense_output", &label)?,
+                    low_up: &semantic_zeros(charges, Element::f32(), &[hidden, 0], "dense_output", &label)?,
                 })
                 .map_err(|error| qualification_dynamic("dense_output", &label, error))?
                 .value
@@ -1517,6 +1519,8 @@ pub(super) fn qualify_general_routed(
                         out_rows: &out_rows,
                         down_scale: &scale(scales.shared.down)?,
                         down_bound: &any_row_bound(charges, output, "DB", "dense_output", &label)?,
+                        low_rows: &zeros(Element::f32(), &[rows, 0])?,
+                        low_up: &zeros(Element::f32(), &[h, 0])?,
                     })
                     .map_err(failed!("dense_output"))?
                     .value
@@ -1725,6 +1729,8 @@ pub(super) fn qualify_general_routed(
                         out_rows: &out_rows,
                         down_scale: &scale(scales.latent.1)?,
                         down_bound: &any_row_bound(charges, up_kernel, "DB", "dense_output", &label)?,
+                        low_rows: &zeros(Element::f32(), &[rows, 0])?,
+                        low_up: &zeros(Element::f32(), &[h, 0])?,
                     })
                     .map_err(failed!("dense_output"))?
                     .value

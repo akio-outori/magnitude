@@ -11,6 +11,7 @@ pub(crate) mod block_attn_res;
 pub(crate) mod dense_ffn;
 pub(crate) mod draft;
 pub(crate) mod gated_delta;
+pub(crate) mod low_rank;
 pub(crate) mod ngram;
 pub(crate) mod output;
 pub(crate) mod parallel;

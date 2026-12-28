@@ -2760,6 +2760,9 @@ struct OutputCase {
     out_rows: Tensor,
     scale: Tensor,
     bound: Tensor,
+    /// The absent low-rank term (`adapt_rows`, R = 0).
+    low_rows: Tensor,
+    low_up: Tensor,
 }
 
 impl OutputCase {
@@ -2789,6 +2792,7 @@ impl OutputCase {
         let out_rows = every_row(charges, rows)?;
         let scale = zeros(Element::f32(), &[0])?;
         let bound = zeros(Element::f32(), &[bound_extent(weight)])?;
+        let (low_rows, low_up) = (zeros(Element::f32(), &[rows, 0])?, zeros(Element::f32(), &[HIDDEN, 0])?);
         Ok(downs
             .into_iter()
             .map(|down| Self {
@@ -2799,6 +2803,8 @@ impl OutputCase {
                 out_rows: out_rows.clone(),
                 scale: scale.clone(),
                 bound: bound.clone(),
+                low_rows: low_rows.clone(),
+                low_up: low_up.clone(),
             })
             .collect())
     }
@@ -2812,6 +2818,8 @@ impl OutputCase {
             out_rows: &self.out_rows,
             down_scale: &self.scale,
             down_bound: &self.bound,
+            low_rows: &self.low_rows,
+            low_up: &self.low_up,
         }
     }
 }
@@ -3455,6 +3463,7 @@ fn output(weight: Element, features: u64) -> Formation<dense_output::Entry> {
             ("F", features),
             ("DS", 0),
             ("DB", bound_extent(weight)),
+            ("R", 0),
         ],
     )
 }
@@ -3683,6 +3692,8 @@ fn composition_chain(
             )
             .map_err(|cause| error(&cause))?;
         let inject = residual.tensor().slice_leading(0, 0).reshape(&[residual_tensor.extents()[0], 0]);
+        // The absent low-rank term (`adapt_rows`): its rows are the inject's empty rows.
+        let low_up = residual.tensor().slice_leading(0, 0).reshape(&[HIDDEN, 0]);
         let summed = graph
             .enqueue(
                 output_kernel,
@@ -3694,6 +3705,8 @@ fn composition_chain(
                     out_rows: rows.tensor().into(),
                     down_scale: scale.tensor().into(),
                     down_bound: down_bound.tensor().into(),
+                    low_rows: (&inject).into(),
+                    low_up: (&low_up).into(),
                 },
             )
             .map_err(|cause| error(&cause))?

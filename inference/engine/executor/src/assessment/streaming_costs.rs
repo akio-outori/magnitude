@@ -812,7 +812,7 @@ impl TierCopyCosts {
                 A: Element::bf16(),
                 DW: Element::bf16(),
             }),
-            &[("H", h), ("SN", 1), ("IN", 0), ("F", f), ("DS", 0), ("DB", 0)],
+            &[("H", h), ("SN", 1), ("IN", 0), ("F", f), ("DS", 0), ("DB", 0), ("R", 0)],
         )
     }
 
@@ -1551,14 +1551,18 @@ fn stall_gemv_point(charges: &seismic::Charges, kernel: &NativeKernel<dense_outp
         Tensor::from_host(charges, Element::i32(), &[1], &0i32.to_le_bytes()).map_err(|cause| error(&cause))?,
         Tensor::zeros(charges, Element::f32(), &[0]).map_err(|cause| error(&cause))?,
         Tensor::zeros(charges, Element::f32(), &[0]).map_err(|cause| error(&cause))?,
+        Tensor::zeros(charges, Element::f32(), &[1, 0]).map_err(|cause| error(&cause))?,
+        Tensor::zeros(charges, Element::f32(), &[h, 0]).map_err(|cause| error(&cause))?,
     ];
     let mut graph = charges.device().native_graph();
     let mut ports = Vec::with_capacity(tensors.len());
     for tensor in &tensors {
         ports.push(graph.port(tensor.element(), &tensor.extents()).map_err(|cause| error(&cause))?);
     }
-    let [residual_port, inject_port, product_port, weight_port, rows_port, scale_port, bound_port] = &mut ports[..] else {
-        unreachable!("seven ports");
+    let [residual_port, inject_port, product_port, weight_port, rows_port, scale_port, bound_port, low_rows_port, low_up_port] =
+        &mut ports[..]
+    else {
+        unreachable!("nine ports");
     };
     graph
         .enqueue(
@@ -1571,6 +1575,8 @@ fn stall_gemv_point(charges: &seismic::Charges, kernel: &NativeKernel<dense_outp
                 out_rows: rows_port.tensor().into(),
                 down_scale: scale_port.tensor().into(),
                 down_bound: bound_port.tensor().into(),
+                low_rows: low_rows_port.tensor().into(),
+                low_up: low_up_port.tensor().into(),
             },
         )
         .map_err(|cause| error(&cause))?;

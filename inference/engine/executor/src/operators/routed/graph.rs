@@ -9,6 +9,7 @@
 //! forms the sum: the shared expert, the scatter and the latent up
 //! projection run at the launch's own rows.
 
+use crate::operators::low_rank::LowRank;
 use seismic::LaunchEncoding;
 use super::fused_graph::{TILE_ROWS, decodes};
 use super::grouped::{ExpertsPass, Grouped};
@@ -608,6 +609,7 @@ impl SumBase {
                 };
                 let down = packed_weight(graph, planned, scope, WeightKind::SharedDown, weights, constants)?;
                 let inject = GraphConstant::absent_rows(graph, rows, Some("M"), constants)?;
+                let low_rank = LowRank::absent(graph, rows, Some("M"), shape.hidden.clone(), constants)?;
                 graph
                     .enqueue(
                         G::pick(output, rows),
@@ -618,6 +620,7 @@ impl SumBase {
                                 ("IN", Dim::from(0)),
                                 ("DS", down.operands.scale.extent.clone()),
                                 ("DB", down.operands.bound.extent.clone()),
+                                low_rank.dimension(),
                             ],
                         ]
                         .concat(),
@@ -629,6 +632,8 @@ impl SumBase {
                             out_rows: (&table).into(),
                             down_scale: (&down.operands.scale.tensor).into(),
                             down_bound: (&down.operands.bound.tensor).into(),
+                            low_rows: (&low_rank.rows).into(),
+                            low_up: (&low_rank.up).into(),
                         },
                     )?
                     .value
@@ -721,6 +726,7 @@ impl SumBase {
                 let up = packed_weight(graph, planned, scope, WeightKind::LatentUp, weights, constants)?;
                 let table = self.row_table.as_ref().ok_or("general routed row table is absent")?.clone();
                 let inject = GraphConstant::absent_rows(graph, rows, Some("M"), constants)?;
+                let low_rank = LowRank::absent(graph, rows, Some("M"), shape.hidden.clone(), constants)?;
                 graph
                     .enqueue(
                         G::pick(entry, rows),
@@ -733,6 +739,7 @@ impl SumBase {
                             ("F", shape.expert_hidden.clone()),
                             ("DS", up.operands.scale.extent.clone()),
                             ("DB", up.operands.bound.extent.clone()),
+                            low_rank.dimension(),
                         ],
                         dense_output::WorkflowArgs {
                             residual: (&self.base).into(),
@@ -742,6 +749,8 @@ impl SumBase {
                             out_rows: (&table).into(),
                             down_scale: (&up.operands.scale.tensor).into(),
                             down_bound: (&up.operands.bound.tensor).into(),
+                            low_rows: (&low_rank.rows).into(),
+                            low_up: (&low_rank.up).into(),
                         },
                     )?
                     .value

@@ -9,6 +9,7 @@
 
 use crate::operators::output::{CheckedPostNormEntries, PostNorm, PostNormShape, TailEntries, post_norm};
 use crate::operators::routed::{Expansion, ExpansionForm};
+use crate::operators::low_rank::LowRank;
 use crate::operators::{Join, SublayerInput, scalar};
 use crate::programs::graph::facts::Numbers;
 use crate::programs::graph::{GraphError, draft::GraphDraft};
@@ -204,10 +205,11 @@ pub(crate) fn dense<'a, G: GraphDraft + 'a>(
     let output = match (kernels.output, tail) {
         (TailEntries::Residual(output), None) => {
             let inject = join.inject(graph, rows.clone(), constants)?;
+            let low_rank = LowRank::absent(graph, rows.clone(), rows_class, numbers.hidden.clone(), constants)?;
             graph
                 .enqueue(
                     G::pick(output, rows),
-                    &output_dimensions,
+                    &[output_dimensions.as_slice(), &[low_rank.dimension()]].concat(),
                     dense_output::WorkflowArgs {
                         residual: sum.into(),
                         inject: (&inject).into(),
@@ -216,6 +218,8 @@ pub(crate) fn dense<'a, G: GraphDraft + 'a>(
                         out_rows: out_rows.port().tensor().into(),
                         down_scale: (&down.operands.scale.tensor).into(),
                         down_bound: (&down.operands.bound.tensor).into(),
+                        low_rows: (&low_rank.rows).into(),
+                        low_up: (&low_rank.up).into(),
                     },
                 )?
                 .value

@@ -99,16 +99,16 @@ native dense_expand for cpu from "cpu/dense_expand.rs":
         threads_per_threadgroup (1, 1, 1)
 
 
-fn dense_output[M, O, H, SN, IN, F, DS, DB](residual: &tensor[M, SN * H] f32, inject: &tensor[O, IN] f32,
+fn dense_output[M, O, H, SN, IN, F, DS, DB, R](residual: &tensor[M, SN * H] f32, inject: &tensor[O, IN] f32,
     product: &tensor[O, F] A, down_weight: &tensor[H, F] DW,
     out_rows: &tensor[O] i32, down_scale: &tensor[DS] f32,
-    down_bound: &tensor[DB] f32) -> tensor[O, SN * H] f32 where IN >= 0 and ((IN == 0 and SN == 1) or (IN == SN and SN >= 1) or (IN == SN + SN * SN and SN >= 1)) and DS >= 0 and DS <= 1 and DB >= 0 and (DB == 0 or F % DB == 0):
+    down_bound: &tensor[DB] f32, low_rows: &tensor[O, R] f32, low_up: &tensor[H, R] f32) -> tensor[O, SN * H] f32 where R >= 0 and IN >= 0 and ((IN == 0 and SN == 1) or (IN == SN and SN >= 1) or (IN == SN + SN * SN and SN >= 1)) and DS >= 0 and DS <= 1 and DB >= 0 and (DB == 0 or F % DB == 0):
     let mut down_sum = tensor[O, H] f32
     let mut projected = tensor[O, H] A
     let mut selected = tensor[O, SN * H] f32
     let mut result = tensor[O, SN * H] f32
     linear(product, down_weight, down_sum)
-    scale_rows(down_sum, down_scale, projected)
+    adapt_rows(down_sum, down_scale, low_rows, low_up, projected)
     parallel for row in 0..O:
         parallel for col in 0..SN * H:
             selected[row, col] = residual[out_rows[row], col]
@@ -116,8 +116,8 @@ fn dense_output[M, O, H, SN, IN, F, DS, DB](residual: &tensor[M, SN * H] f32, in
     return result
 
 native dense_output for metal from "metal/dense_output.metal":
-    static (H, SN, IN, F, DS, DB)
-    where DS <= 1
+    static (H, SN, IN, F, DS, DB, R)
+    where DS <= 1 and R == 0
     project dense single (down_weight)
     scratch staged bytes (O * F * 2) when (O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM) and ((operands(DW) == 1 or operands(DW) == 2) or operands(DW) == 3)
     launch dense_output_stage before batch when (O > PROJECTION_GEMV_MAX_M or O >= MATRIX_FROM) and ((operands(DW) == 1 or operands(DW) == 2) or operands(DW) == 3):
@@ -128,13 +128,13 @@ native dense_output for metal from "metal/dense_output.metal":
 # Vulkan: the `dense` projection (single) over the product rows read in
 # place, its GEMM splitting K SPLIT ways.
 native dense_output for vulkan from "vulkan/dense_output.comp":
-    static (H, SN, IN, F, DS)
+    static (H, SN, IN, F, DS, R)
     where DS <= 1
     project dense single (down_weight)
 
 native dense_output for cuda from "cuda/dense_output.cu":
-    static (H, SN, IN, F, DS)
-    where DS <= 1
+    static (H, SN, IN, F, DS, R)
+    where DS <= 1 and R == 0
     project dense single (down_weight)
 
 native dense_output for cpu from "cpu/dense_output.rs":

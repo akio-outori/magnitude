@@ -3247,10 +3247,13 @@ impl BoundRnnDraft {
                         ("F", f_dim),
                         ("DS", wd.scale_extent()),
                         ("DB", wd.bound_extent()),
+                        ("R", 0),
                     ],
                 )
                 .map_err(device_err)?;
                 let inject = x.slice_leading(0, 0).reshape(&[1, 0]);
+                // The absent low-rank term (`adapt_rows`): a draft head is never adapted.
+                let (low_rows, low_up) = (x.slice_leading(0, 0).reshape(&[1, 0]), x.slice_leading(0, 0).reshape(&[h, 0]));
                 x = graph
                     .enqueue(
                         &out_k,
@@ -3262,6 +3265,8 @@ impl BoundRnnDraft {
                             out_rows: out_rows_p.tensor().into(),
                             down_scale: wd_s_p.tensor().into(),
                             down_bound: wd_b_p.tensor().into(),
+                            low_rows: (&low_rows).into(),
+                            low_up: (&low_up).into(),
                         },
                     )
                     .map_err(device_err)?

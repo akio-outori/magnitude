@@ -10,6 +10,9 @@
 #if SEISMIC_STATIC_DS != 0
 #define PROJECTION_SCALED
 #endif
+#if SEISMIC_STATIC_R != 0
+#define PROJECTION_LOW_RANK SEISMIC_STATIC_R
+#endif
 #include "lib/projection/projection.glsl"
 
 #if ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_BF16 && ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_F16
@@ -54,11 +57,18 @@ projection_prologue projected_rows(uint g) {
 }
 
 projection_epilogue projected_output(uint g) {
-    return projection_scaled(projection_output(DENSE_ACT, SEISMIC_RESULT_0_OUT, SEISMIC_RESULT_0_STRIDE_0,
-        SEISMIC_RESULT_0_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL), SEISMIC_RESIDUAL_STRIDE_0,
-        SEISMIC_RESIDUAL_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_OUT_ROWS), SEISMIC_PTR(SEISMIC_BUFFER_INJECT),
-        SEISMIC_INJECT_STRIDE_0, uint(SEISMIC_DIM_IN), uint(SEISMIC_DIM_SN), uint(SEISMIC_DIM_H)),
+    projection_epilogue out_ = projection_scaled(projection_output(DENSE_ACT, SEISMIC_RESULT_0_OUT,
+        SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL),
+        SEISMIC_RESIDUAL_STRIDE_0, SEISMIC_RESIDUAL_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_OUT_ROWS),
+        SEISMIC_PTR(SEISMIC_BUFFER_INJECT), SEISMIC_INJECT_STRIDE_0, uint(SEISMIC_DIM_IN), uint(SEISMIC_DIM_SN),
+        uint(SEISMIC_DIM_H)),
         projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_DOWN_SCALE), SEISMIC_DIM_DS, 0ul, 0ul), 1.0);
+#if defined(PROJECTION_LOW_RANK)
+    // The down weight's low-rank term (`adapt_rows`): its up rows are the H output columns.
+    out_ = projection_low_rank(out_, SEISMIC_PTR(SEISMIC_BUFFER_LOW_ROWS), SEISMIC_LOW_ROWS_STRIDE_0,
+        SEISMIC_PTR(SEISMIC_BUFFER_LOW_UP), SEISMIC_LOW_UP_STRIDE_0, 0ul, 0ul);
+#endif
+    return out_;
 }
 
 projection_weights projected_weight(uint g) {

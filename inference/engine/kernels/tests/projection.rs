@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::bound::{Float, Form, Library, Products, assert_within, silu_f64, silu_product_from_exact};
+use common::bound::{Float, Form, Library, Products, assert_within, gamma, silu_f64, silu_product_from_exact};
 use magnitude_kernels::constants::VERIFY_ROWS;
 use magnitude_kernels::{
     attention_output, attention_project, dense_expand, dense_output, dense_up, embedding_rows,
@@ -1001,6 +1001,8 @@ fn dense_output_specialization_on(
     let specialization =
         scoped_projection_specialization_on::<dense_output::Entry>(device, statics, mapping, true)
             .with_static("DS", 0);
+    // Unadapted: no low-rank term (`adapt_rows`); a static rank where the backend's statics hold one.
+    let specialization = if is_cpu(device) { specialization } else { specialization.with_static("R", 0) };
     let specialization = with_absent_bounds(device, specialization, &["DB"]);
     let specialization = joined(device, specialization);
     with_single_projection::<dense_output::Entry>(device, specialization, mapping)
@@ -2480,8 +2482,48 @@ fn dense_output_call(
     specialization: &NativeSpecialization,
     bound: &Tensor,
 ) -> Vec<f32> {
+    dense_output_adapted_call(device, act, down, residual, rows, product, out_rows, specialization, bound, &LowRank::ABSENT)
+}
+
+/// A projection's low-rank term (`adapt_rows`): rows L [M, rank] and the up
+/// matrix U [N, rank], row-major.
+struct LowRank<'a> {
+    rank: usize,
+    rows: &'a [f32],
+    up: &'a [f32],
+}
+
+impl LowRank<'_> {
+    const ABSENT: LowRank<'static> = LowRank { rank: 0, rows: &[], up: &[] };
+
+    /// Row m's term at column n, exactly, and the sum of its products' magnitudes.
+    fn term(&self, m: usize, n: usize) -> (f64, f64) {
+        (0..self.rank).fold((0.0, 0.0), |(sum, mass), j| {
+            let product = f64::from(self.rows[m * self.rank + j]) * f64::from(self.up[n * self.rank + j]);
+            (sum + product, mass + product.abs())
+        })
+    }
+}
+
+/// [`dense_output_call`] with the low-rank term `low`.
+#[allow(clippy::too_many_arguments)]
+fn dense_output_adapted_call(
+    device: &Device,
+    act: Act,
+    down: &Weight,
+    residual: &[f32],
+    rows: usize,
+    product: &[f32],
+    out_rows: &[i32],
+    specialization: &NativeSpecialization,
+    bound: &Tensor,
+    low: &LowRank<'_>,
+) -> Vec<f32> {
     let charges = seismic::Charges::tally(device);
     let (h, f) = (down.rows, down.k);
+    let specialization =
+        if is_cpu(device) { specialization.clone() } else { specialization.clone().with_static("R", low.rank as u64) };
+    let specialization = &specialization;
     let kernel = declared::prepared(
         device,
         &dense_output::native_entry_with(dense_output::Elements {
@@ -2500,6 +2542,8 @@ fn dense_output_call(
             out_rows: &i32_tensor(device, &[out_rows.len()], out_rows),
             down_scale: &f32_tensor(device, &[0], &[]),
             down_bound: bound,
+            low_rows: &f32_tensor(device, &[out_rows.len(), low.rank], low.rows),
+            low_up: &f32_tensor(device, &[h, low.rank], low.up),
         })
         .unwrap()
         .value;
@@ -4408,6 +4452,86 @@ fn dense_output_matches_its_portable_body_and_the_host_reference_on(device: &Dev
                 &expected,
                 &bound,
             );
+        }
+    }
+}
+
+/// An adapted `dense_output` (`adapt_rows`): the down projection plus its
+/// low-rank term L U, added after the scale and before the residual join,
+/// matches its portable body and the host reference over the GEMV and GEMM
+/// row classes, on every backend that serves the term.
+#[test]
+fn adapted_dense_output_matches_its_portable_body_and_the_host_reference() {
+    let module = crate::common::kernels();
+    let act = Act::Bf16;
+    let rank = 4usize;
+    for device in devices().into_iter().filter(|device| matches!(device.backend(), BackendName::Vulkan | BackendName::Cpu)) {
+        for (h, f, rows) in [(40usize, 256usize, 3usize), (40, 256, 20), (300, 1024, 64)] {
+            let down = weight(Repr::Bf16, h, f, 41, 1.0);
+            let mut rng = Rng::new(rows as u64 + 7);
+            let out_rows = (0..rows).map(|i| ((i * 5 + 1) % rows) as i32).collect::<Vec<_>>();
+            let residual = (0..rows * h).map(|_| rng.symmetric()).collect::<Vec<_>>();
+            let product = (0..rows * f).map(|_| act.round(rng.symmetric())).collect::<Vec<_>>();
+            let low_rows = (0..rows * rank).map(|_| rng.symmetric()).collect::<Vec<_>>();
+            let low_up = (0..h * rank).map(|_| 0.25 * rng.symmetric()).collect::<Vec<_>>();
+            let low = LowRank { rank, rows: &low_rows, up: &low_up };
+            // Host reference: residual + round_A(acc + L U) per output.
+            let form = down.form(device.backend(), act, rows);
+            let (mut expected, mut bound) = (Vec::new(), Vec::new());
+            for (r, row) in out_rows.iter().enumerate() {
+                let x = down.operand_rows(&product[r * f..(r + 1) * f]);
+                for n in 0..h {
+                    let (acc, products) = dot(&x, down.row(n));
+                    let (term, mass) = low.term(r, n);
+                    let projected = act.round((f64::from(acc) + term) as f32);
+                    let value = residual[*row as usize * h + n] + projected;
+                    expected.push(value);
+                    let unadapted = form.rounded(&products, act.float(), projected);
+                    bound.push(Float::F32.rounded(unadapted + gamma(rank + 1) * (mass + term.abs()), value));
+                }
+            }
+            for mapping in MAPPINGS {
+                let specialization = dense_output_specialization_on(&device, &[("H", h), ("F", f)], mapping);
+                let specialization = with_matrix::<dense_output::Entry>(
+                    &device,
+                    specialization,
+                    &[("A", act.element()), ("DW", down.repr.resident(&device))],
+                );
+                let native = dense_output_adapted_call(
+                    &device, act, &down, &residual, rows, &product, &out_rows, &specialization,
+                    &absent_bound(&device), &low,
+                );
+                assert_within(
+                    &format!("adapted dense_output {:?} M {rows} {mapping:?}", device.backend()),
+                    &native,
+                    &expected,
+                    &bound,
+                );
+            }
+            if rows <= 20 {
+                let outcome = interpret(
+                    &module,
+                    "dense_output",
+                    &[("A", registry::dense(DType::BF16)), ("DW", Repr::Bf16.storage())],
+                    vec![
+                        floats(&[rows, h], &residual),
+                        floats(&[rows, 0], &[]),
+                        activations(act, &[rows, f], &product),
+                        Input::Data(down.oracle()),
+                        ints(&[rows], &out_rows),
+                        floats(&[0], &[]),
+                        floats(&[0], &[]),
+                        floats(&[rows, rank], &low_rows),
+                        floats(&[h, rank], &low_up),
+                    ],
+                );
+                assert_within(
+                    &format!("adapted dense_output portable {:?} M {rows}", device.backend()),
+                    &result(&outcome, 0),
+                    &expected,
+                    &bound,
+                );
+            }
         }
     }
 }
@@ -7707,6 +7831,7 @@ fn time_dense_output(
         return None;
     }
     let inject = f32_tensor(device, &[rows, 0], &[]);
+    let (low_rows, low_up) = (f32_tensor(device, &[rows, 0], &[]), f32_tensor(device, &[h, 0], &[]));
     let point = seismic::TuningPoint {
         label: format!("m{rows}"),
         weight: 1.0,
@@ -7721,6 +7846,8 @@ fn time_dense_output(
             out_rows: &out_rows,
             down_scale: &scale,
             down_bound: &bound,
+            low_rows: &low_rows,
+            low_up: &low_up,
         }],
         initialize: None,
         written: Default::default(),

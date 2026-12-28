@@ -416,6 +416,9 @@ pub(crate) struct DenseOutputCase {
     out_rows: Tensor,
     down_scale: Tensor,
     down_bound: Tensor,
+    /// The absent low-rank term (`adapt_rows`, R = 0).
+    low_rows: Tensor,
+    low_up: Tensor,
 }
 
 impl DenseOutputTuning {
@@ -456,6 +459,8 @@ impl EntryTuning for DenseOutputTuning {
             ("IN", inject),
             ("F", features),
             ("DS", scale_extent(inputs, &self.scopes, self.down_kind)?),
+            // The low-rank term's rank (`adapt_rows`): 0, unadapted.
+            ("R", 0),
         ];
         statics.extend(packing_statics(
             inputs,
@@ -508,6 +513,8 @@ impl EntryTuning for DenseOutputTuning {
                     out_rows: inputs.every_row(point.rows)?,
                     down_scale: inputs.unit_scale(inputs.scale_extent(scope, self.down_kind)?)?,
                     down_bound: inputs.bound(scope, self.down_kind)?,
+                    low_rows: inputs.activation(Element::f32(), &[point.rows, 0], 0)?,
+                    low_up: inputs.activation(Element::f32(), &[hidden, 0], 0)?,
                     down,
                 })
             })
@@ -523,6 +530,8 @@ impl EntryTuning for DenseOutputTuning {
             out_rows: &case.out_rows,
             down_scale: &case.down_scale,
             down_bound: &case.down_bound,
+            low_rows: &case.low_rows,
+            low_up: &case.low_up,
         }
     }
 

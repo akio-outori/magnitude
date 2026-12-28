@@ -28,6 +28,7 @@
 //! `k · slots + s`.
 
 use super::{DeviceSubmission, HeadOutput, HeadProgram, HeadSelected, HeadSelections};
+use crate::operators::low_rank::LowRank;
 use crate::device_table::SelectedRead;
 use crate::operators::{
     self,
@@ -3405,6 +3406,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                 )?
                 .r0;
             let inject = GraphConstant::absent_rows(graph, &Dim::from(slots), None, constants)?;
+            let low_rank = LowRank::absent(graph, &Dim::from(slots), None, vocabulary.clone(), constants)?;
             let mut biased = graph
                 .enqueue(
                     G::pick(chain.projection, &Dim::from(outputs)),
@@ -3417,6 +3419,7 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                         ("F", rank.clone()),
                         ("DS", markov_scale_extent.clone()),
                         ("DB", markov_bound.extent.clone()),
+                        low_rank.dimension(),
                     ],
                     dense_output::WorkflowArgs {
                         residual: (&projected.logits).into(),
@@ -3426,6 +3429,8 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                         out_rows: rows_of_step.port().tensor().into(),
                         down_scale: markov_scale.tensor().into(),
                         down_bound: (&markov_bound.tensor).into(),
+                        low_rows: (&low_rank.rows).into(),
+                        low_up: (&low_rank.up).into(),
                     },
                 )?
                 .value;

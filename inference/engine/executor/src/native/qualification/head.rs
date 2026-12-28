@@ -177,6 +177,8 @@ impl<'a> QualificationView<'a> {
                                 "dense_output",
                                 &label,
                             )?,
+                            low_rows: &semantic_zeros(charges, Element::f32(), &[1, 0], "dense_output", &label)?,
+                            low_up: &semantic_zeros(charges, Element::f32(), &[hidden, 0], "dense_output", &label)?,
                         })
                         .map_err(|error| qualification_dynamic("dense_output", &label, error))?
                         .value

@@ -820,7 +820,7 @@ fn a_search_forms_each_dependant_at_its_prerequisites_final_arithmetic() {
         image_cells: 0,
     };
     let implementation = dense_output_implementation(&device);
-    let statics = [("H", 8), ("F", 16), ("DS", 0), ("DB", 0)]
+    let statics = [("H", 8), ("F", 16), ("DS", 0), ("DB", 0), ("R", 0)]
         .into_iter()
         .fold(NativeSpecialization::new(), |spec, (name, value)| {
             spec.with_static(name, value)
@@ -1013,6 +1013,7 @@ impl EntryTuning for FakeCase {
             ("F", 16),
             ("DS", 0),
             ("DB", 0),
+            ("R", 0),
         ])
     }
     fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
@@ -1475,7 +1476,7 @@ fn a_prepare_abandoned_mid_search_is_searched_again_by_the_next_prepare() {
         .fold(NativeSpecialization::new(), |spec, name| {
             spec.with_static(
                 name.clone(),
-                if name == "DS" || name == "DB" {
+                if name == "DS" || name == "DB" || name == "R" {
                     0
                 } else if name == "H" {
                     8
@@ -1605,7 +1606,7 @@ fn profile_what_compiles_on_workers_add_to_the_process_footprint() {
         .fold(NativeSpecialization::new(), |spec, name| {
             spec.with_static(
                 name.clone(),
-                if name == "DS" || name == "DB" {
+                if name == "DS" || name == "DB" || name == "R" {
                     0
                 } else if name == "H" {
                     1024
@@ -1737,7 +1738,7 @@ fn a_record_is_published_with_a_promotion_and_once_when_the_work_stops() {
         .fold(NativeSpecialization::new(), |spec, name| {
             spec.with_static(
                 name.clone(),
-                if name == "DS" || name == "DB" {
+                if name == "DS" || name == "DB" || name == "R" {
                     0
                 } else if name == "H" {
                     8
@@ -1864,7 +1865,7 @@ fn ordinary_and_zero_demand_units_outlasting_the_budget_fail_nothing() {
         .statics
         .iter()
         .fold(NativeSpecialization::new(), |spec, name| {
-            spec.with_static(name.clone(), if name == "DS" || name == "DB" { 0 } else { 8 })
+            spec.with_static(name.clone(), if name == "DS" || name == "DB" || name == "R" { 0 } else { 8 })
         });
     for launches in [0, 1] {
         let mut case = FakeCase::new(&implementation, &statics, "late-publication");
@@ -1933,7 +1934,7 @@ fn a_record_made_without_demand_is_read_without_demand_and_searched_with_it() {
         .fold(NativeSpecialization::new(), |spec, name| {
             spec.with_static(
                 name.clone(),
-                if name == "DS" || name == "DB" {
+                if name == "DS" || name == "DB" || name == "R" {
                     0
                 } else if name == "H" {
                     8
@@ -2071,7 +2072,7 @@ fn the_tuner_drives_a_registered_case_and_reports_progress() {
         .fold(NativeSpecialization::new(), |spec, name| {
             spec.with_static(
                 name.clone(),
-                if name == "DS" || name == "DB" {
+                if name == "DS" || name == "DB" || name == "R" {
                     0
                 } else if name == "H" {
                     8
@@ -2269,7 +2270,7 @@ fn stored_results_are_offered_to_runtime_validation_and_changed_keys_miss() {
         .fold(NativeSpecialization::new(), |spec, name| {
             spec.with_static(
                 name.clone(),
-                if name == "DS" || name == "DB" {
+                if name == "DS" || name == "DB" || name == "R" {
                     0
                 } else if name == "H" {
                     8
@@ -2501,7 +2502,7 @@ fn a_stored_record_is_served_under_another_alpha_without_forming_or_measuring() 
         .fold(NativeSpecialization::new(), |spec, name| {
             spec.with_static(
                 name.clone(),
-                if name == "DS" || name == "DB" {
+                if name == "DS" || name == "DB" || name == "R" {
                     0
                 } else if name == "H" {
                     8
@@ -2658,7 +2659,7 @@ fn unqualified_terminal_choices_are_reused_with_their_disposition_and_without_se
             spec.with_static(
                 name.clone(),
                 match name.as_str() {
-                    "DS" | "DB" => 0,
+                    "DS" | "DB" | "R" => 0,
                     "H" => 8,
                     _ => 16,
                 },
@@ -2751,7 +2752,7 @@ fn canonical_prerequisites_precede_every_census_and_a_spent_budget_starts_nothin
         .statics
         .iter()
         .fold(NativeSpecialization::new(), |spec, name| {
-            spec.with_static(name.clone(), if name == "DS" || name == "DB" { 0 } else { 8 })
+            spec.with_static(name.clone(), if name == "DS" || name == "DB" || name == "R" { 0 } else { 8 })
         });
     let mut first = FakeCase::new(&implementation, &statics, "prerequisite-first");
     first.bindings = "first".into();
@@ -2855,7 +2856,7 @@ fn the_count_forms_nothing_and_a_weight_without_its_import_entry_is_a_typed_fail
         .statics
         .iter()
         .fold(NativeSpecialization::new(), |spec, name| {
-            spec.with_static(name.clone(), if name == "DS" || name == "DB" { 0 } else { 8 })
+            spec.with_static(name.clone(), if name == "DS" || name == "DB" || name == "R" { 0 } else { 8 })
         });
     let case = DenseOutputTuning {
         hidden: 8,
@@ -3133,7 +3134,7 @@ fn units_measure_baselines_before_search() {
         .fold(NativeSpecialization::new(), |spec, name| {
             spec.with_static(
                 name.clone(),
-                if name == "DS" || name == "DB" {
+                if name == "DS" || name == "DB" || name == "R" {
                     0
                 } else if name == "H" {
                     8
@@ -3558,7 +3559,7 @@ fn a_load_reads_records_and_reports_or_serves_defaults_without_searching() {
         .fold(NativeSpecialization::new(), |spec, name| {
             spec.with_static(
                 name.clone(),
-                if name == "DS" || name == "DB" {
+                if name == "DS" || name == "DB" || name == "R" {
                     0
                 } else if name == "H" {
                     8
@@ -3801,7 +3802,7 @@ fn cpu_projection_default_form_follows_the_tier_integer_dots() {
         .statics
         .iter()
         .fold(NativeSpecialization::new(), |spec, name| {
-            spec.with_static(name.clone(), if name == "DS" || name == "DB" { 0 } else { 8 })
+            spec.with_static(name.clone(), if name == "DS" || name == "DB" || name == "R" { 0 } else { 8 })
         });
     let case = |down| DenseOutputTuning {
         hidden: 8,
@@ -4450,7 +4451,7 @@ fn mandatory_census_longer_than_budget_still_searches() {
         .fold(NativeSpecialization::new(), |spec, name| {
             spec.with_static(
                 name.clone(),
-                if name == "DS" || name == "DB" {
+                if name == "DS" || name == "DB" || name == "R" {
                     0
                 } else if name == "H" {
                     8
@@ -4607,7 +4608,7 @@ fn served_row_ranges_exclude_unreachable_prefill_union_shared_callers_and_stay_c
         .fold(NativeSpecialization::new(), |spec, name| {
             spec.with_static(
                 name.clone(),
-                if name == "DS" || name == "DB" {
+                if name == "DS" || name == "DB" || name == "R" {
                     0
                 } else if name == "H" {
                     8

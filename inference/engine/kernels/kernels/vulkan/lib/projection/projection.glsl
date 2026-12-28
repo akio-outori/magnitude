@@ -126,6 +126,12 @@ struct projection_epilogue {
     uint width;
     uint64_t outputs;   // the rows' outputs: 0, row m's at m y0; else row m's at the element offset
                         // outputs[m] (I32, `projection_gathered`)
+    uint64_t low;       // the low-rank term (`projection_low_rank`): F32 rows L [M, R] of row stride low0,
+    uint64_t low0;
+    uint64_t up;        // and the F32 up matrix U of row stride up0, whose rows from `up_first` (paired: and
+    uint64_t up0;       // `up_second` for the up stream) are this epilogue's output columns
+    uint64_t up_first;
+    uint64_t up_second;
 };
 
 // A weight's second-level scale (NVFP4 `.scale`, per tensor or per expert)
@@ -139,6 +145,36 @@ projection_epilogue projection_scaled(projection_epilogue out_, float first, flo
     return out_;
 }
 
+// An adapted projection's low-rank term (`adapt_rows`, functions.seismic): the
+// rows L [M, R] (`low`, row stride `low0`, F32) through the up matrix U
+// (`up`, row stride `up0`, F32), whose row `first + n` is output column n
+// (paired: `second + n` for the up stream; a segment's rows start at its
+// first column of the launch's outputs). The library adds it after the
+// weight's second-level scale and before the epilogue, in rank order, only in
+// entries that define PROJECTION_LOW_RANK (their static rank R > 0) before
+// including this file, so an unadapted entry compiles as before.
+projection_epilogue projection_low_rank(projection_epilogue out_, uint64_t low, uint64_t low0, uint64_t up,
+    uint64_t up0, uint64_t first, uint64_t second) {
+    out_.low = low;
+    out_.low0 = low0;
+    out_.up = up;
+    out_.up0 = up0;
+    out_.up_first = first;
+    out_.up_second = second;
+    return out_;
+}
+
+#if defined(PROJECTION_LOW_RANK)
+// `value` plus row m's low-rank term at output column n of the rows from `first`.
+float projection_adapt(projection_epilogue out_, uint m, uint64_t first, uint n, float value) {
+    const uint64_t low = out_.low + uint64_t(m) * out_.low0 * 4ul;
+    const uint64_t up = out_.up + (first + uint64_t(n)) * out_.up0 * 4ul;
+    for (uint rank = 0u; rank < uint(PROJECTION_LOW_RANK); ++rank)
+        value += element_f32_at(low + uint64_t(rank) * 4ul) * element_f32_at(up + uint64_t(rank) * 4ul);
+    return value;
+}
+#endif
+
 // A scale port's value at `index` along its expert axis (0 for a
 // per-tensor port; `stride` that axis' stride), or 1 for an absent port
 // (static `extent` 0: the port is never read).
@@ -148,13 +184,13 @@ float projection_scale_factor(uint64_t scale, uint64_t extent, uint64_t stride, 
 
 projection_epilogue projection_store(Out y, uint64_t stride0, uint64_t stride1, uint64_t column) {
     return projection_epilogue(PROJECTION_STORE, 0, y, y, stride0, stride1, column, 0ul, 0ul, 0ul, 0ul, 0, 0.0, 1.0,
-        1.0, 0ul, 0ul, 1u, 0u, 0ul);
+        1.0, 0ul, 0ul, 1u, 0u, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
 }
 
 projection_epilogue projection_residual(const int act, Out y, uint64_t stride0, uint64_t stride1,
     uint64_t residual, uint64_t residual0, uint64_t residual1, uint64_t rows) {
     return projection_epilogue(PROJECTION_RESIDUAL, act, y, y, stride0, stride1, 0ul, residual, residual0, residual1,
-        rows, 0, 0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul);
+        rows, 0, 0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
 }
 
 // `scatter`: `streams` hyper-connection streams of `width` columns, each the
@@ -166,7 +202,7 @@ projection_epilogue projection_scatter(const int act, Out y, uint64_t stride0, u
     uint64_t residual, uint64_t residual0, uint64_t residual1, uint64_t rows, uint64_t inject, uint64_t inject0,
     uint streams, uint width, const bool combed) {
     return projection_epilogue(combed ? PROJECTION_SCATTER_COMBED : PROJECTION_SCATTER, act, y, y, stride0, stride1,
-        0ul, residual, residual0, residual1, rows, 0, 0.0, 1.0, 1.0, inject, inject0, streams, width, 0ul);
+        0ul, residual, residual0, residual1, rows, 0, 0.0, 1.0, 1.0, inject, inject0, streams, width, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
 }
 
 // An output entry's epilogue by its inject extent `inject_extent`: the
@@ -186,13 +222,13 @@ projection_epilogue projection_output(const int act, Out y, uint64_t stride0, ui
 // constant across its branches.
 projection_epilogue projection_mix_low(Out low_y, Out inject_y, uint64_t stride0, uint64_t stride1, uint streams) {
     return projection_epilogue(PROJECTION_MIX_LOW, 0, low_y, inject_y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0,
-        0.0, 1.0, 1.0, 0ul, 0ul, streams, 0u, 0ul);
+        0.0, 1.0, 1.0, 0ul, 0ul, streams, 0u, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
 }
 
 // A mix site's inject values (`stream_mix_down`): 2 sigmoid(v / streams), F32.
 projection_epilogue projection_mix_inject(Out low_y, Out inject_y, uint64_t stride0, uint64_t stride1, uint streams) {
     return projection_epilogue(PROJECTION_MIX_INJECT, 0, low_y, inject_y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0,
-        0.0, 1.0, 1.0, 0ul, 0ul, streams, 0u, 0ul);
+        0.0, 1.0, 1.0, 0ul, 0ul, streams, 0u, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
 }
 
 // A mix site's per-stream partials (`stream_mix_up`): column n of stream
@@ -201,38 +237,38 @@ projection_epilogue projection_mix_inject(Out low_y, Out inject_y, uint64_t stri
 projection_epilogue projection_mix(Out y, uint64_t stride0, uint64_t stride1, uint64_t x, uint64_t x0,
     uint64_t x1, uint64_t inverse, uint64_t inverse0, uint64_t norm, const int norm_kind, uint streams, uint width) {
     return projection_epilogue(PROJECTION_MIX, 0, y, y, stride0, stride1, norm, x, x0, x1, 0ul, norm_kind,
-        0.0, 1.0, 1.0, inverse, inverse0, streams, width, 0ul);
+        0.0, 1.0, 1.0, inverse, inverse0, streams, width, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
 }
 
 projection_epilogue projection_silu_mul(const int act, Out y, uint64_t stride0, uint64_t stride1) {
     return projection_epilogue(PROJECTION_SILU_MUL, act, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0, 0.0, 1.0,
-        1.0, 0ul, 0ul, 1u, 0u, 0ul);
+        1.0, 0ul, 0ul, 1u, 0u, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
 }
 
 projection_epilogue projection_glu(const int act, Out y, uint64_t stride0, uint64_t stride1, int function) {
     return projection_epilogue(PROJECTION_GLU, act, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, function, 0.0, 1.0,
-        1.0, 0ul, 0ul, 1u, 0u, 0ul);
+        1.0, 0ul, 0ul, 1u, 0u, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
 }
 
 projection_epilogue projection_activated(const int act, Out y, uint64_t stride0, uint64_t stride1, int function) {
     return projection_epilogue(PROJECTION_ACTIVATED, act, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, function,
-        0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul);
+        0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
 }
 
 projection_epilogue projection_mul(Out y, uint64_t stride0, uint64_t stride1) {
     return projection_epilogue(PROJECTION_MUL, 0, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0, 0.0, 1.0,
-        1.0, 0ul, 0ul, 1u, 0u, 0ul);
+        1.0, 0ul, 0ul, 1u, 0u, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
 }
 
 projection_epilogue projection_activated_mul(const int act, Out y, uint64_t stride0, uint64_t stride1,
     uint64_t multiplier, uint64_t multiplier0, uint64_t multiplier1, int function) {
     return projection_epilogue(PROJECTION_ACTIVATED_MUL, act, y, y, stride0, stride1, 0ul, multiplier, multiplier0,
-        multiplier1, 0ul, function, 0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul);
+        multiplier1, 0ul, function, 0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
 }
 
 projection_epilogue projection_logits(Out y, uint64_t stride0, uint64_t stride1, float cap) {
     return projection_epilogue(PROJECTION_LOGITS, 0, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0, cap, 1.0,
-        1.0, 0ul, 0ul, 1u, 0u, 0ul);
+        1.0, 0ul, 0ul, 1u, 0u, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
 }
 
 // A routed sublayer's column n of row m joining the residual (`routed_output`,
@@ -275,6 +311,9 @@ void projection_put(projection_epilogue out_, uint m, uint n, float value) {
 #if defined(PROJECTION_SCALED)
     value *= out_.scale;
 #endif
+#if defined(PROJECTION_LOW_RANK)
+    value = projection_adapt(out_, m, out_.up_first, n, value);
+#endif
     const uint64_t at = projection_out_row(out_, m) + uint64_t(n) * out_.y1;
     if (out_.kind == PROJECTION_STORE) {
         out_put(out_.y, projection_out_row(out_, m) + (out_.column + uint64_t(n)) * out_.y1, value);
@@ -315,6 +354,10 @@ void projection_put_pair(projection_epilogue out_, uint m, uint n, float gate_su
 #if defined(PROJECTION_SCALED)
     gate_sum *= out_.scale;
     up_sum *= out_.scale2;
+#endif
+#if defined(PROJECTION_LOW_RANK)
+    gate_sum = projection_adapt(out_, m, out_.up_first, n, gate_sum);
+    up_sum = projection_adapt(out_, m, out_.up_second, n, up_sum);
 #endif
     const uint64_t at = projection_out_row(out_, m) + uint64_t(n) * out_.y1;
     if (out_.kind == PROJECTION_MUL) {

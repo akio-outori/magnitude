@@ -1038,7 +1038,7 @@ fn device_dependent_contracts_build_assessment_graphs_without_device_dependent_e
             backend,
             Some(dev),
             &[("A", bf16), ("DW", bf16)],
-            &[("M", 32), ("O", 32), ("H", 2048), ("F", 5632), ("DS", 0), ("DB", 0)],
+            &[("M", 32), ("O", 32), ("H", 2048), ("F", 5632), ("DS", 0), ("DB", 0), ("R", 0)],
         )
         .unwrap_or_else(|e| panic!("dense_output default_params on {backend:?}: {e:?}"));
 

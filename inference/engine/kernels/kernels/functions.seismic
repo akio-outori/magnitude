@@ -132,6 +132,24 @@ fn scale_rows[M, N, S](x: &tensor[M, N] f32, scale: &tensor[S] f32, result: &mut
         parallel for cols in 0..N:
             result[rows, cols] = x[rows, cols] * factor
 
+# A projection's accumulator under its weight's second-level scale
+# (`scale_rows`) plus its low-rank term, the LoRA branch of an adapted
+# projection: the rows `low` [M, R] (`low_rank_down`: A times the projection's
+# input) through the up matrix `up` [N, R] (B with alpha / r folded in),
+# summed in rank order after the scale and before any activation, residual or
+# store, where the adapted model adds it. R = 0 (no adapter) is `scale_rows`.
+fn adapt_rows[M, N, S, R](x: &tensor[M, N] f32, scale: &tensor[S] f32, low: &tensor[M, R] f32,
+    up: &tensor[N, R] f32, result: &mut tensor[M, N] U) where S >= 0 and S <= 1 and R >= 0:
+    let mut factor = f32(1.0)
+    if S == 1:
+        factor = scale[0]
+    parallel for rows in 0..M:
+        parallel for cols in 0..N:
+            let mut value = x[rows, cols] * factor
+            for rank in 0..R:
+                value = value + low[rows, rank] * up[cols, rank]
+            result[rows, cols] = value
+
 # The output-head transform. Bounds transform their two endpoints with this
 # same monotone operation; exact survivors publish it before token selection.
 fn cap_logit(z: f32, softcap: f32) -> f32:

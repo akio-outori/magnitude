@@ -369,6 +369,15 @@ pub fn flat_values<S: Dense, const R: usize>(source: &Tensor<'_, S, R>, row: usi
     }
 }
 
+/// `value` plus its low-rank term (`adapt_rows`, functions.seismic): the dot of
+/// its row's low-rank rows `low` (L [M, R]) and its output column's up row
+/// `up` (U [N, R]), added in rank order after the weight's second-level scale.
+/// Both are empty for an unadapted projection (R = 0), which leaves `value`.
+#[inline(always)]
+pub fn adapt(value: f32, low: &[f32], up: &[f32]) -> f32 {
+    low.iter().zip(up).fold(value, |sum, (l, u)| sum + l * u)
+}
+
 /// `values` rounded to the activation element `A` in place: the operand of
 /// a source held in another element (F32 rows a projection takes in `A`).
 #[inline(always)]
